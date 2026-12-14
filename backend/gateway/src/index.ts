@@ -22,6 +22,7 @@ import { TrainingProgressStore } from "./training/training-store.js";
 import { TrainingSessionStore } from "./training/training-session-store.js";
 import { InboundOpenClawRegistry } from "./openclaw/inbound-registry.js";
 import { OpenClawGatewayService } from "./openclaw/service.js";
+import { OrchestrationRuntimeEngine } from "./collaboration/orchestrator.js";
 import { SessionStore } from "./sessions/session-store.js";
 import { createHttpServer } from "./server/http-server.js";
 import { attachOpenClawInboundWs } from "./server/openclaw-inbound-ws.js";
@@ -153,6 +154,12 @@ const persistAssistantsData = pgPool
     ? () => assistantsSqlite!.save(snapshotAssistantsState())
     : () => saveAssistantsState(snapshotAssistantsState(), assistantsDataPath);
 
+const orchestration = new OrchestrationRuntimeEngine({
+  openClaw,
+  assistantConfig,
+  persistAssistantsData,
+});
+
 const server = createHttpServer({
   devices,
   sessions,
@@ -162,6 +169,7 @@ const server = createHttpServer({
   trainingSessions,
   hiddenIds,
   delistedIds,
+  orchestration,
   persistAssistantsData,
   pool: pgPool || undefined,
 });
@@ -174,6 +182,7 @@ attachGatewayWebSocketServer({
   assistantConfig,
   hiddenIds,
   delistedIds,
+  orchestration,
   persistAssistantsData,
 });
 

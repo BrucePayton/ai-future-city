@@ -7,6 +7,8 @@ import { createSystemMethods } from "../methods/system.js";
 import { createTasksMethods } from "../methods/tasks.js";
 import { createWorkspaceMethods } from "../methods/workspace.js";
 import { createMarketplaceMethods } from "../methods/marketplace.js";
+import { createOrchestrationMethods } from "../methods/orchestration.js";
+import type { OrchestrationRuntimeEngine } from "../collaboration/orchestrator.js";
 import type { DeviceManager } from "../devices/device-manager.js";
 import type { OpenClawGatewayService } from "../openclaw/service.js";
 import type { ISessionStore } from "../sessions/session-store.js";
@@ -21,6 +23,7 @@ export function createMethodRouter(deps: {
   assistantConfig: AssistantConfigStore;
   hiddenIds: HiddenAssistantIds;
   delistedIds: DelistedAssistantIds;
+  orchestration?: OrchestrationRuntimeEngine;
   pool?: PgPool;
   persistAssistantsData?: () => void | Promise<void>;
 }) {
@@ -45,6 +48,9 @@ export function createMethodRouter(deps: {
     }),
     ...createWorkspaceMethods({ sessions: deps.sessions }),
     ...createSystemMethods({ devices: deps.devices, openClaw: deps.openClaw }),
+    ...(deps.orchestration
+      ? createOrchestrationMethods({ orchestration: deps.orchestration })
+      : {}),
   };
 
   // 添加技能交易平台方法（如果提供了 pool）

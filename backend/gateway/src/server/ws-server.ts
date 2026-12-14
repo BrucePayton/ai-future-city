@@ -3,6 +3,7 @@ import type http from "node:http";
 import { WebSocketServer } from "ws";
 
 import type { AssistantConfigStore } from "../assistants/assistant-config.js";
+import type { OrchestrationRuntimeEngine } from "../collaboration/orchestrator.js";
 import type { DelistedAssistantIds } from "../assistants/assistant-list-state.js";
 import type { HiddenAssistantIds } from "../assistants/assistant-list-state.js";
 import { isGatewayRequestFrame } from "../protocol/frames.js";
@@ -22,6 +23,7 @@ export function attachGatewayWebSocketServer(params: {
   assistantConfig: AssistantConfigStore;
   hiddenIds: HiddenAssistantIds;
   delistedIds: DelistedAssistantIds;
+  orchestration?: OrchestrationRuntimeEngine;
   persistAssistantsData?: () => void | Promise<void>;
 }) {
   const router = createMethodRouter({
@@ -31,6 +33,7 @@ export function attachGatewayWebSocketServer(params: {
     assistantConfig: params.assistantConfig,
     hiddenIds: params.hiddenIds,
     delistedIds: params.delistedIds,
+    orchestration: params.orchestration,
     persistAssistantsData: params.persistAssistantsData,
   });
 

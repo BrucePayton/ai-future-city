@@ -234,6 +234,16 @@ const detail = oc.platformConnected && oc.platformUrl
 | `openclaw.chat.send` | 发送聊天 | `{ sessionKey?, message?, idempotencyKey?, usePlatformPersona?, assistantId?, taskPrice? }` | 流式结果通过 event 回传。`sessionKey` 以 `training-` 开头时从后缀解析 `assistantId`；亦可显式传 `assistantId`。若配置了 Persona，会前缀到 message。策略拒绝时同 `openclaw.tasks.dispatch`。传 `usePlatformPersona: true` 或 `sessionKey` 以 `training-` 开头时，使用平台人格 OpenClaw（18790）；否则使用主连接（18789）。 |
 | `workspace.list` | 工作区列表 | `{}` | `{ workspaces: [...] }` |
 | `tools.list` | 平台工具列表 | `{}` | `{ tools: [...] }` |
+| `orchestration.runs.list` | 编排批次列表（Run + Task DAG + Dispatch + Mailbox + NeedsYou） | `{ workspaceId? }` | `{ runs: OrchestrationRunSnapshot[] }`（同 `GET /api/orchestration/runs`） |
+| `orchestration.runs.get` | 获取单次编排快照 | `{ runId }` | `OrchestrationRunSnapshot`（同 `GET /api/orchestration/runs/:runId`） |
+| `orchestration.runs.create` | 新建 DAG 编排批次 | `{ title, goal?, workspaceId?, repository?, baseBranch?, tasks? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/runs`） |
+| `orchestration.dispatches.start` | 分配 Worktree 租约并启动异构 Worker | `{ runId, taskId, agentDialect?, effort?, worktreeMode?, hostPlacement?, keepOpen? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/runs/:runId/dispatches`） |
+| `orchestration.dispatches.done` | 提交自证回执结算任务（门禁失败禁止标记 settled，通过则自动蒸馏 `MEMORY.md`） | `{ dispatchId, commitSha, gateCommand, gatePassed, summary, memoryRuleExtracted? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/done`） |
+| `orchestration.dispatches.escalate` | 存活感知异常升级（区分 `lost` 存活未知防双写 vs `exited` 确认退出） | `{ dispatchId, stopReason: "exited" \| "lost" \| "policy_blocked", detail }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/escalate`） |
+| `orchestration.dispatches.retry` | 安全重派（当 `liveness === "unverifiable"` 时默认拒绝重放） | `{ dispatchId, forceAfterHumanLivenessConfirm? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/dispatches/:dispatchId/retry`） |
+| `orchestration.mail.send` | 发送反应式唤醒信箱帧（`status` 不唤醒且受 24h Mail Hold 锁保护；向 `closed` Worker 发信自动原址复活） | `{ runId, dispatchId?, from?, to?, type, subject?, body }` | `{ mail, snapshot }`（同 `POST /api/orchestration/mail`） |
+| `orchestration.mail.reply` | 回复 `Needs You` 决策门禁并释放 24h Mail Hold 唤醒 Worker | `{ mailId, body, from? }` | `{ mail, snapshot }`（同 `POST /api/orchestration/mail/:mailId/reply`） |
+| `orchestration.needsYou.list` | 查询全局待人工决策门禁队列 | `{ status?: "open" \| "resolved" }` | `{ items: NeedsYouItem[] }`（同 `GET /api/orchestration/needs-you`） |
 
 派发与聊天会按助手配置**预填 Persona**、校验 **constraints（deny 规则）**、**月度 Token 上限**（`monthlyTokenLimitM` vs `tokenUsedThisMonthM`，成功后粗估累加用量），以及可选的 **`taskPrice` vs `minAcceptPrice`**。
 

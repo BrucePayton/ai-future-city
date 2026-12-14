@@ -29,6 +29,15 @@ export type CostControlConfig = {
   minAcceptPrice?: number;
 };
 
+export type MemoryConfigEntry = {
+  id: string;
+  runId?: string;
+  summary: string;
+  ruleExtracted?: string;
+  commitSha?: string;
+  createdAt: number;
+};
+
 export type AssistantConfigFull = {
   id: string;
   name: string;
@@ -36,6 +45,7 @@ export type AssistantConfigFull = {
   tools: ToolConfigItem[];
   constraints: ConstraintConfigItem[];
   costControl: CostControlConfig;
+  memoryEntries?: MemoryConfigEntry[];
   chatEvaluatePassThreshold?: number;
 };
 

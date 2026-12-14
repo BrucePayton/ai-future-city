@@ -73,8 +73,35 @@ export function configToToolsMd(config: AssistantConfigFull): string {
   return lines.length > 2 ? lines.join("\n") : "# Tools & constraints\n\n(Synced from platform.)\n";
 }
 
+export function configToMemoryMd(config: AssistantConfigFull): string {
+  const entries = config.memoryEntries ?? [];
+  const lines: string[] = [
+    "# Agent Memory Ledger (MEMORY.md)",
+    "",
+    "> Auditable Markdown memory distilled from settled orchestration dispatches.",
+    "",
+  ];
+  if (!entries.length) {
+    lines.push("(No settled orchestration memories recorded yet.)", "");
+    return lines.join("\n");
+  }
+  for (const entry of entries) {
+    const ts = new Date(entry.createdAt).toISOString();
+    const shaBadge = entry.commitSha ? ` · SHA \`${entry.commitSha}\`` : "";
+    const runBadge = entry.runId ? ` · Run \`${entry.runId}\`` : "";
+    lines.push(`## ${ts}${runBadge}${shaBadge}`, "");
+    lines.push(`- **Summary**: ${entry.summary}`);
+    if (entry.ruleExtracted) {
+      lines.push(`- **Distilled Rule**: ${entry.ruleExtracted}`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
 export const MAPPERS = {
   "SOUL.md": configToSoulMd,
+  "MEMORY.md": configToMemoryMd,
   "IDENTITY.md": configToIdentityMd,
   "USER.md": configToUserMd,
   "AGENTS.md": configToAgentsMd,

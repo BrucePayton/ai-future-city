@@ -46,12 +46,22 @@ export type CostControlConfig = {
   minAcceptPrice?: number;
 };
 
+export type MemoryConfigEntry = {
+  id: string;
+  runId?: string;
+  summary: string;
+  ruleExtracted?: string;
+  commitSha?: string;
+  createdAt: number;
+};
+
 export type AssistantConfigPayload = {
   name?: string;
   persona?: PersonaConfig;
   tools?: ToolConfigItem[] | Array<{ id: string; requiresApproval?: boolean }>;
   constraints?: ConstraintConfigItem[];
   costControl?: CostControlConfig;
+  memoryEntries?: MemoryConfigEntry[];
   /** Chat evaluation pass threshold (0-100), default 80 */
   chatEvaluatePassThreshold?: number;
   /** Connection config for device/assistant */
@@ -65,6 +75,7 @@ export type AssistantConfigFull = {
   tools: ToolConfigItem[];
   constraints: ConstraintConfigItem[];
   costControl: CostControlConfig;
+  memoryEntries?: MemoryConfigEntry[];
   chatEvaluatePassThreshold?: number;
   connection?: ConnectionConfig;
 };
@@ -153,6 +164,10 @@ export class AssistantConfigStore {
         payload.costControl !== undefined
           ? { ...current.costControl, ...payload.costControl }
           : current.costControl,
+      memoryEntries:
+        payload.memoryEntries !== undefined
+          ? payload.memoryEntries
+          : current.memoryEntries ?? [],
       chatEvaluatePassThreshold:
         payload.chatEvaluatePassThreshold !== undefined
           ? Math.min(100, Math.max(0, Number(payload.chatEvaluatePassThreshold) || 80))
@@ -164,6 +179,18 @@ export class AssistantConfigStore {
     };
     this.configs.set(id, updated);
     return updated;
+  }
+
+  /** Append a distilled run memory entry for MEMORY.md synchronization. */
+  appendMemoryEntry(
+    id: string,
+    name: string,
+    entry: MemoryConfigEntry,
+  ): AssistantConfigFull {
+    const current = this.getOrDefault(id, name);
+    const existing = current.memoryEntries ?? [];
+    const next = [...existing.slice(-49), entry];
+    return this.update(id, name, { memoryEntries: next });
   }
 
   /** Remove stored config for assistant id. */

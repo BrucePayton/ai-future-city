@@ -26,6 +26,8 @@ export type RealtimeEventType =
   | "order.paid"
   | "order.completed"
   | "wallet.updated"
+  | "orchestration.updated"
+  | "orchestration.wakeup"
   | "notification";
 
 export interface RealtimeEvent {

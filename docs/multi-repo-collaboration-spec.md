@@ -34,16 +34,21 @@
 
 ## 三、三仓串行轮次门禁与跨仓契约平面
 
-### 1. 三大跨仓契约平面（单一事实源 SSOT）
+### 1. 三大跨仓契约平面与内化自 Orca 的五大运行时机制（单一事实源 SSOT）
 
 - **Plane A（网关 ↔ 主前端 HTTP / WebSocket RPC 契约）**
-  - **事实源**：`ai-future-city/packages/protocol` 与 `ai-future-city/docs/frontend-api-contract.md`。
-  - **生产方**：`ai-future-city/backend/gateway`；**消费方**：`Aifuturecity/src/app/api/{gateway,training}.ts`（同步副本维护于 `Aifuturecity/docs/frontend-api-contract.md`）。
-- **Plane B（网关 ↔ Orca / OpenClaw 任务派发与多智能体执行桥接契约）**
-  - **事实源**：`ai-future-city/packages/device-sdk`、`client/openclaw-adapter` 与 `orca` CLI / Bot 编排接口（`src/cli/`、`src/shared/`）。
-  - **职责划分**：`ai-future-city` 负责平台任务生命周期、角色编排（Planner / Executor / Critic）、租户会话与结果结算；`orca` 负责本地/远程机器上的并行 Worktree 创建、多 CLI Worker 进程托管、Diff 采集与门禁自证。
-- **Plane C（助手人格与记忆配置同步契约）**
-  - **事实源**：网关助手配置 Schema（`backend/gateway/src/assistants/assistant-config.ts`）与 `client/sync-cli`（同步至平行目录 `~/.aifuturecity` 的 `SOUL.md` / `MEMORY.md`，与 Orca Bot Markdown 记忆机制对齐，不污染用户原生 `~/.openclaw`）。
+  - **事实源**：`ai-future-city/packages/protocol`（含 `orchestration.ts`）与 `ai-future-city/docs/frontend-api-contract.md`。
+  - **生产方**：`ai-future-city/backend/gateway`（含 `/api/orchestration/*` 与 `orchestration.*` WS RPC）；**消费方**：`Aifuturecity/src/app/api/{gateway,training,orchestration}.ts`。
+- **Plane B（内化 Orca 核心编排内核 ↔ 多宿主执行桥接契约）**
+  - **事实源**：`ai-future-city/backend/gateway/src/collaboration/orchestrator.ts`、`packages/device-sdk`、`client/openclaw-adapter` 与 `orca` CLI / Daemon 编排接口。
+  - **内化落地的五大核心运行时机制**：
+    1. **三级有状态编排状态机（`Run → Task DAG → WorkerDispatch`）与 Closed-Worker 原址上下文复活**；
+    2. **零轮询反应式唤醒信箱（Typed Reactive Mailbox：`status` 仅落账本不打断，24h Mail Hold 锁防噪音覆盖）**；
+    3. **物理 Worktree 沙箱租约与 `VerificationReceipt` 自证门禁（门禁未过严禁伪造 `settled`，合入后自动清零临时分支）**；
+    4. **`Needs You` 人机决策升级队列与存活感知故障恢复（严格区分 `lost` 存活未知禁重放防双写 vs `exited` 确认退出安全重派）**；
+    5. **异构 CLI Agent 方言统一调度（`openclaw` / `claude-code` / `codex` / `gemini` / `deepseek-harness`）与后台非抢占验证（`ORCA_BACKGROUND_LAUNCH=1` + 隐藏渲染器 CDP）**。
+- **Plane C（助手灵魂 `SOUL.md` 与持久经验 `MEMORY.md` 双向同步契约）**
+  - **事实源**：网关助手配置 Schema（`backend/gateway/src/assistants/assistant-config.ts` 的 `memoryEntries`）与 `client/sync-cli`（任务结项自动蒸馏经验并原子写盘至平行目录 `~/.aifuturecity/{SOUL.md,MEMORY.md}`，零侵入用户原生 `~/.openclaw`）。
 
 ### 2. 合入先后序与串行门禁
 

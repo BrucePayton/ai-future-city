@@ -35,6 +35,8 @@ import { createOpenClawClusterService } from "../services/openclaw-cluster.js";
 import { createTeamTaskService } from "../services/team-task-service.js";
 import { createTeamService } from "../services/team-service.js";
 import { createTaskQueueService } from "../services/task-queue.js";
+import { OrchestrationRuntimeEngine } from "../collaboration/orchestrator.js";
+import { createOrchestrationMethods } from "../methods/orchestration.js";
 
 const ASSISTANT_CONFIG_PATH_RE = /^\/api\/assistants\/([^/]+)\/config$/;
 const ASSISTANT_TOOLS_PATH_RE = /^\/api\/assistants\/([^/]+)\/tools$/;
@@ -60,10 +62,21 @@ export function createHttpServer(deps: {
   trainingSessions: ITrainingSessionStore;
   hiddenIds: HiddenAssistantIds;
   delistedIds: DelistedAssistantIds;
+  orchestration?: OrchestrationRuntimeEngine;
   pool?: PgPool;
   /** Optional: persist assistants state after mutations (e.g. to file). */
   persistAssistantsData?: () => void | Promise<void>;
 }) {
+  const orchestrationEngine =
+    deps.orchestration ??
+    new OrchestrationRuntimeEngine({
+      openClaw: deps.openClaw,
+      assistantConfig: deps.assistantConfig,
+      persistAssistantsData: deps.persistAssistantsData,
+    });
+  const orchestrationHandlers = createOrchestrationMethods({
+    orchestration: orchestrationEngine,
+  });
   // 创建 marketplace 方法处理器
   let marketplaceHandlers: ReturnType<typeof createMarketplaceMethods> | null = null;
   let tenantHandlers: ReturnType<typeof createTenantMethods> | null = null;
@@ -993,6 +1006,123 @@ export function createHttpServer(deps: {
           const { userId, status } = body as Record<string, unknown>;
           return teamTaskHandlers?.["getUserSubtasks"]?.(String(userId), status ? String(status) as any : undefined) ?? { error: "Not configured" };
         }, res);
+        return;
+      }
+    }
+
+    // ========================================
+    // Orca-Inspired Orchestration Runtime API (always available, memory + PG/file sync)
+    // ========================================
+    if (req.url?.startsWith("/api/orchestration")) {
+      const parsedUrl = new URL(req.url, "http://localhost");
+      const pathname = parsedUrl.pathname;
+
+      if (req.method === "GET" && pathname === "/api/orchestration/runs") {
+        const workspaceId = parsedUrl.searchParams.get("workspaceId") ?? undefined;
+        void respondJson(res, 200, async () =>
+          orchestrationHandlers["orchestration.runs.list"]({ workspaceId }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/orchestration/runs") {
+        void handleJsonBody(
+          req,
+          async (body) => orchestrationHandlers["orchestration.runs.create"](body),
+          res,
+        );
+        return;
+      }
+
+      const runMatch = pathname.match(/^\/api\/orchestration\/runs\/([^/]+)$/);
+      if (runMatch && req.method === "GET") {
+        void respondJson(res, 200, async () =>
+          orchestrationHandlers["orchestration.runs.get"]({ runId: runMatch[1] }),
+        );
+        return;
+      }
+
+      const runDispatchMatch = pathname.match(
+        /^\/api\/orchestration\/runs\/([^/]+)\/dispatches$/,
+      );
+      if (runDispatchMatch && req.method === "POST") {
+        void handleJsonBody(
+          req,
+          async (body) =>
+            orchestrationHandlers["orchestration.dispatches.start"]({
+              ...(body && typeof body === "object" ? body : {}),
+              runId: runDispatchMatch[1],
+            }),
+          res,
+        );
+        return;
+      }
+
+      const dispatchActionMatch = pathname.match(
+        /^\/api\/orchestration\/dispatches\/([^/]+)\/(done|escalate|retry)$/,
+      );
+      if (dispatchActionMatch && req.method === "POST") {
+        const [, dispatchId, action] = dispatchActionMatch;
+        const handlerKey =
+          action === "done"
+            ? "orchestration.dispatches.done"
+            : action === "escalate"
+              ? "orchestration.dispatches.escalate"
+              : "orchestration.dispatches.retry";
+        void handleJsonBody(
+          req,
+          async (body) =>
+            orchestrationHandlers[handlerKey]({
+              ...(body && typeof body === "object" ? body : {}),
+              dispatchId,
+            }),
+          res,
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/orchestration/mail") {
+        void handleJsonBody(
+          req,
+          async (body) => orchestrationHandlers["orchestration.mail.send"](body),
+          res,
+        );
+        return;
+      }
+
+      const mailReplyMatch = pathname.match(
+        /^\/api\/orchestration\/mail\/([^/]+)\/reply$/,
+      );
+      if (mailReplyMatch && req.method === "POST") {
+        void handleJsonBody(
+          req,
+          async (body) =>
+            orchestrationHandlers["orchestration.mail.reply"]({
+              ...(body && typeof body === "object" ? body : {}),
+              mailId: mailReplyMatch[1],
+            }),
+          res,
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/orchestration/needs-you") {
+        const statusParam = parsedUrl.searchParams.get("status");
+        const status =
+          statusParam === "open" || statusParam === "resolved"
+            ? statusParam
+            : undefined;
+        void respondJson(res, 200, async () =>
+          orchestrationHandlers["orchestration.needsYou.list"]({ status }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/orchestration/memory") {
+        const assistantId = parsedUrl.searchParams.get("assistantId") ?? undefined;
+        void respondJson(res, 200, async () =>
+          orchestrationHandlers["orchestration.memory.get"]({ assistantId }),
+        );
         return;
       }
     }
