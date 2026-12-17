@@ -1,10 +1,25 @@
 import { AssistantConfigStore } from "./assistants/assistant-config.js";
-import { DelistedAssistantIds, HiddenAssistantIds } from "./assistants/assistant-list-state.js";
+import {
+  DelistedAssistantIds,
+  HiddenAssistantIds,
+} from "./assistants/assistant-list-state.js";
 import {
   loadAssistantsState,
   saveAssistantsState,
 } from "./assistants/persistence.js";
-import { createPgPool, initSchema, ensureDefaultTenant } from "./db/client.js";
+import { OrchestrationRuntimeEngine } from "./collaboration/orchestrator.js";
+import { loadGatewayEnv } from "./config/env.js";
+import { loadLocalEnvFiles } from "./config/load-local-env.js";
+import {
+  createPgPool,
+  ensureDefaultTenant,
+  initSchema,
+} from "./db/client.js";
+import {
+  PgOrchestrationStore,
+  SqliteOrchestrationStore,
+  type IOrchestrationStore,
+} from "./db/orchestration-store.js";
 import {
   loadAssistantsStatePg,
   saveAssistantsStatePg,
@@ -15,18 +30,20 @@ import {
   createPgTrainingProgressStore,
   createPgTrainingSessionStore,
 } from "./db/stores-pg.js";
-import { loadLocalEnvFiles } from "./config/load-local-env.js";
-import { loadGatewayEnv } from "./config/env.js";
 import { DeviceManager } from "./devices/device-manager.js";
-import { TrainingProgressStore } from "./training/training-store.js";
-import { TrainingSessionStore } from "./training/training-session-store.js";
 import { InboundOpenClawRegistry } from "./openclaw/inbound-registry.js";
 import { OpenClawGatewayService } from "./openclaw/service.js";
-import { OrchestrationRuntimeEngine } from "./collaboration/orchestrator.js";
-import { SessionStore } from "./sessions/session-store.js";
+import { verifyJwtHs256 } from "./server/auth-middleware.js";
 import { createHttpServer } from "./server/http-server.js";
+import {
+  attachNodeBridgeWs,
+  NodeBridgeRegistry,
+} from "./server/node-bridge-ws.js";
 import { attachOpenClawInboundWs } from "./server/openclaw-inbound-ws.js";
 import { attachGatewayWebSocketServer } from "./server/ws-server.js";
+import { SessionStore } from "./sessions/session-store.js";
+import { TrainingSessionStore } from "./training/training-session-store.js";
+import { TrainingProgressStore } from "./training/training-store.js";
 
 loadLocalEnvFiles();
 const env = loadGatewayEnv();
@@ -47,6 +64,7 @@ const delistedIds = new DelistedAssistantIds();
 let pgPool: import("pg").Pool | null = null;
 let assistantsSqlite: ReturnType<typeof openAssistantsSqlitePersistence> | null =
   null;
+let orchestrationStore: IOrchestrationStore;
 
 let sessions: import("./sessions/session-store.js").ISessionStore;
 let trainingProgress: import("./training/training-store.js").ITrainingProgressStore;
@@ -56,6 +74,9 @@ if (env.databaseUrl) {
   pgPool = createPgPool(env.databaseUrl);
   await initSchema(pgPool);
   await ensureDefaultTenant(pgPool);
+  orchestrationStore = new PgOrchestrationStore(pgPool);
+  await orchestrationStore.init();
+
   const loaded = await loadAssistantsStatePg(pgPool);
   if (loaded) {
     devices.loadFromSnapshot(loaded.devices);
@@ -68,8 +89,15 @@ if (env.databaseUrl) {
   sessions = pgSessions;
   trainingProgress = createPgTrainingProgressStore(pgPool);
   trainingSessions = createPgTrainingSessionStore(pgPool);
-  console.log("[gateway] Using PostgreSQL for assistants persistence");
+  console.log(
+    "[gateway] Using PostgreSQL for assistants and orchestration persistence",
+  );
 } else if (useJsonAssistants) {
+  orchestrationStore = new SqliteOrchestrationStore(
+    env.orchestrationSqlitePath,
+  );
+  await orchestrationStore.init();
+
   const loaded = await loadAssistantsState(assistantsDataPath);
   if (loaded) {
     devices.loadFromSnapshot(loaded.devices);
@@ -90,9 +118,14 @@ if (env.databaseUrl) {
   trainingProgress = new TrainingProgressStore();
   trainingSessions = new TrainingSessionStore();
   console.log(
-    `[gateway] Using JSON assistants persistence at ${assistantsDataPath}`,
+    `[gateway] Using JSON assistants persistence (${assistantsDataPath}) and SQLite orchestration persistence (${env.orchestrationSqlitePath})`,
   );
 } else {
+  orchestrationStore = new SqliteOrchestrationStore(
+    env.orchestrationSqlitePath,
+  );
+  await orchestrationStore.init();
+
   assistantsSqlite = openAssistantsSqlitePersistence(assistantsSqlitePath, {
     jsonFallbackPath: assistantsDataPath,
   });
@@ -116,14 +149,19 @@ if (env.databaseUrl) {
   trainingProgress = new TrainingProgressStore();
   trainingSessions = new TrainingSessionStore();
   console.log(
-    `[gateway] Using SQLite assistants persistence at ${assistantsSqlitePath}`,
+    `[gateway] Using SQLite persistence (assistants: ${assistantsSqlitePath}, orchestration: ${env.orchestrationSqlitePath})`,
   );
 }
 
-const inboundTokens = new Set<string>();
+const inboundTokens = new Set<string>(env.auth.nodeTokens ?? []);
 if (env.openClaw.inboundToken) inboundTokens.add(env.openClaw.inboundToken);
 if (env.openClaw.token) inboundTokens.add(env.openClaw.token);
+
 const openClawInboundRegistry = new InboundOpenClawRegistry(inboundTokens, {
+  verifyToken: (token) => {
+    const res = verifyJwtHs256(token, env.auth.jwtSecret);
+    return res.ok ? { ok: true, tenantId: res.claims.tenantId } : { ok: false };
+  },
   onConnectionClosed: (id) => {
     const existing = devices.get(id);
     devices.upsert({
@@ -134,6 +172,13 @@ const openClawInboundRegistry = new InboundOpenClawRegistry(inboundTokens, {
       name: existing?.name,
     });
   },
+});
+
+const nodeBridge = new NodeBridgeRegistry({
+  validTokens: inboundTokens,
+  jwtSecret: env.auth.jwtSecret,
+  store: orchestrationStore,
+  devices,
 });
 
 const openClaw = new OpenClawGatewayService({
@@ -158,7 +203,11 @@ const orchestration = new OrchestrationRuntimeEngine({
   openClaw,
   assistantConfig,
   persistAssistantsData,
+  store: orchestrationStore,
+  nodeBridge,
+  seedDefaultRun: env.seedShowcase,
 });
+await orchestration.init();
 
 const server = createHttpServer({
   devices,
@@ -170,9 +219,13 @@ const server = createHttpServer({
   hiddenIds,
   delistedIds,
   orchestration,
+  orchestrationStore,
+  nodeBridge,
+  auth: env.auth,
   persistAssistantsData,
   pool: pgPool || undefined,
 });
+
 attachGatewayWebSocketServer({
   server,
   path: env.wsPath,
@@ -186,6 +239,12 @@ attachGatewayWebSocketServer({
   persistAssistantsData,
 });
 
+attachNodeBridgeWs({
+  server,
+  path: env.nodeBridgeWsPath,
+  registry: nodeBridge,
+});
+
 if (env.openClaw.inboundWsPath) {
   attachOpenClawInboundWs({
     server,
@@ -193,6 +252,7 @@ if (env.openClaw.inboundWsPath) {
     registry: openClawInboundRegistry,
     devices,
     hiddenIds,
+    nodeBridge,
   });
 }
 
@@ -213,13 +273,27 @@ server.listen(env.port, () => {
     ? `, OpenClaw inbound: ${env.openClaw.inboundWsPath}`
     : "";
   console.log(
-    `AIFutureCity gateway listening on http://localhost:${env.port} (ws: ${env.wsPath}${inboundHint})`,
+    `AIFutureCity gateway listening on http://localhost:${env.port} (ws: ${env.wsPath}, node-bridge: ${env.nodeBridgeWsPath}${inboundHint}, auth: ${env.auth.mode})`,
   );
 });
 
-process.on("SIGINT", async () => {
+let shuttingDown = false;
+async function shutdown(): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  orchestration.dispose();
+  nodeBridge.closeAll();
+  openClawInboundRegistry.closeAll();
   await openClaw.disconnect();
+  await orchestrationStore.close();
   if (pgPool) await pgPool.end();
   assistantsSqlite?.close();
   server.close(() => process.exit(0));
+}
+
+process.on("SIGINT", () => {
+  void shutdown();
+});
+process.on("SIGTERM", () => {
+  void shutdown();
 });

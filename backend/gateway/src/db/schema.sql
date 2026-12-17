@@ -395,6 +395,120 @@ CREATE INDEX IF NOT EXISTS task_queue_status ON task_queue(status);
 CREATE INDEX IF NOT EXISTS task_queue_type ON task_queue(type);
 CREATE INDEX IF NOT EXISTS task_queue_priority ON task_queue(priority);
 
+-- 22) Execution Nodes (多连接宿主机节点池 /ws/node-bridge)
+CREATE TABLE IF NOT EXISTS execution_nodes (
+  node_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  host_type TEXT NOT NULL,
+  hostname TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'offline' CHECK (status IN ('idle', 'busy', 'draining', 'offline')),
+  active_slots INT NOT NULL DEFAULT 0,
+  max_slots INT NOT NULL DEFAULT 1,
+  capabilities_json JSONB NOT NULL DEFAULT '{}',
+  repo_roots_json JSONB NOT NULL DEFAULT '[]',
+  last_heartbeat_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  PRIMARY KEY (tenant_id, node_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_nodes_tenant_status ON execution_nodes(tenant_id, status);
+
+-- 23) Orchestration Runs (DAG 编排批次)
+CREATE TABLE IF NOT EXISTS orchestration_runs (
+  run_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  workspace_id TEXT NOT NULL DEFAULT 'workspace-demo',
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  repo_root TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'needs_you', 'completed', 'failed')),
+  runtime_mode TEXT NOT NULL DEFAULT 'live',
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orchestration_runs_tenant_updated ON orchestration_runs(tenant_id, updated_at DESC);
+
+-- 24) Orchestration Tasks (编排子任务 DAG 节点)
+CREATE TABLE IF NOT EXISTS orchestration_tasks (
+  task_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  depends_on_json JSONB NOT NULL DEFAULT '[]',
+  spec_json JSONB NOT NULL DEFAULT '{}',
+  preferred_dialect TEXT NOT NULL,
+  worktree_mode TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'ready', 'dispatched', 'needs_you', 'settled', 'failed')),
+  active_dispatch_id TEXT,
+  receipt_json JSONB,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_run_status ON orchestration_tasks(run_id, status);
+
+-- 25) Orchestration Dispatches (Worker 派发实例与 Worktree 租约)
+CREATE TABLE IF NOT EXISTS orchestration_dispatches (
+  dispatch_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL,
+  assistant_id TEXT NOT NULL,
+  node_id TEXT,
+  agent_dialect TEXT NOT NULL,
+  effort TEXT NOT NULL,
+  worktree_lease_json JSONB NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL CHECK (status IN ('working', 'waiting_reply', 'closed', 'exited', 'lost')),
+  liveness TEXT NOT NULL CHECK (liveness IN ('verified_alive', 'confirmed_exited', 'unverifiable')),
+  hold_mail_id TEXT,
+  hold_expires_at BIGINT,
+  keep_open BOOLEAN NOT NULL DEFAULT FALSE,
+  follow_up_count INT NOT NULL DEFAULT 0,
+  last_output_snippet TEXT,
+  metadata_json JSONB NOT NULL DEFAULT '{}',
+  started_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orchestration_dispatches_run_task ON orchestration_dispatches(run_id, task_id);
+CREATE INDEX IF NOT EXISTS idx_orchestration_dispatches_node_status ON orchestration_dispatches(node_id, status);
+
+-- 26) Orchestration Mail (反应式唤醒信箱账本)
+CREATE TABLE IF NOT EXISTS orchestration_mail (
+  mail_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
+  dispatch_id TEXT,
+  task_id TEXT,
+  type TEXT NOT NULL CHECK (type IN ('status', 'question', 'reply', 'handoff', 'escalation', 'worker_done')),
+  from_actor TEXT NOT NULL,
+  to_actor TEXT NOT NULL,
+  body TEXT NOT NULL,
+  metadata_json JSONB NOT NULL DEFAULT '{}',
+  created_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_orchestration_mail_run_created ON orchestration_mail(run_id, created_at);
+
+-- 27) Orchestration Needs You (人工决策门禁队列)
+CREATE TABLE IF NOT EXISTS orchestration_needs_you (
+  item_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL,
+  dispatch_id TEXT NOT NULL,
+  mail_id TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'decision_question',
+  title TEXT NOT NULL DEFAULT '',
+  question TEXT NOT NULL,
+  options_json JSONB,
+  retry_allowed BOOLEAN NOT NULL DEFAULT FALSE,
+  status TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+  resolution TEXT,
+  created_at BIGINT NOT NULL,
+  resolved_at BIGINT
+);
+
+CREATE INDEX IF NOT EXISTS idx_orchestration_needs_you_run_status ON orchestration_needs_you(run_id, status);
+
 -- Default tenant for development
 INSERT INTO tenants (id, name, slug, type, plan, status)
 VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'Default Tenant', 'default', 'individual', 'free', 'active')

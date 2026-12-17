@@ -5,6 +5,10 @@ import { WebSocketServer } from "ws";
 import type { HiddenAssistantIds } from "../assistants/assistant-list-state.js";
 import type { DeviceManager } from "../devices/device-manager.js";
 import type { InboundOpenClawRegistry } from "../openclaw/inbound-registry.js";
+import {
+  registerWsUpgradeRoute,
+  type NodeBridgeRegistry,
+} from "./node-bridge-ws.js";
 
 export function attachOpenClawInboundWs(params: {
   server: http.Server;
@@ -12,13 +16,13 @@ export function attachOpenClawInboundWs(params: {
   registry: InboundOpenClawRegistry;
   devices: DeviceManager;
   hiddenIds: HiddenAssistantIds;
+  /** Optional unified NodeBridgeRegistry so legacy `/ws/openclaw-inbound` bridges also appear in `GET /api/nodes`. */
+  nodeBridge?: NodeBridgeRegistry;
 }) {
-  const wss = new WebSocketServer({
-    server: params.server,
-    path: params.path,
-  });
+  const wss = new WebSocketServer({ noServer: true });
+  registerWsUpgradeRoute(params.server, params.path, wss);
 
-  wss.on("connection", (socket, req) => {
+  wss.on("connection", (socket) => {
     let registered = false;
 
     socket.send(
@@ -31,7 +35,13 @@ export function attachOpenClawInboundWs(params: {
 
     const onMessage = (raw: Buffer | ArrayBuffer | Buffer[]) => {
       const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
-      let parsed: { type?: string; token?: string; assistantId?: string; defaultAgentId?: string };
+      let parsed: {
+        type?: string;
+        token?: string;
+        assistantId?: string;
+        defaultAgentId?: string;
+        hostname?: string;
+      };
       try {
         parsed = JSON.parse(text) as typeof parsed;
       } catch {
@@ -53,7 +63,9 @@ export function attachOpenClawInboundWs(params: {
         socket,
         token,
         typeof parsed.assistantId === "string" ? parsed.assistantId : undefined,
-        typeof parsed.defaultAgentId === "string" ? parsed.defaultAgentId : undefined,
+        typeof parsed.defaultAgentId === "string"
+          ? parsed.defaultAgentId
+          : undefined,
       );
 
       if (result.ok) {
@@ -66,6 +78,15 @@ export function attachOpenClawInboundWs(params: {
           name: result.assistantId,
         });
         params.hiddenIds.remove(result.assistantId);
+        params.nodeBridge?.registerLegacyOpenClawNode({
+          nodeId: result.assistantId,
+          socket,
+          tenantId: result.tenantId,
+          hostname:
+            typeof parsed.hostname === "string" && parsed.hostname.trim()
+              ? parsed.hostname.trim()
+              : result.assistantId,
+        });
         socket.removeListener("message", onMessage);
         socket.send(
           JSON.stringify({

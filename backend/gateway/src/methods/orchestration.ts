@@ -4,6 +4,7 @@ import type {
   HostPlacementTarget,
   OrchestrationMailType,
   OrchestrationRuntimeEngine,
+  TaskSpec,
   WorktreeIsolationMode,
 } from "../collaboration/orchestrator.js";
 
@@ -41,6 +42,7 @@ export function createOrchestrationMethods(deps: {
     "orchestration.runs.create": async (params: unknown) => {
       const p = (params && typeof params === "object" ? params : {}) as {
         workspaceId?: string;
+        tenantId?: string;
         title?: string;
         goal?: string;
         repository?: string;
@@ -51,6 +53,7 @@ export function createOrchestrationMethods(deps: {
           dependsOnKeys?: string[];
           preferredDialect?: AgentDialectId;
           worktreeMode?: WorktreeIsolationMode;
+          spec?: Partial<TaskSpec>;
         }>;
       };
       if (!p.title || typeof p.title !== "string") {
@@ -58,6 +61,7 @@ export function createOrchestrationMethods(deps: {
       }
       return orchestration.createRun({
         workspaceId: p.workspaceId,
+        tenantId: p.tenantId,
         title: p.title,
         goal: typeof p.goal === "string" && p.goal.trim() ? p.goal : p.title,
         repository: p.repository,
@@ -70,12 +74,17 @@ export function createOrchestrationMethods(deps: {
       const p = (params && typeof params === "object" ? params : {}) as {
         runId?: string;
         taskId?: string;
+        nodeId?: string;
+        command?: string;
+        repoRoot?: string;
+        gateCommand?: string;
         assistantId?: string;
         agentDialect?: AgentDialectId;
         effort?: AgentEffortLevel;
         worktreeMode?: WorktreeIsolationMode;
         hostPlacement?: HostPlacementTarget;
         keepOpen?: boolean;
+        allowSimulated?: boolean;
       };
       if (!p.runId || !p.taskId) {
         throw new Error("Missing runId or taskId");
@@ -83,12 +92,17 @@ export function createOrchestrationMethods(deps: {
       const dispatch = await orchestration.startDispatch({
         runId: p.runId,
         taskId: p.taskId,
+        nodeId: p.nodeId,
+        command: p.command,
+        repoRoot: p.repoRoot,
+        gateCommand: p.gateCommand,
         assistantId: p.assistantId,
         agentDialect: p.agentDialect,
         effort: p.effort,
         worktreeMode: p.worktreeMode,
         hostPlacement: p.hostPlacement,
         keepOpen: p.keepOpen,
+        allowSimulated: p.allowSimulated,
       });
       return {
         dispatch,
@@ -143,6 +157,9 @@ export function createOrchestrationMethods(deps: {
     "orchestration.dispatches.retry": async (params: unknown) => {
       const p = (params && typeof params === "object" ? params : {}) as {
         dispatchId?: string;
+        nodeId?: string;
+        command?: string;
+        repoRoot?: string;
         forceAfterHumanLivenessConfirm?: boolean;
       };
       if (!p.dispatchId) {
@@ -150,6 +167,9 @@ export function createOrchestrationMethods(deps: {
       }
       const dispatch = await orchestration.retryDispatch({
         dispatchId: p.dispatchId,
+        nodeId: p.nodeId,
+        command: p.command,
+        repoRoot: p.repoRoot,
         forceAfterHumanLivenessConfirm: Boolean(
           p.forceAfterHumanLivenessConfirm,
         ),
@@ -158,6 +178,20 @@ export function createOrchestrationMethods(deps: {
         dispatch,
         snapshot: orchestration.getRunSnapshot(dispatch.runId),
       };
+    },
+
+    "orchestration.dispatches.cleanup": async (params: unknown) => {
+      const p = (params && typeof params === "object" ? params : {}) as {
+        dispatchId?: string;
+        force?: boolean;
+      };
+      if (!p.dispatchId) {
+        throw new Error("Missing dispatchId");
+      }
+      return orchestration.cleanupDispatchWorktree(
+        p.dispatchId,
+        Boolean(p.force),
+      );
     },
 
     "orchestration.mail.send": async (params: unknown) => {
@@ -174,11 +208,13 @@ export function createOrchestrationMethods(deps: {
       if (!p.runId || !p.body) {
         throw new Error("Missing runId or body");
       }
-      const mail = orchestration.sendMail({
+      const mail = await orchestration.sendMail({
         runId: p.runId,
         dispatchId: p.dispatchId,
         from: p.from || "human-operator",
-        to: p.to || (p.dispatchId ? `dispatch:${p.dispatchId}` : "coordinator"),
+        to:
+          p.to ||
+          (p.dispatchId ? `dispatch:${p.dispatchId}` : "coordinator"),
         type: p.type ?? "handoff",
         subject: p.subject || "Workspace steering message",
         body: p.body,

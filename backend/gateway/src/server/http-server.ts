@@ -1,5 +1,7 @@
 import http from "node:http";
 
+import type { ListNodesResponse, NodeStatus } from "@aifc/protocol";
+
 import type {
   AssistantConfigPayload,
   AssistantConfigStore,
@@ -10,15 +12,29 @@ import {
   costMonthlyLimitBlocks,
   estimateTokensM,
 } from "../assistants/assistant-config-policy.js";
-import type { DeviceManager } from "../devices/device-manager.js";
-import type { RegisteredDevice } from "../devices/device-manager.js";
-import type { DelistedAssistantIds } from "../assistants/assistant-list-state.js";
-import type { HiddenAssistantIds } from "../assistants/assistant-list-state.js";
+import type {
+  DelistedAssistantIds,
+  HiddenAssistantIds,
+} from "../assistants/assistant-list-state.js";
+import { OrchestrationRuntimeEngine } from "../collaboration/orchestrator.js";
+import type { PgPool } from "../db/client.js";
+import type { IOrchestrationStore } from "../db/orchestration-store.js";
+import type {
+  DeviceManager,
+  RegisteredDevice,
+} from "../devices/device-manager.js";
 import { getAssistantsList, getAssistantsListRaw } from "../methods/assistants.js";
+import { createMarketplaceMethods } from "../methods/marketplace.js";
+import { createOrchestrationMethods } from "../methods/orchestration.js";
+import { createMarketplaceTaskMethods } from "../methods/tasks.js";
+import { createTenantMethods } from "../methods/tenants.js";
 import type { OpenClawGatewayService } from "../openclaw/service.js";
+import { createOpenClawClusterService } from "../services/openclaw-cluster.js";
+import { createTaskQueueService } from "../services/task-queue.js";
+import { createTeamService } from "../services/team-service.js";
+import { createTeamTaskService } from "../services/team-task-service.js";
 import type { ISessionStore } from "../sessions/session-store.js";
-import type { ITrainingProgressStore } from "../training/training-store.js";
-import type { ITrainingSessionStore } from "../training/training-session-store.js";
+import { DEFAULT_TENANT_ID } from "../tenant-context.js";
 import {
   analyzeTask,
   evaluateChat,
@@ -27,31 +43,87 @@ import {
   getAssistantTools,
   injectToolHints,
 } from "../training/training-handlers.js";
-import type { PgPool } from "../db/client.js";
-import { createMarketplaceMethods } from "../methods/marketplace.js";
-import { createTenantMethods } from "../methods/tenants.js";
-import { createMarketplaceTaskMethods } from "../methods/tasks.js";
-import { createOpenClawClusterService } from "../services/openclaw-cluster.js";
-import { createTeamTaskService } from "../services/team-task-service.js";
-import { createTeamService } from "../services/team-service.js";
-import { createTaskQueueService } from "../services/task-queue.js";
-import { OrchestrationRuntimeEngine } from "../collaboration/orchestrator.js";
-import { createOrchestrationMethods } from "../methods/orchestration.js";
+import type { ITrainingSessionStore } from "../training/training-session-store.js";
+import type { ITrainingProgressStore } from "../training/training-store.js";
+import {
+  applyCorsHeaders,
+  authenticateHttpRequest,
+  resolveAuthConfigFromEnv,
+  resolvePgTenantId,
+  signJwtHs256,
+  type AuthConfig,
+} from "./auth-middleware.js";
+import type { NodeBridgeRegistry } from "./node-bridge-ws.js";
 
 const ASSISTANT_CONFIG_PATH_RE = /^\/api\/assistants\/([^/]+)\/config$/;
 const ASSISTANT_TOOLS_PATH_RE = /^\/api\/assistants\/([^/]+)\/tools$/;
 const ASSISTANT_CONNECTION_PATH_RE = /^\/api\/assistants\/([^/]+)\/connection$/;
-const ASSISTANT_TEST_CONNECTION_PATH_RE = /^\/api\/assistants\/([^/]+)\/test-connection$/;
-const ASSISTANT_TRAINING_CHAT_SEND_RE = /^\/api\/assistants\/([^/]+)\/training\/chat\/send$/;
-const ASSISTANT_TRAINING_CHAT_EVAL_RE = /^\/api\/assistants\/([^/]+)\/training\/chat\/evaluate$/;
-const ASSISTANT_TRAINING_EXEC_TEST_RE = /^\/api\/assistants\/([^/]+)\/training\/exec\/test$/;
-const ASSISTANT_TRAINING_EXEC_INJECT_RE = /^\/api\/assistants\/([^/]+)\/training\/exec\/inject$/;
-const ASSISTANT_TRAINING_TASK_ANALYZE_RE = /^\/api\/assistants\/([^/]+)\/training\/task\/analyze$/;
-const ASSISTANT_TRAINING_TASK_CHAIN_RE = /^\/api\/assistants\/([^/]+)\/training\/task\/chain$/;
-const ASSISTANT_TRAINING_PROGRESS_RE = /^\/api\/assistants\/([^/]+)\/training\/progress$/;
+const ASSISTANT_TEST_CONNECTION_PATH_RE =
+  /^\/api\/assistants\/([^/]+)\/test-connection$/;
+const ASSISTANT_TRAINING_CHAT_SEND_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/chat\/send$/;
+const ASSISTANT_TRAINING_CHAT_EVAL_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/chat\/evaluate$/;
+const ASSISTANT_TRAINING_EXEC_TEST_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/exec\/test$/;
+const ASSISTANT_TRAINING_EXEC_INJECT_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/exec\/inject$/;
+const ASSISTANT_TRAINING_TASK_ANALYZE_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/task\/analyze$/;
+const ASSISTANT_TRAINING_TASK_CHAIN_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/task\/chain$/;
+const ASSISTANT_TRAINING_PROGRESS_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/progress$/;
 const ASSISTANT_TASKS_RE = /^\/api\/assistants\/([^/]+)\/tasks$/;
-const ASSISTANT_TRAINING_SESSIONS_RE = /^\/api\/assistants\/([^/]+)\/training\/sessions$/;
-const ASSISTANT_TRAINING_SESSION_RE = /^\/api\/assistants\/([^/]+)\/training\/sessions\/([^/]+)$/;
+const ASSISTANT_TRAINING_SESSIONS_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/sessions$/;
+const ASSISTANT_TRAINING_SESSION_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/sessions\/([^/]+)$/;
+
+// Independent pathname regexes (eliminating dead `$`-anchor sub-route branches)
+const SKILL_BY_ID_RE = /^\/api\/skills\/([^/]+)$/;
+const ORDER_BY_ID_RE = /^\/api\/orders\/([^/]+)$/;
+const ESCROW_STATUS_BY_ORDER_RE = /^\/api\/payment\/escrow\/([^/]+)$/;
+
+const TENANT_OPENCLAW_RE = /^\/api\/tenants\/([^/]+)\/openclaw$/;
+const TENANT_USERS_RE = /^\/api\/tenants\/([^/]+)\/users$/;
+const TENANT_BY_ID_RE = /^\/api\/tenants\/([^/]+)$/;
+
+const TASK_CLAIM_RE = /^\/api\/tasks\/([^/]+)\/claim$/;
+const TASK_ASSIGN_RE = /^\/api\/tasks\/([^/]+)\/assign$/;
+const TASK_MATCH_RE = /^\/api\/tasks\/([^/]+)\/match$/;
+const TASK_SUBTASKS_RE = /^\/api\/tasks\/([^/]+)\/subtasks$/;
+const TASK_PROGRESS_RE = /^\/api\/tasks\/([^/]+)\/progress$/;
+const TASK_BY_ID_RE = /^\/api\/tasks\/([^/]+)$/;
+
+const TEAM_TRANSFER_RE = /^\/api\/teams\/([^/]+)\/transfer$/;
+const TEAM_MEMBER_BY_ID_RE = /^\/api\/teams\/([^/]+)\/members\/([^/]+)$/;
+const TEAM_MEMBERS_RE = /^\/api\/teams\/([^/]+)\/members$/;
+const TEAM_LEAVE_RE = /^\/api\/teams\/([^/]+)\/leave$/;
+const TEAM_ACCEPT_RE = /^\/api\/teams\/([^/]+)\/accept$/;
+const TEAM_BY_ID_RE = /^\/api\/teams\/([^/]+)$/;
+
+const QUEUE_BY_ID_RE = /^\/api\/queue\/([^/]+)$/;
+
+const CLUSTER_INSTANCE_HEARTBEAT_RE =
+  /^\/api\/cluster\/instances\/([^/]+)\/heartbeat$/;
+const CLUSTER_INSTANCE_LOAD_RE = /^\/api\/cluster\/instances\/([^/]+)\/load$/;
+const CLUSTER_INSTANCE_BY_ID_RE = /^\/api\/cluster\/instances\/([^/]+)$/;
+
+const SUBTASK_ASSIGN_RE = /^\/api\/subtasks\/([^/]+)\/assign$/;
+const SUBTASK_COMPLETE_RE = /^\/api\/subtasks\/([^/]+)\/complete$/;
+const SUBTASK_BY_ID_RE = /^\/api\/subtasks\/([^/]+)$/;
+
+function parseOptionalInt(
+  raw: string | null,
+  defaultVal: number,
+  minVal: number,
+): number {
+  if (raw === null || raw.trim() === "") return defaultVal;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < minVal) return defaultVal;
+  return parsed;
+}
 
 export function createHttpServer(deps: {
   devices: DeviceManager;
@@ -63,27 +135,39 @@ export function createHttpServer(deps: {
   hiddenIds: HiddenAssistantIds;
   delistedIds: DelistedAssistantIds;
   orchestration?: OrchestrationRuntimeEngine;
+  orchestrationStore?: IOrchestrationStore;
+  nodeBridge?: NodeBridgeRegistry;
+  auth?: Partial<AuthConfig>;
   pool?: PgPool;
   /** Optional: persist assistants state after mutations (e.g. to file). */
   persistAssistantsData?: () => void | Promise<void>;
 }) {
+  const authConfig = resolveAuthConfigFromEnv(deps.auth);
+
   const orchestrationEngine =
     deps.orchestration ??
     new OrchestrationRuntimeEngine({
       openClaw: deps.openClaw,
       assistantConfig: deps.assistantConfig,
       persistAssistantsData: deps.persistAssistantsData,
+      store: deps.orchestrationStore,
+      nodeBridge: deps.nodeBridge,
     });
   const orchestrationHandlers = createOrchestrationMethods({
     orchestration: orchestrationEngine,
   });
-  // 创建 marketplace 方法处理器
-  let marketplaceHandlers: ReturnType<typeof createMarketplaceMethods> | null = null;
+
+  let marketplaceHandlers: ReturnType<typeof createMarketplaceMethods> | null =
+    null;
   let tenantHandlers: ReturnType<typeof createTenantMethods> | null = null;
-  let taskHandlers: ReturnType<typeof createMarketplaceTaskMethods> | null = null;
-  let openClawClusterHandlers: ReturnType<typeof createOpenClawClusterService> | null = null;
+  let taskHandlers: ReturnType<typeof createMarketplaceTaskMethods> | null =
+    null;
+  let openClawClusterHandlers: ReturnType<
+    typeof createOpenClawClusterService
+  > | null = null;
   let teamHandlers: ReturnType<typeof createTeamService> | null = null;
-  let taskQueueHandlers: ReturnType<typeof createTaskQueueService> | null = null;
+  let taskQueueHandlers: ReturnType<typeof createTaskQueueService> | null =
+    null;
   let teamTaskHandlers: ReturnType<typeof createTeamTaskService> | null = null;
 
   if (deps.pool) {
@@ -95,8 +179,13 @@ export function createHttpServer(deps: {
     taskQueueHandlers = createTaskQueueService({ pool: deps.pool });
     teamTaskHandlers = createTeamTaskService({ pool: deps.pool });
   }
+
   return http.createServer((req, res) => {
-    setCorsHeaders(res);
+    const urlObj = new URL(req.url ?? "/", "http://localhost");
+    const pathname = urlObj.pathname;
+    const query = urlObj.searchParams;
+
+    applyCorsHeaders(req, res, authConfig);
 
     if (req.method === "OPTIONS") {
       res.writeHead(204);
@@ -104,7 +193,10 @@ export function createHttpServer(deps: {
       return;
     }
 
-    if (req.url === "/healthz") {
+    // ========================================
+    // Whitelisted Endpoints (`/healthz` & `/api/auth/dev-token`)
+    // ========================================
+    if (req.method === "GET" && pathname === "/healthz") {
       void respondJson(res, 200, async () => ({
         ok: true,
         service: "gateway",
@@ -114,7 +206,78 @@ export function createHttpServer(deps: {
       return;
     }
 
-    if (req.url === "/api/overview") {
+    if (req.method === "POST" && pathname === "/api/auth/dev-token") {
+      if (authConfig.nodeEnv === "production") {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "FORBIDDEN",
+              message: "POST /api/auth/dev-token is disabled in production",
+            },
+          }),
+        );
+        return;
+      }
+
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const userId =
+            typeof body.userId === "string" && body.userId.trim()
+              ? body.userId.trim()
+              : typeof body.sub === "string" && body.sub.trim()
+                ? body.sub.trim()
+                : "dev-user-001";
+          const sub =
+            typeof body.sub === "string" && body.sub.trim()
+              ? body.sub.trim()
+              : userId;
+          const tenantId =
+            typeof body.tenantId === "string" && body.tenantId.trim()
+              ? body.tenantId.trim()
+              : DEFAULT_TENANT_ID;
+          const role =
+            typeof body.role === "string" && body.role.trim()
+              ? body.role.trim()
+              : "admin";
+          const expiresInSec =
+            typeof body.expiresInSec === "number"
+              ? body.expiresInSec
+              : undefined;
+
+          const minted = signJwtHs256(
+            { sub, userId, tenantId, role, expiresInSec },
+            authConfig.jwtSecret,
+          );
+          return {
+            ok: true,
+            token: minted.token,
+            sub: minted.claims.sub,
+            userId: minted.claims.userId,
+            tenantId: minted.claims.tenantId,
+            role: minted.claims.role,
+            expiresAt: minted.expiresAt,
+          };
+        },
+        res,
+      );
+      return;
+    }
+
+    // ========================================
+    // Unified Authentication Middleware
+    // ========================================
+    const authCtx = authenticateHttpRequest(req, res, pathname, authConfig);
+    if (!authCtx) {
+      return;
+    }
+
+    // ========================================
+    // Core Overview, OpenClaw, Nodes & Assistants API
+    // ========================================
+    if (req.method === "GET" && pathname === "/api/overview") {
       void respondJson(res, 200, async () => ({
         devices: deps.devices.list(),
         sessions: await deps.sessions.list(),
@@ -123,12 +286,12 @@ export function createHttpServer(deps: {
       return;
     }
 
-    if (req.url === "/api/openclaw/agents") {
+    if (req.method === "GET" && pathname === "/api/openclaw/agents") {
       void respondJson(res, 200, async () => deps.openClaw.listAgents());
       return;
     }
 
-    if (req.method === "POST" && req.url === "/api/openclaw/platform-token") {
+    if (req.method === "POST" && pathname === "/api/openclaw/platform-token") {
       void respondJson(res, 200, async () => {
         const raw = await readRequestBody(req);
         const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
@@ -139,7 +302,40 @@ export function createHttpServer(deps: {
       return;
     }
 
-    if (req.method === "GET" && req.url === "/api/assistants") {
+    if (req.method === "GET" && pathname === "/api/nodes") {
+      const tenantParam =
+        query.get("tenantId") ??
+        (authCtx.authenticated ? authCtx.tenantId : undefined);
+      const rawStatus = query.get("status");
+      const statusFilter: NodeStatus | undefined =
+        rawStatus === "idle" ||
+        rawStatus === "busy" ||
+        rawStatus === "draining" ||
+        rawStatus === "offline"
+          ? rawStatus
+          : undefined;
+
+      void respondJson(res, 200, async (): Promise<ListNodesResponse> => {
+        if (deps.nodeBridge) {
+          const nodes = await deps.nodeBridge.listMergedNodes({
+            tenantId: tenantParam,
+            status: statusFilter,
+          });
+          return { ok: true, nodes };
+        }
+        if (deps.orchestrationStore) {
+          const nodes = await deps.orchestrationStore.listNodes({
+            tenantId: tenantParam,
+            status: statusFilter,
+          });
+          return { ok: true, nodes };
+        }
+        return { ok: true, nodes: [] };
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/assistants") {
       void respondJson(res, 200, async () =>
         getAssistantsList({
           devices: deps.devices,
@@ -151,15 +347,13 @@ export function createHttpServer(deps: {
       return;
     }
 
-    if (req.method === "POST" && req.url === "/api/assistants/register") {
+    if (req.method === "POST" && pathname === "/api/assistants/register") {
       void handleRegisterAssistant(req, res, deps);
       return;
     }
 
-    const path = (req.url ?? "").split("?")[0];
-
     // GET /api/assistants/:id, DELETE /api/assistants/:id, PATCH /api/assistants/:id
-    const assistantIdMatch = path.match(/^\/api\/assistants\/([^/]+)$/);
+    const assistantIdMatch = pathname.match(/^\/api\/assistants\/([^/]+)$/);
     if (assistantIdMatch) {
       const id = assistantIdMatch[1];
       if (req.method === "GET") {
@@ -177,70 +371,72 @@ export function createHttpServer(deps: {
     }
 
     // B3: GET /api/assistants/:id/tools
-    const toolsMatch = path.match(ASSISTANT_TOOLS_PATH_RE);
+    const toolsMatch = pathname.match(ASSISTANT_TOOLS_PATH_RE);
     if (toolsMatch && req.method === "GET") {
       void handleTrainingTools(req, res, toolsMatch[1], deps);
       return;
     }
 
     // Connection config: POST /api/assistants/:id/connection
-    const connectionMatch = path.match(ASSISTANT_CONNECTION_PATH_RE);
+    const connectionMatch = pathname.match(ASSISTANT_CONNECTION_PATH_RE);
     if (connectionMatch && req.method === "POST") {
       void handleConnection(req, res, connectionMatch[1], deps);
       return;
     }
 
     // Test connection: POST /api/assistants/:id/test-connection
-    const testConnectionMatch = path.match(ASSISTANT_TEST_CONNECTION_PATH_RE);
+    const testConnectionMatch = pathname.match(
+      ASSISTANT_TEST_CONNECTION_PATH_RE,
+    );
     if (testConnectionMatch && req.method === "POST") {
       void handleTestConnection(req, res, testConnectionMatch[1], deps);
       return;
     }
 
     // TC: POST /api/assistants/:id/training/chat/send
-    const chatSendMatch = path.match(ASSISTANT_TRAINING_CHAT_SEND_RE);
+    const chatSendMatch = pathname.match(ASSISTANT_TRAINING_CHAT_SEND_RE);
     if (chatSendMatch && req.method === "POST") {
       void handleTrainingChatSend(req, res, chatSendMatch[1], deps);
       return;
     }
 
     // B1: POST /api/assistants/:id/training/chat/evaluate
-    const chatEvalMatch = path.match(ASSISTANT_TRAINING_CHAT_EVAL_RE);
+    const chatEvalMatch = pathname.match(ASSISTANT_TRAINING_CHAT_EVAL_RE);
     if (chatEvalMatch && req.method === "POST") {
       void handleChatEvaluate(req, res, chatEvalMatch[1], deps);
       return;
     }
 
     // B4: POST /api/assistants/:id/training/exec/test
-    const execTestMatch = path.match(ASSISTANT_TRAINING_EXEC_TEST_RE);
+    const execTestMatch = pathname.match(ASSISTANT_TRAINING_EXEC_TEST_RE);
     if (execTestMatch && req.method === "POST") {
       void handleExecTest(req, res, execTestMatch[1], deps);
       return;
     }
 
     // B5: POST /api/assistants/:id/training/exec/inject
-    const execInjectMatch = path.match(ASSISTANT_TRAINING_EXEC_INJECT_RE);
+    const execInjectMatch = pathname.match(ASSISTANT_TRAINING_EXEC_INJECT_RE);
     if (execInjectMatch && req.method === "POST") {
       void handleExecInject(req, res, execInjectMatch[1], deps);
       return;
     }
 
     // B7: POST /api/assistants/:id/training/task/analyze
-    const taskAnalyzeMatch = path.match(ASSISTANT_TRAINING_TASK_ANALYZE_RE);
+    const taskAnalyzeMatch = pathname.match(ASSISTANT_TRAINING_TASK_ANALYZE_RE);
     if (taskAnalyzeMatch && req.method === "POST") {
       void handleTaskAnalyze(req, res, taskAnalyzeMatch[1], deps);
       return;
     }
 
     // B8: POST /api/assistants/:id/training/task/chain
-    const taskChainMatch = path.match(ASSISTANT_TRAINING_TASK_CHAIN_RE);
+    const taskChainMatch = pathname.match(ASSISTANT_TRAINING_TASK_CHAIN_RE);
     if (taskChainMatch && req.method === "POST") {
       void handleTaskChain(req, res, taskChainMatch[1], deps);
       return;
     }
 
     // B10: GET/POST /api/assistants/:id/training/progress
-    const progressMatch = path.match(ASSISTANT_TRAINING_PROGRESS_RE);
+    const progressMatch = pathname.match(ASSISTANT_TRAINING_PROGRESS_RE);
     if (progressMatch) {
       if (req.method === "GET") {
         void handleGetTrainingProgress(req, res, progressMatch[1], deps);
@@ -253,27 +449,33 @@ export function createHttpServer(deps: {
     }
 
     // B9: GET /api/assistants/:id/tasks
-    const tasksMatch = path.match(ASSISTANT_TASKS_RE);
+    const tasksMatch = pathname.match(ASSISTANT_TASKS_RE);
     if (tasksMatch && req.method === "GET") {
       void handleAssistantTasks(req, res, tasksMatch[1], deps);
       return;
     }
 
     // B11: POST /api/assistants/:id/training/sessions
-    const sessionsMatch = path.match(ASSISTANT_TRAINING_SESSIONS_RE);
+    const sessionsMatch = pathname.match(ASSISTANT_TRAINING_SESSIONS_RE);
     if (sessionsMatch && req.method === "POST") {
       void handleCreateTrainingSession(req, res, sessionsMatch[1], deps);
       return;
     }
 
     // B11: GET /api/assistants/:id/training/sessions/:sessionId
-    const sessionMatch = path.match(ASSISTANT_TRAINING_SESSION_RE);
+    const sessionMatch = pathname.match(ASSISTANT_TRAINING_SESSION_RE);
     if (sessionMatch && req.method === "GET") {
-      void handleGetTrainingSession(req, res, sessionMatch[1], sessionMatch[2], deps);
+      void handleGetTrainingSession(
+        req,
+        res,
+        sessionMatch[1],
+        sessionMatch[2],
+        deps,
+      );
       return;
     }
 
-    const configPathMatch = path.match(ASSISTANT_CONFIG_PATH_RE);
+    const configPathMatch = pathname.match(ASSISTANT_CONFIG_PATH_RE);
     if (configPathMatch) {
       const assistantId = configPathMatch[1];
       if (req.method === "GET") {
@@ -290,735 +492,1414 @@ export function createHttpServer(deps: {
     // Marketplace API (技能交易平台)
     // ========================================
 
-    if (marketplaceHandlers) {
-      // Skills API - Create
-      if (req.method === "POST" && req.url === "/api/skills") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["skills.create"](body);
-        }, res);
+    if (req.method === "POST" && pathname === "/api/skills") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["skills.create"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/skills") {
+      const category = query.get("category") ?? undefined;
+      const status = query.get("status") ?? undefined;
+      const ownerId = query.get("ownerId") ?? undefined;
+      const search = query.get("search") ?? undefined;
+      const sortBy = query.get("sortBy") ?? undefined;
+      const sortOrder = query.get("sortOrder") ?? undefined;
+      const limit = parseOptionalInt(query.get("limit"), 20, 1);
+      const offset = parseOptionalInt(query.get("offset"), 0, 0);
+
+      void respondJson(res, 200, async () => {
+        if (!marketplaceHandlers) {
+          return { items: [], total: 0, limit, offset };
+        }
+        return marketplaceHandlers["skills.list"]({
+          category,
+          status,
+          ownerId,
+          search,
+          sortBy,
+          sortOrder,
+          limit,
+          offset,
+        });
+      });
+      return;
+    }
+
+    const skillIdMatch = pathname.match(SKILL_BY_ID_RE);
+    if (skillIdMatch) {
+      const skillId = skillIdMatch[1];
+      if (req.method === "GET") {
+        if (!marketplaceHandlers) {
+          writeError(res, 404, "Skill not found", "SKILL_NOT_FOUND");
+          return;
+        }
+        void respondJson(res, 200, async () =>
+          marketplaceHandlers!["skills.get"]({ id: skillId }),
+        );
         return;
       }
-
-      // Skills API - List
-      if (req.method === "GET" && req.url === "/api/skills") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["skills.list"](body || {});
-        }, res);
+      if (req.method === "PATCH" || req.method === "PUT") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!marketplaceHandlers) {
+              throw new Error("PostgreSQL marketplace store is not configured");
+            }
+            return marketplaceHandlers["skills.update"]({
+              id: skillId,
+              ...body,
+            });
+          },
+          res,
+        );
         return;
       }
+      if (req.method === "DELETE") {
+        void handleJsonBody(
+          req,
+          async () => {
+            if (!marketplaceHandlers) {
+              throw new Error("PostgreSQL marketplace store is not configured");
+            }
+            return marketplaceHandlers["skills.setStatus"]({
+              id: skillId,
+              status: "archived",
+            });
+          },
+          res,
+        );
+        return;
+      }
+    }
 
-      // Skills API - Get by ID
-      const skillIdMatch = req.url?.match(/^\/api\/skills\/([a-f0-9-]+)$/);
-      if (skillIdMatch && marketplaceHandlers) {
-        const skillId = skillIdMatch[1];
-        if (req.method === "GET") {
-          void respondJson(res, 200, async () => {
-            return marketplaceHandlers!["skills.get"]({ id: skillId });
+    if (req.method === "POST" && pathname === "/api/orders") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["orders.create"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    const orderIdMatch = pathname.match(ORDER_BY_ID_RE);
+    if (orderIdMatch && req.method === "GET") {
+      if (!marketplaceHandlers) {
+        writeError(res, 404, "Order not found", "ORDER_NOT_FOUND");
+        return;
+      }
+      void respondJson(res, 200, async () =>
+        marketplaceHandlers!["orders.get"]({ id: orderIdMatch[1] }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/wallet/withdraw") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["wallet.withdraw"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/wallet") {
+      const userId = query.get("userId") ?? authCtx.userId ?? undefined;
+      if (!userId) {
+        writeError(res, 400, "Missing userId query parameter", "INVALID_QUERY");
+        return;
+      }
+      void respondJson(res, 200, async () => {
+        if (!marketplaceHandlers) {
+          return {
+            userId,
+            balance: 0,
+            frozen: 0,
+            totalEarned: 0,
+            totalWithdrawn: 0,
+          };
+        }
+        return marketplaceHandlers["wallet.get"]({ userId });
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/reviews") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["reviews.create"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/payment/status") {
+      void respondJson(res, 200, async () => {
+        if (!marketplaceHandlers) {
+          return { enabled: false };
+        }
+        const handler = marketplaceHandlers[
+          "payment.isEnabled"
+        ] as () => Promise<unknown>;
+        return handler();
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/payment/escrow") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["payment.createEscrow"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/payment/fund") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["payment.fund"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/payment/claim") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["payment.claimMilestone"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/payment/release") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["payment.releaseMilestone"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    const escrowStatusMatch = pathname.match(ESCROW_STATUS_BY_ORDER_RE);
+    if (escrowStatusMatch && req.method === "GET") {
+      void respondJson(res, 200, async () => {
+        if (!marketplaceHandlers) {
+          return { orderId: escrowStatusMatch[1], enabled: false };
+        }
+        return marketplaceHandlers["payment.getEscrowStatus"]({
+          orderId: escrowStatusMatch[1],
+        });
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/payment/verify") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!marketplaceHandlers) {
+            throw new Error("PostgreSQL marketplace store is not configured");
+          }
+          return marketplaceHandlers["payment.verify"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    // ========================================
+    // Tenant API (多租户)
+    // ========================================
+
+    if (req.method === "POST" && pathname === "/api/tenants") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!tenantHandlers) {
+            throw new Error("PostgreSQL tenant store is not configured");
+          }
+          return tenantHandlers["tenants.create"](body);
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/tenants") {
+      void respondJson(res, 200, async () => {
+        if (!tenantHandlers) {
+          return [
+            {
+              id: DEFAULT_TENANT_ID,
+              name: "Default Tenant",
+              slug: "default",
+              type: "individual",
+              plan: "free",
+              status: "active",
+              openclawConfig: null,
+              settings: {},
+            },
+          ];
+        }
+        return tenantHandlers["tenants.list"]({});
+      });
+      return;
+    }
+
+    const tenantOpenClawMatch = pathname.match(TENANT_OPENCLAW_RE);
+    if (tenantOpenClawMatch) {
+      const tenantId = resolvePgTenantId(tenantOpenClawMatch[1]);
+      if (req.method === "POST") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!tenantHandlers) {
+              return { ok: true, tenantId, config: body };
+            }
+            return tenantHandlers["tenants.configureOpenClaw"]({
+              tenantId,
+              config: body,
+            });
+          },
+          res,
+        );
+        return;
+      }
+      if (req.method === "GET") {
+        void respondJson(res, 200, async () => {
+          if (!tenantHandlers) {
+            return {
+              tenantId,
+              openClaw: await deps.openClaw.getStatus(),
+            };
+          }
+          return tenantHandlers["tenants.getOpenClawStatus"]({ tenantId });
+        });
+        return;
+      }
+    }
+
+    const tenantUsersMatch = pathname.match(TENANT_USERS_RE);
+    if (tenantUsersMatch) {
+      const tenantId = resolvePgTenantId(tenantUsersMatch[1]);
+      if (req.method === "POST") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!tenantHandlers) {
+              throw new Error("PostgreSQL tenant store is not configured");
+            }
+            return tenantHandlers["tenants.addUser"]({ tenantId, ...body });
+          },
+          res,
+        );
+        return;
+      }
+      if (req.method === "GET") {
+        void respondJson(res, 200, async () => {
+          if (!tenantHandlers) return [];
+          return tenantHandlers["tenants.listUsers"]({ tenantId });
+        });
+        return;
+      }
+    }
+
+    const tenantByIdMatch = pathname.match(TENANT_BY_ID_RE);
+    if (tenantByIdMatch) {
+      const tenantId = resolvePgTenantId(tenantByIdMatch[1]);
+      if (req.method === "GET") {
+        void respondJson(res, 200, async () => {
+          if (!tenantHandlers) {
+            return {
+              id: tenantId,
+              name: "Default Tenant",
+              slug: "default",
+              type: "individual",
+              plan: "free",
+              status: "active",
+              openclawConfig: null,
+              settings: {},
+            };
+          }
+          return tenantHandlers["tenants.get"]({ id: tenantId });
+        });
+        return;
+      }
+      if (req.method === "PATCH") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!tenantHandlers) {
+              throw new Error("PostgreSQL tenant store is not configured");
+            }
+            return tenantHandlers["tenants.update"]({ id: tenantId, ...body });
+          },
+          res,
+        );
+        return;
+      }
+    }
+
+    // ========================================
+    // Task API (任务派发)
+    // ========================================
+
+    if (req.method === "POST" && pathname === "/api/tasks") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!taskHandlers) {
+            throw new Error("PostgreSQL task store is not configured");
+          }
+          const tenantId = resolvePgTenantId(
+            (typeof body.tenantId === "string" ? body.tenantId : undefined) ??
+              authCtx.tenantId,
+          );
+          return taskHandlers["marketplace.tasks.create"]({
+            ...body,
+            tenantId,
           });
-          return;
-        }
-        if (req.method === "PATCH" || req.method === "PUT") {
-          void handleJsonBody(req, async (body) => {
-            return marketplaceHandlers!["skills.update"]({ id: skillId, ...body });
-          }, res);
-          return;
-        }
-        if (req.method === "DELETE") {
-          void handleJsonBody(req, async () => {
-            return marketplaceHandlers!["skills.setStatus"]({ id: skillId, status: "archived" });
-          }, res);
-          return;
-        }
-      }
+        },
+        res,
+      );
+      return;
+    }
 
-      // Orders API - Create
-      if (req.method === "POST" && req.url === "/api/orders") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["orders.create"](body);
-        }, res);
-        return;
-      }
+    if (req.method === "GET" && pathname === "/api/tasks") {
+      const tenantId = resolvePgTenantId(
+        query.get("tenantId") ?? authCtx.tenantId,
+      );
+      const status = query.get("status") ?? undefined;
+      const creatorId = query.get("creatorId") ?? undefined;
+      const assignedUserId = query.get("assignedUserId") ?? undefined;
+      const skillId = query.get("skillId") ?? undefined;
+      const matchMode = query.get("matchMode") ?? undefined;
+      const limit = parseOptionalInt(query.get("limit"), 20, 1);
+      const offset = parseOptionalInt(query.get("offset"), 0, 0);
 
-      // Orders API - Get by ID
-      const orderIdMatch = req.url?.match(/^\/api\/orders\/([a-f0-9-]+)$/);
-      if (orderIdMatch && marketplaceHandlers) {
-        const orderId = orderIdMatch[1];
-        if (req.method === "GET") {
-          void respondJson(res, 200, async () => {
-            return marketplaceHandlers!["orders.get"]({ id: orderId });
+      void respondJson(res, 200, async () => {
+        if (!taskHandlers) return [];
+        return taskHandlers["marketplace.tasks.list"]({
+          tenantId,
+          status,
+          creatorId,
+          assignedUserId,
+          skillId,
+          matchMode,
+          limit,
+          offset,
+        });
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/tasks/available") {
+      const tenantId = resolvePgTenantId(
+        query.get("tenantId") ?? authCtx.tenantId,
+      );
+      const limit = parseOptionalInt(query.get("limit"), 20, 1);
+      const offset = parseOptionalInt(query.get("offset"), 0, 0);
+
+      void respondJson(res, 200, async () => {
+        if (!taskHandlers) return [];
+        return taskHandlers["marketplace.tasks.available"]({
+          tenantId,
+          limit,
+          offset,
+        });
+      });
+      return;
+    }
+
+    const taskClaimMatch = pathname.match(TASK_CLAIM_RE);
+    if (taskClaimMatch && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const userId =
+            typeof body.userId === "string" && body.userId.trim()
+              ? body.userId.trim()
+              : authCtx.userId;
+          if (!userId) {
+            throw new Error("userId is required");
+          }
+          const tenantId = resolvePgTenantId(
+            (typeof body.tenantId === "string" ? body.tenantId : undefined) ??
+              authCtx.tenantId,
+          );
+          if (!taskHandlers) {
+            throw new Error("PostgreSQL task store is not configured");
+          }
+          return taskHandlers["marketplace.tasks.claim"]({
+            ...body,
+            id: taskClaimMatch[1],
+            userId,
+            tenantId,
           });
-          return;
-        }
-      }
+        },
+        res,
+      );
+      return;
+    }
 
-      // Wallet API - Get balance
-      if (req.method === "GET" && req.url?.startsWith("/api/wallet")) {
-        const url = new URL(req.url, `http://localhost`);
-        const userId = url.searchParams.get("userId");
-        if (userId) {
-          void respondJson(res, 200, async () => {
-            return marketplaceHandlers!["wallet.get"]({ userId });
+    const taskAssignMatch = pathname.match(TASK_ASSIGN_RE);
+    if (taskAssignMatch && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const assignedUserId =
+            typeof body.assignedUserId === "string" &&
+            body.assignedUserId.trim()
+              ? body.assignedUserId.trim()
+              : typeof body.userId === "string" && body.userId.trim()
+                ? body.userId.trim()
+                : "";
+          if (!assignedUserId) {
+            throw new Error("assignedUserId is required");
+          }
+          const tenantId = resolvePgTenantId(
+            (typeof body.tenantId === "string" ? body.tenantId : undefined) ??
+              authCtx.tenantId,
+          );
+          if (!taskHandlers) {
+            throw new Error("PostgreSQL task store is not configured");
+          }
+          return taskHandlers["marketplace.tasks.assign"]({
+            ...body,
+            id: taskAssignMatch[1],
+            assignedUserId,
+            tenantId,
           });
-          return;
+        },
+        res,
+      );
+      return;
+    }
+
+    const taskMatchRoute = pathname.match(TASK_MATCH_RE);
+    if (taskMatchRoute && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const tenantId = resolvePgTenantId(
+            (typeof body.tenantId === "string" ? body.tenantId : undefined) ??
+              authCtx.tenantId,
+          );
+          if (!taskHandlers) {
+            return {
+              taskId: taskMatchRoute[1],
+              matched: false,
+              candidates: [],
+            };
+          }
+          return taskHandlers["marketplace.tasks.match"]({
+            ...body,
+            id: taskMatchRoute[1],
+            tenantId,
+          });
+        },
+        res,
+      );
+      return;
+    }
+
+    const subtasksByTaskMatch = pathname.match(TASK_SUBTASKS_RE);
+    if (subtasksByTaskMatch && req.method === "GET") {
+      void respondJson(res, 200, async () => {
+        if (!teamTaskHandlers) return [];
+        return teamTaskHandlers["listSubtasks"](subtasksByTaskMatch[1]);
+      });
+      return;
+    }
+
+    const taskProgressMatch = pathname.match(TASK_PROGRESS_RE);
+    if (taskProgressMatch && req.method === "GET") {
+      void respondJson(res, 200, async () => {
+        if (!teamTaskHandlers) {
+          return {
+            total: 0,
+            completed: 0,
+            doing: 0,
+            pending: 0,
+            percentage: 0,
+          };
         }
-      }
+        return teamTaskHandlers["getTaskProgress"](taskProgressMatch[1]);
+      });
+      return;
+    }
 
-      // Wallet API - Withdraw
-      if (req.method === "POST" && req.url === "/api/wallet/withdraw") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["wallet.withdraw"](body);
-        }, res);
+    const taskByIdMatch = pathname.match(TASK_BY_ID_RE);
+    if (taskByIdMatch) {
+      const taskId = taskByIdMatch[1];
+      if (req.method === "GET") {
+        const tenantId = resolvePgTenantId(
+          query.get("tenantId") ?? authCtx.tenantId,
+        );
+        void (async () => {
+          try {
+            if (taskHandlers) {
+              const all = (await taskHandlers["marketplace.tasks.list"]({
+                tenantId,
+                limit: 200,
+                offset: 0,
+              })) as Array<{ id: string }>;
+              const matched = all.find((item) => item.id === taskId);
+              if (matched) {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify(matched));
+                return;
+              }
+            }
+
+            // Fallback lookup across orchestration DAG tasks
+            for (const snap of orchestrationEngine.listRuns()) {
+              const orchTask = snap.tasks.find((t) => t.taskId === taskId);
+              if (orchTask) {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    id: orchTask.taskId,
+                    taskId: orchTask.taskId,
+                    runId: orchTask.runId,
+                    title: orchTask.title,
+                    description: orchTask.spec.target,
+                    status: orchTask.status,
+                    spec: orchTask.spec,
+                    receipt: orchTask.receipt,
+                    createdAt: orchTask.createdAt,
+                    updatedAt: orchTask.updatedAt,
+                  }),
+                );
+                return;
+              }
+            }
+
+            writeError(res, 404, "Task not found", "TASK_NOT_FOUND");
+          } catch (err) {
+            writeError(
+              res,
+              500,
+              err instanceof Error ? err.message : String(err),
+              "INTERNAL_ERROR",
+            );
+          }
+        })();
         return;
       }
-
-      // Reviews API - Create
-      if (req.method === "POST" && req.url === "/api/reviews") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["reviews.create"](body);
-        }, res);
+      if (req.method === "PATCH") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!taskHandlers) {
+              throw new Error("PostgreSQL task store is not configured");
+            }
+            const tenantId = resolvePgTenantId(
+              (typeof body.tenantId === "string" ? body.tenantId : undefined) ??
+                authCtx.tenantId,
+            );
+            return taskHandlers["marketplace.tasks.updateStatus"]({
+              ...body,
+              id: taskId,
+              tenantId,
+            });
+          },
+          res,
+        );
         return;
       }
+    }
 
-      // Payment API - Check enabled
-      if (req.method === "GET" && req.url === "/api/payment/status") {
-        void respondJson(res, 200, async () => {
-          // Use type assertion to call the method with correct type
-          const handler = marketplaceHandlers!["payment.isEnabled"] as () => Promise<unknown>;
-          return handler();
-        });
-        return;
-      }
+    // ========================================
+    // Team API (临时组队)
+    // ========================================
 
-      // Payment API - Create escrow
-      if (req.method === "POST" && req.url === "/api/payment/escrow") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["payment.createEscrow"](body);
-        }, res);
-        return;
-      }
-
-      // Payment API - Fund escrow
-      if (req.method === "POST" && req.url === "/api/payment/fund") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["payment.fund"](body);
-        }, res);
-        return;
-      }
-
-      // Payment API - Claim milestone
-      if (req.method === "POST" && req.url === "/api/payment/claim") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["payment.claimMilestone"](body);
-        }, res);
-        return;
-      }
-
-      // Payment API - Release milestone
-      if (req.method === "POST" && req.url === "/api/payment/release") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["payment.releaseMilestone"](body);
-        }, res);
-        return;
-      }
-
-      // Payment API - Get escrow status
-      const escrowStatusMatch = req.url?.match(/^\/api\/payment\/escrow\/([a-f0-9-]+)$/);
-      if (escrowStatusMatch && req.method === "GET") {
-        const orderId = escrowStatusMatch[1];
-        void respondJson(res, 200, async () => {
-          return marketplaceHandlers!["payment.getEscrowStatus"]({ orderId });
-        });
-        return;
-      }
-
-      // Payment API - Verify transaction
-      if (req.method === "POST" && req.url === "/api/payment/verify") {
-        void handleJsonBody(req, async (body) => {
-          return marketplaceHandlers!["payment.verify"](body);
-        }, res);
-        return;
-      }
-
-      // ========================================
-      // Tenant API (多租户)
-      // ========================================
-
-      // Create tenant
-      if (req.method === "POST" && req.url === "/api/tenants") {
-        void handleJsonBody(req, async (body) => {
-          return tenantHandlers!["tenants.create"](body);
-        }, res);
-        return;
-      }
-
-      // List tenants
-      if (req.method === "GET" && req.url === "/api/tenants") {
-        void respondJson(res, 200, async () => {
-          return tenantHandlers!["tenants.list"]({});
-        });
-        return;
-      }
-
-      // Get tenant by ID
-      const tenantByIdMatch = req.url?.match(/^\/api\/tenants\/([a-f0-9-]+)$/);
-      if (tenantByIdMatch && req.method === "GET") {
-        void respondJson(res, 200, async () => {
-          return tenantHandlers!["tenants.get"]({ id: tenantByIdMatch[1] });
-        });
-        return;
-      }
-
-      // Update tenant
-      if (tenantByIdMatch && req.method === "PATCH") {
-        void handleJsonBody(req, async (body) => {
-          return tenantHandlers!["tenants.update"]({ id: tenantByIdMatch[1], ...body });
-        }, res);
-        return;
-      }
-
-      // Configure tenant OpenClaw
-      if (tenantByIdMatch && req.method === "POST" && req.url?.endsWith("/openclaw")) {
-        void handleJsonBody(req, async (body) => {
-          return tenantHandlers!["tenants.configureOpenClaw"]({ tenantId: tenantByIdMatch[1], config: body });
-        }, res);
-        return;
-      }
-
-      // Get tenant OpenClaw status
-      if (req.url?.match(/^\/api\/tenants\/([a-f0-9-]+)\/openclaw$/) && req.method === "GET") {
-        const match = req.url.match(/^\/api\/tenants\/([a-f0-9-]+)\/openclaw$/);
-        void respondJson(res, 200, async () => {
-          return tenantHandlers!["tenants.getOpenClawStatus"]({ tenantId: match![1] });
-        });
-        return;
-      }
-
-      // Add user to tenant
-      if (req.method === "POST" && req.url?.match(/^\/api\/tenants\/[a-f0-9-]+\/users$/)) {
-        const match = req.url.match(/^\/api\/tenants\/([a-f0-9-]+)\/users$/);
-        void handleJsonBody(req, async (body) => {
-          return tenantHandlers!["tenants.addUser"]({ tenantId: match![1], ...body });
-        }, res);
-        return;
-      }
-
-      // List tenant users
-      if (req.method === "GET" && req.url?.match(/^\/api\/tenants\/[a-f0-9-]+\/users$/)) {
-        const match = req.url.match(/^\/api\/tenants\/([a-f0-9-]+)\/users$/);
-        void respondJson(res, 200, async () => {
-          return tenantHandlers!["tenants.listUsers"]({ tenantId: match![1] });
-        });
-        return;
-      }
-
-      // ========================================
-      // Task API (任务派发)
-      // ========================================
-
-      // Create task
-      if (req.method === "POST" && req.url === "/api/tasks") {
-        void handleJsonBody(req, async (body) => {
-          return taskHandlers!["marketplace.tasks.create"](body);
-        }, res);
-        return;
-      }
-
-      // List tasks
-      if (req.method === "GET" && req.url === "/api/tasks") {
-        void respondJson(res, 200, async () => {
-          return taskHandlers!["marketplace.tasks.list"]({});
-        });
-        return;
-      }
-
-      // Get available tasks (抢单大厅)
-      if (req.method === "GET" && req.url === "/api/tasks/available") {
-        void respondJson(res, 200, async () => {
-          return taskHandlers!["marketplace.tasks.available"]({});
-        });
-        return;
-      }
-
-      // Get task by ID
-      const taskByIdMatch = req.url?.match(/^\/api\/tasks\/([a-f0-9-]+)$/);
-      if (taskByIdMatch && req.method === "GET") {
-        void respondJson(res, 200, async () => {
-          return taskHandlers!["marketplace.tasks.list"]({ taskId: taskByIdMatch[1] });
-        });
-        return;
-      }
-
-      // Claim task (抢单)
-      if (taskByIdMatch && req.method === "POST" && req.url?.endsWith("/claim")) {
-        void handleJsonBody(req, async (body) => {
-          return taskHandlers!["marketplace.tasks.claim"]({ id: taskByIdMatch[1], ...body });
-        }, res);
-        return;
-      }
-
-      // Assign task (派单)
-      if (taskByIdMatch && req.method === "POST" && req.url?.endsWith("/assign")) {
-        void handleJsonBody(req, async (body) => {
-          return taskHandlers!["marketplace.tasks.assign"]({ id: taskByIdMatch[1], ...body });
-        }, res);
-        return;
-      }
-
-      // Match task (智能匹配)
-      if (taskByIdMatch && req.method === "POST" && req.url?.endsWith("/match")) {
-        void handleJsonBody(req, async (body) => {
-          return taskHandlers!["marketplace.tasks.match"]({ id: taskByIdMatch[1], ...body });
-        }, res);
-        return;
-      }
-
-      // Update task status
-      if (taskByIdMatch && req.method === "PATCH") {
-        void handleJsonBody(req, async (body) => {
-          return taskHandlers!["marketplace.tasks.updateStatus"]({ id: taskByIdMatch[1], ...body });
-        }, res);
-        return;
-      }
-
-      // ========================================
-      // Team API (临时组队)
-      // ========================================
-
-      // Create team
-      if (req.method === "POST" && req.url === "/api/teams") {
-        void handleJsonBody(req, async (body) => {
-          const { name, ownerId, description, taskId, maxMembers, tenantId } = body as Record<string, unknown>;
-          return teamHandlers?.["createTeam"]?.({
+    if (req.method === "POST" && pathname === "/api/teams") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamHandlers) {
+            throw new Error("PostgreSQL team store is not configured");
+          }
+          const { name, ownerId, description, taskId, maxMembers, tenantId } =
+            body;
+          if (!name || !ownerId) {
+            throw new Error("name and ownerId are required");
+          }
+          return teamHandlers["createTeam"]({
             name: String(name),
             ownerId: String(ownerId),
             description: description ? String(description) : undefined,
             taskId: taskId ? String(taskId) : undefined,
             maxMembers: maxMembers ? Number(maxMembers) : undefined,
-            tenantId: tenantId ? String(tenantId) : undefined,
-          }) ?? { error: "Not configured" };
-        }, res);
+            tenantId: resolvePgTenantId(
+              tenantId ? String(tenantId) : authCtx.tenantId,
+            ),
+          });
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/teams") {
+      const userId = query.get("userId") ?? authCtx.userId ?? undefined;
+      if (!userId) {
+        writeError(res, 400, "Missing userId query parameter", "INVALID_QUERY");
         return;
       }
+      void respondJson(res, 200, async () => {
+        if (!teamHandlers) return [];
+        return teamHandlers["listUserTeams"](userId);
+      });
+      return;
+    }
 
-      // List user teams
-      if (req.method === "GET" && req.url === "/api/teams") {
-        void handleJsonBody(req, async (body) => {
-          const { userId } = body as Record<string, unknown>;
-          return teamHandlers?.["listUserTeams"]?.(String(userId)) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+    if (req.method === "POST" && pathname === "/api/teams/join") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamHandlers) {
+            throw new Error("PostgreSQL team store is not configured");
+          }
+          const { inviteCode, userId } = body;
+          if (!inviteCode || !userId) {
+            throw new Error("inviteCode and userId are required");
+          }
+          return teamHandlers["joinByCode"](String(inviteCode), String(userId));
+        },
+        res,
+      );
+      return;
+    }
 
-      // Join by invite code
-      if (req.method === "POST" && req.url === "/api/teams/join") {
-        void handleJsonBody(req, async (body) => {
-          const { inviteCode, userId } = body as Record<string, unknown>;
-          return teamHandlers?.["joinByCode"]?.(String(inviteCode), String(userId)) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+    const teamTransferMatch = pathname.match(TEAM_TRANSFER_RE);
+    if (teamTransferMatch && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const { currentOwnerId, newOwnerId } = body;
+          if (!currentOwnerId || !newOwnerId) {
+            throw new Error("currentOwnerId and newOwnerId are required");
+          }
+          if (!teamHandlers) {
+            throw new Error("PostgreSQL team store is not configured");
+          }
+          return teamHandlers["transferOwnership"](
+            teamTransferMatch[1],
+            String(currentOwnerId),
+            String(newOwnerId),
+          );
+        },
+        res,
+      );
+      return;
+    }
 
-      // Get team details
-      const teamByIdMatch = req.url?.match(/^\/api\/teams\/([a-f0-9-]+)$/);
-      if (teamByIdMatch && req.method === "GET") {
+    const teamMemberByIdMatch = pathname.match(TEAM_MEMBER_BY_ID_RE);
+    if (teamMemberByIdMatch && req.method === "DELETE") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamHandlers) {
+            throw new Error("PostgreSQL team store is not configured");
+          }
+          const requesterId =
+            (typeof body.requesterId === "string"
+              ? body.requesterId
+              : undefined) ??
+            query.get("requesterId") ??
+            authCtx.userId;
+          if (!requesterId) {
+            throw new Error("requesterId is required");
+          }
+          return teamHandlers["removeMember"](
+            teamMemberByIdMatch[1],
+            teamMemberByIdMatch[2],
+            String(requesterId),
+          );
+        },
+        res,
+      );
+      return;
+    }
+
+    const teamMembersMatch = pathname.match(TEAM_MEMBERS_RE);
+    if (teamMembersMatch) {
+      if (req.method === "GET") {
         void respondJson(res, 200, async () => {
-          return teamHandlers?.["getTeam"]?.(teamByIdMatch[1]) ?? { error: "Not configured" };
+          if (!teamHandlers) return [];
+          return teamHandlers["listMembers"](teamMembersMatch[1]);
         });
         return;
       }
-
-      // Update team
-      if (teamByIdMatch && req.method === "PATCH") {
-        void handleJsonBody(req, async (body) => {
-          const { name, description } = body as Record<string, unknown>;
-          return teamHandlers?.["updateTeam"]?.(teamByIdMatch[1], {
-            name: name ? String(name) : undefined,
-            description: description ? String(description) : undefined,
-          }, "") ?? { error: "Not configured" };
-        }, res);
+      if (req.method === "POST") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!teamHandlers) {
+              throw new Error("PostgreSQL team store is not configured");
+            }
+            const { userId, role } = body;
+            if (!userId) {
+              throw new Error("userId is required");
+            }
+            return teamHandlers["inviteMember"]({
+              teamId: teamMembersMatch[1],
+              userId: String(userId),
+              role: role as "owner" | "admin" | "member" | undefined,
+            });
+          },
+          res,
+        );
         return;
       }
+    }
 
-      // Dissolve team
-      if (teamByIdMatch && req.method === "DELETE") {
-        void handleJsonBody(req, async (body) => {
-          const { userId } = body as Record<string, unknown>;
-          return teamHandlers?.["dissolveTeam"]?.(teamByIdMatch[1], String(userId)) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+    const teamLeaveMatch = pathname.match(TEAM_LEAVE_RE);
+    if (teamLeaveMatch && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamHandlers) {
+            throw new Error("PostgreSQL team store is not configured");
+          }
+          const userId =
+            (typeof body.userId === "string" ? body.userId : undefined) ??
+            authCtx.userId;
+          if (!userId) {
+            throw new Error("userId is required");
+          }
+          return teamHandlers["leaveTeam"](teamLeaveMatch[1], String(userId));
+        },
+        res,
+      );
+      return;
+    }
 
-      // List team members
-      if (req.url?.match(/^\/api\/teams\/[a-f0-9-]+\/members$/) && req.method === "GET") {
-        const match = req.url.match(/^\/api\/teams\/([a-f0-9-]+)\/members$/);
+    const teamAcceptMatch = pathname.match(TEAM_ACCEPT_RE);
+    if (teamAcceptMatch && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamHandlers) {
+            throw new Error("PostgreSQL team store is not configured");
+          }
+          const userId =
+            (typeof body.userId === "string" ? body.userId : undefined) ??
+            authCtx.userId;
+          if (!userId) {
+            throw new Error("userId is required");
+          }
+          return teamHandlers["acceptInvite"](
+            teamAcceptMatch[1],
+            String(userId),
+          );
+        },
+        res,
+      );
+      return;
+    }
+
+    const teamByIdMatch = pathname.match(TEAM_BY_ID_RE);
+    if (teamByIdMatch) {
+      if (req.method === "GET") {
         void respondJson(res, 200, async () => {
-          return teamHandlers?.["listMembers"]?.(match![1]) ?? { error: "Not configured" };
+          if (!teamHandlers) return null;
+          return teamHandlers["getTeam"](teamByIdMatch[1]);
         });
         return;
       }
-
-      // Invite member
-      if (req.url?.match(/^\/api\/teams\/[a-f0-9-]+\/members$/) && req.method === "POST") {
-        const match = req.url.match(/^\/api\/teams\/([a-f0-9-]+)\/members$/);
-        void handleJsonBody(req, async (body) => {
-          const { userId, role } = body as Record<string, unknown>;
-          return teamHandlers?.["inviteMember"]?.({
-            teamId: match![1],
-            userId: String(userId),
-            role: role as "owner" | "admin" | "member" | undefined,
-          }) ?? { error: "Not configured" };
-        }, res);
+      if (req.method === "PATCH") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!teamHandlers) {
+              throw new Error("PostgreSQL team store is not configured");
+            }
+            const { name, description } = body;
+            return teamHandlers["updateTeam"](
+              teamByIdMatch[1],
+              {
+                name: name ? String(name) : undefined,
+                description: description ? String(description) : undefined,
+              },
+              authCtx.userId ?? "",
+            );
+          },
+          res,
+        );
         return;
       }
-
-      // Leave team
-      if (req.url?.match(/^\/api\/teams\/[a-f0-9-]+\/leave$/) && req.method === "POST") {
-        const match = req.url.match(/^\/api\/teams\/([a-f0-9-]+)\/leave$/);
-        void handleJsonBody(req, async (body) => {
-          const { userId } = body as Record<string, unknown>;
-          return teamHandlers?.["leaveTeam"]?.(match![1], String(userId)) ?? { error: "Not configured" };
-        }, res);
+      if (req.method === "DELETE") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!teamHandlers) {
+              throw new Error("PostgreSQL team store is not configured");
+            }
+            const userId =
+              (typeof body.userId === "string" ? body.userId : undefined) ??
+              query.get("userId") ??
+              authCtx.userId;
+            if (!userId) {
+              throw new Error("userId is required");
+            }
+            return teamHandlers["dissolveTeam"](
+              teamByIdMatch[1],
+              String(userId),
+            );
+          },
+          res,
+        );
         return;
       }
+    }
 
-      // Transfer ownership
-      if (teamByIdMatch && req.method === "POST" && req.url?.endsWith("/transfer")) {
-        void handleJsonBody(req, async (body) => {
-          const { currentOwnerId, newOwnerId } = body as Record<string, unknown>;
-          return teamHandlers?.["transferOwnership"]?.(teamByIdMatch[1], String(currentOwnerId), String(newOwnerId)) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+    // ========================================
+    // Task Queue API
+    // ========================================
 
-      // Remove member
-      if (req.url?.match(/^\/api\/teams\/[a-f0-9-]+\/members\/[^/]+$/) && req.method === "DELETE") {
-        const teamMatch = req.url.match(/^\/api\/teams\/([a-f0-9-]+)\/members\/([^/]+)$/);
-        void handleJsonBody(req, async (body) => {
-          const { requesterId } = body as Record<string, unknown>;
-          return teamHandlers?.["removeMember"]?.(teamMatch![1], teamMatch![2], String(requesterId)) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Accept invite
-      if (req.url?.match(/^\/api\/teams\/[a-f0-9-]+\/accept$/) && req.method === "POST") {
-        const match = req.url.match(/^\/api\/teams\/([a-f0-9-]+)\/accept$/);
-        void handleJsonBody(req, async (body) => {
-          const { userId } = body as Record<string, unknown>;
-          return teamHandlers?.["acceptInvite"]?.(match![1], String(userId)) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // ========================================
-      // Task Queue API
-      // ========================================
-
-      // Enqueue task
-      if (req.method === "POST" && req.url === "/api/queue") {
-        void handleJsonBody(req, async (body) => {
-          const { type, payload, priority, scheduledAt, maxRetries, tenantId } = body as Record<string, unknown>;
-          return taskQueueHandlers?.["enqueue"]?.({
+    if (req.method === "POST" && pathname === "/api/queue") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!taskQueueHandlers) {
+            throw new Error("PostgreSQL queue store is not configured");
+          }
+          const { type, payload, priority, scheduledAt, maxRetries, tenantId } =
+            body;
+          if (!type) {
+            throw new Error("type is required");
+          }
+          return taskQueueHandlers["enqueue"]({
             type: String(type) as any,
-            payload: payload as Record<string, unknown>,
+            payload: (payload as Record<string, unknown>) ?? {},
             priority: priority ? Number(priority) : undefined,
             scheduledAt: scheduledAt ? new Date(String(scheduledAt)) : undefined,
             maxRetries: maxRetries ? Number(maxRetries) : undefined,
-            tenantId: tenantId ? String(tenantId) : undefined,
-          }) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+            tenantId: resolvePgTenantId(
+              tenantId ? String(tenantId) : authCtx.tenantId,
+            ),
+          });
+        },
+        res,
+      );
+      return;
+    }
 
-      // Get queue status
-      const queueStatusMatch = req.url?.match(/^\/api\/queue\/([a-f0-9-]+)$/);
-      if (queueStatusMatch && req.method === "GET") {
+    if (req.method === "GET" && pathname === "/api/queue") {
+      const tenantId = resolvePgTenantId(
+        query.get("tenantId") ?? authCtx.tenantId,
+      );
+      const status = query.get("status") ?? undefined;
+      const limit = parseOptionalInt(query.get("limit"), 20, 1);
+      const offset = parseOptionalInt(query.get("offset"), 0, 0);
+
+      void respondJson(res, 200, async () => {
+        if (!taskQueueHandlers) return [];
+        return taskQueueHandlers["list"](
+          tenantId,
+          status as any,
+          limit,
+          offset,
+        );
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/queue/stats") {
+      const tenantId = resolvePgTenantId(
+        query.get("tenantId") ?? authCtx.tenantId,
+      );
+      void respondJson(res, 200, async () => {
+        if (!taskQueueHandlers) {
+          return { pending: 0, processing: 0, completed: 0, failed: 0 };
+        }
+        return taskQueueHandlers["getStats"](tenantId);
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/queue/process") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!taskQueueHandlers) return false;
+          const tenantId = resolvePgTenantId(
+            (typeof body.tenantId === "string" ? body.tenantId : undefined) ??
+              authCtx.tenantId,
+          );
+          return taskQueueHandlers["processNext"](tenantId);
+        },
+        res,
+      );
+      return;
+    }
+
+    const queueByIdMatch = pathname.match(QUEUE_BY_ID_RE);
+    if (queueByIdMatch) {
+      if (req.method === "GET") {
         void respondJson(res, 200, async () => {
-          return taskQueueHandlers?.["getStatus"]?.(queueStatusMatch[1]) ?? { error: "Not configured" };
+          if (!taskQueueHandlers) return null;
+          return taskQueueHandlers["getStatus"](queueByIdMatch[1]);
         });
         return;
       }
-
-      // List queue tasks
-      if (req.method === "GET" && req.url === "/api/queue") {
-        void handleJsonBody(req, async (body) => {
-          const { tenantId, status, limit, offset } = body as Record<string, unknown>;
-          return taskQueueHandlers?.["list"]?.(
-            tenantId ? String(tenantId) : undefined,
-            status ? String(status) as any : undefined,
-            limit ? Number(limit) : 20,
-            offset ? Number(offset) : 0,
-          ) ?? { error: "Not configured" };
-        }, res);
+      if (req.method === "DELETE") {
+        void handleJsonBody(
+          req,
+          async () => {
+            if (!taskQueueHandlers) return { ok: true };
+            await taskQueueHandlers["cancel"](queueByIdMatch[1]);
+            return { ok: true };
+          },
+          res,
+        );
         return;
       }
+    }
 
-      // Get queue stats
-      if (req.method === "GET" && req.url === "/api/queue/stats") {
-        void handleJsonBody(req, async (body) => {
-          const { tenantId } = body as Record<string, unknown>;
-          return taskQueueHandlers?.["getStats"]?.(tenantId ? String(tenantId) : undefined) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+    // ========================================
+    // OpenClaw Cluster API
+    // ========================================
 
-      // Cancel queue task
-      if (queueStatusMatch && req.method === "DELETE") {
-        void handleJsonBody(req, async () => {
-          return taskQueueHandlers?.["cancel"]?.(queueStatusMatch[1]) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Process next task (for workers)
-      if (req.method === "POST" && req.url === "/api/queue/process") {
-        void handleJsonBody(req, async (body) => {
-          const { tenantId } = body as Record<string, unknown>;
-          return taskQueueHandlers?.["processNext"]?.(tenantId ? String(tenantId) : undefined) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // ========================================
-      // OpenClaw Cluster API
-      // ========================================
-
-      // Register cluster instance
-      if (req.method === "POST" && req.url === "/api/cluster/instances") {
-        void handleJsonBody(req, async (body) => {
-          const { name, type, url, token, capacity, region, tenantId } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["registerInstance"]?.({
+    if (req.method === "POST" && pathname === "/api/cluster/instances") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!openClawClusterHandlers) {
+            throw new Error("PostgreSQL cluster store is not configured");
+          }
+          const { name, type, url, token, capacity, region, tenantId } = body;
+          if (!name || !type || !url) {
+            throw new Error("name, type, and url are required");
+          }
+          return openClawClusterHandlers["registerInstance"]({
             name: String(name),
             type: String(type) as any,
             url: String(url),
             token: token ? String(token) : undefined,
             capacity: capacity ? Number(capacity) : undefined,
             region: region ? String(region) : undefined,
-            tenantId: tenantId ? String(tenantId) : undefined,
-          }) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+            tenantId: resolvePgTenantId(
+              tenantId ? String(tenantId) : authCtx.tenantId,
+            ),
+          });
+        },
+        res,
+      );
+      return;
+    }
 
-      // List cluster instances
-      if (req.method === "GET" && req.url === "/api/cluster/instances") {
-        void handleJsonBody(req, async (body) => {
-          const { tenantId, status } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["listInstances"]?.(
-            tenantId ? String(tenantId) : undefined,
-            status ? String(status) as any : undefined,
-          ) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+    if (req.method === "GET" && pathname === "/api/cluster/instances") {
+      const tenantId = resolvePgTenantId(
+        query.get("tenantId") ?? authCtx.tenantId,
+      );
+      const status = query.get("status") ?? undefined;
+      void respondJson(res, 200, async () => {
+        if (!openClawClusterHandlers) return [];
+        return openClawClusterHandlers["listInstances"](
+          tenantId,
+          status as any,
+        );
+      });
+      return;
+    }
 
-      // Get cluster instance by ID
-      const clusterInstanceMatch = req.url?.match(/^\/api\/cluster\/instances\/([a-f0-9-]+)$/);
-      if (clusterInstanceMatch && req.method === "GET") {
+    const clusterHeartbeatMatch = pathname.match(CLUSTER_INSTANCE_HEARTBEAT_RE);
+    if (clusterHeartbeatMatch && req.method === "POST") {
+      const instanceId = clusterHeartbeatMatch[1];
+      void handleJsonBody(
+        req,
+        async () => {
+          if (openClawClusterHandlers) {
+            const ok = await openClawClusterHandlers["heartbeat"](instanceId);
+            return { ok: true, instanceId, updated: ok };
+          }
+          const touched = deps.nodeBridge?.touchHeartbeat(instanceId) ?? false;
+          return { ok: true, instanceId, updated: touched };
+        },
+        res,
+      );
+      return;
+    }
+
+    const clusterLoadMatch = pathname.match(CLUSTER_INSTANCE_LOAD_RE);
+    if (clusterLoadMatch && req.method === "POST") {
+      const instanceId = clusterLoadMatch[1];
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const load = Number(body.load);
+          if (!Number.isFinite(load) || load < 0) {
+            throw new Error("load must be a non-negative number");
+          }
+          if (openClawClusterHandlers) {
+            await openClawClusterHandlers["updateLoad"](instanceId, load);
+          }
+          return { ok: true, instanceId, load };
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/cluster/stats") {
+      const tenantId = resolvePgTenantId(
+        query.get("tenantId") ?? authCtx.tenantId,
+      );
+      void respondJson(res, 200, async () => {
+        if (openClawClusterHandlers) {
+          return openClawClusterHandlers["getClusterStats"](tenantId);
+        }
+        const nodes = deps.nodeBridge
+          ? await deps.nodeBridge.listMergedNodes({ tenantId })
+          : [];
+        const online = nodes.filter(
+          (n) => n.status === "idle" || n.status === "draining",
+        ).length;
+        const busy = nodes.filter((n) => n.status === "busy").length;
+        const offline = nodes.filter((n) => n.status === "offline").length;
+        return {
+          total: nodes.length,
+          online: online + busy,
+          offline,
+          busy,
+          totalCapacity: nodes.reduce((acc, n) => acc + n.maxSlots, 0),
+          totalLoad: nodes.reduce((acc, n) => acc + n.activeSlots, 0),
+        };
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/cluster/available") {
+      const tenantId = resolvePgTenantId(
+        query.get("tenantId") ?? authCtx.tenantId,
+      );
+      void respondJson(res, 200, async () => {
+        if (!openClawClusterHandlers) return null;
+        return openClawClusterHandlers["getAvailableInstance"](tenantId);
+      });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/cluster/assign") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!openClawClusterHandlers) return null;
+          const { requiredSkills, preferredRegion } = body;
+          return openClawClusterHandlers["assignTask"](
+            Array.isArray(requiredSkills)
+              ? (requiredSkills as string[])
+              : undefined,
+            preferredRegion ? String(preferredRegion) : undefined,
+          );
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/cluster/release") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const { instanceId } = body;
+          if (!instanceId) {
+            throw new Error("instanceId is required");
+          }
+          if (openClawClusterHandlers) {
+            await openClawClusterHandlers["releaseTask"](String(instanceId));
+          }
+          return { ok: true };
+        },
+        res,
+      );
+      return;
+    }
+
+    const clusterInstanceMatch = pathname.match(CLUSTER_INSTANCE_BY_ID_RE);
+    if (clusterInstanceMatch) {
+      const instanceId = clusterInstanceMatch[1];
+      if (req.method === "GET") {
         void respondJson(res, 200, async () => {
-          const instances = await openClawClusterHandlers?.["listInstances"]?.() ?? [];
-          const instance = (instances as any[]).find((i: any) => i.id === clusterInstanceMatch[1]);
+          const instances =
+            (await openClawClusterHandlers?.["listInstances"]()) ?? [];
+          const instance = instances.find((i) => i.id === instanceId);
           return instance ?? { error: "Not found" };
         });
         return;
       }
-
-      // Cluster instance heartbeat
-      if (clusterInstanceMatch && req.method === "POST" && req.url?.endsWith("/heartbeat")) {
-        void handleJsonBody(req, async () => {
-          return openClawClusterHandlers?.["heartbeat"]?.(clusterInstanceMatch[1]) ?? { error: "Not configured" };
-        }, res);
+      if (req.method === "DELETE") {
+        void handleJsonBody(
+          req,
+          async () => {
+            if (openClawClusterHandlers) {
+              await openClawClusterHandlers["deregister"](instanceId);
+            }
+            return { ok: true };
+          },
+          res,
+        );
         return;
       }
-
-      // Update instance load
-      if (clusterInstanceMatch && req.method === "POST" && req.url?.endsWith("/load")) {
-        void handleJsonBody(req, async (body) => {
-          const { load } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["updateLoad"]?.(clusterInstanceMatch[1], Number(load)) ?? { error: "Not configured" };
-        }, res);
+      if (req.method === "PATCH") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            const { status } = body;
+            if (!status) {
+              throw new Error("status is required");
+            }
+            if (openClawClusterHandlers) {
+              await openClawClusterHandlers["setStatus"](
+                instanceId,
+                String(status) as any,
+              );
+            }
+            return { ok: true };
+          },
+          res,
+        );
         return;
       }
+    }
 
-      // Get cluster stats
-      if (req.method === "GET" && req.url === "/api/cluster/stats") {
-        void handleJsonBody(req, async (body) => {
-          const { tenantId } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["getClusterStats"]?.(tenantId ? String(tenantId) : undefined) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
+    // ========================================
+    // Team Task / Subtask API (任务拆分)
+    // ========================================
 
-      // Get available instance (for task assignment)
-      if (req.method === "GET" && req.url === "/api/cluster/available") {
-        void handleJsonBody(req, async (body) => {
-          const { tenantId } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["getAvailableInstance"]?.(tenantId ? String(tenantId) : undefined) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Assign task to instance
-      if (req.method === "POST" && req.url === "/api/cluster/assign") {
-        void handleJsonBody(req, async (body) => {
-          const { requiredSkills, preferredRegion } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["assignTask"]?.(
-            requiredSkills ? (requiredSkills as string[]) : undefined,
-            preferredRegion ? String(preferredRegion) : undefined,
-          ) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Release task from instance
-      if (req.method === "POST" && req.url === "/api/cluster/release") {
-        void handleJsonBody(req, async (body) => {
-          const { instanceId } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["releaseTask"]?.(String(instanceId)) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Deregister instance
-      if (clusterInstanceMatch && req.method === "DELETE") {
-        void handleJsonBody(req, async () => {
-          return openClawClusterHandlers?.["deregister"]?.(clusterInstanceMatch[1]) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Set instance status
-      if (clusterInstanceMatch && req.method === "PATCH") {
-        void handleJsonBody(req, async (body) => {
-          const { status } = body as Record<string, unknown>;
-          return openClawClusterHandlers?.["setStatus"]?.(clusterInstanceMatch[1], String(status) as any) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // ========================================
-      // Team Task API (任务拆分)
-      // ========================================
-
-      // Create subtask
-      if (req.method === "POST" && req.url === "/api/subtasks") {
-        void handleJsonBody(req, async (body) => {
-          const { taskId, title, description, assigneeId, priority, orderIndex } = body as Record<string, unknown>;
-          return teamTaskHandlers?.["createSubtask"]?.({
+    if (req.method === "POST" && pathname === "/api/subtasks") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamTaskHandlers) {
+            throw new Error("PostgreSQL subtask store is not configured");
+          }
+          const {
+            taskId,
+            title,
+            description,
+            assigneeId,
+            priority,
+            orderIndex,
+          } = body;
+          if (!taskId || !title) {
+            throw new Error("taskId and title are required");
+          }
+          return teamTaskHandlers["createSubtask"]({
             taskId: String(taskId),
             title: String(title),
             description: description ? String(description) : undefined,
             assigneeId: assigneeId ? String(assigneeId) : undefined,
             priority: priority ? Number(priority) : undefined,
             orderIndex: orderIndex ? Number(orderIndex) : undefined,
-          }) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Batch create subtasks
-      if (req.method === "POST" && req.url === "/api/subtasks/batch") {
-        void handleJsonBody(req, async (body) => {
-          const { taskId, subtasks } = body as Record<string, unknown>;
-          const parsedSubtasks = (subtasks as Array<Record<string, unknown>>)?.map(s => ({
-            title: String(s.title),
-            description: s.description ? String(s.description) : undefined,
-            assigneeId: s.assigneeId ? String(s.assigneeId) : undefined,
-            priority: s.priority ? Number(s.priority) : undefined,
-          })) ?? [];
-          return teamTaskHandlers?.["createSubtasks"]?.(String(taskId), parsedSubtasks) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Get subtasks by task
-      const subtasksByTaskMatch = req.url?.match(/^\/api\/tasks\/([a-f0-9-]+)\/subtasks$/);
-      if (subtasksByTaskMatch && req.method === "GET") {
-        void respondJson(res, 200, async () => {
-          return teamTaskHandlers?.["listSubtasks"]?.(subtasksByTaskMatch[1]) ?? { error: "Not configured" };
-        });
-        return;
-      }
-
-      // Get task progress
-      if (req.url?.match(/^\/api\/tasks\/[a-f0-9-]+\/progress$/) && req.method === "GET") {
-        const match = req.url.match(/^\/api\/tasks\/([a-f0-9-]+)\/progress$/);
-        void respondJson(res, 200, async () => {
-          return teamTaskHandlers?.["getTaskProgress"]?.(match![1]) ?? { error: "Not configured" };
-        });
-        return;
-      }
-
-      // Get subtask by ID
-      const subtaskByIdMatch = req.url?.match(/^\/api\/subtasks\/([a-f0-9-]+)$/);
-      if (subtaskByIdMatch) {
-        if (req.method === "GET") {
-          void respondJson(res, 200, async () => {
-            return teamTaskHandlers?.["getSubtask"]?.(subtaskByIdMatch[1]) ?? { error: "Not configured" };
           });
-          return;
-        }
-        if (req.method === "PATCH" || req.method === "PUT") {
-          void handleJsonBody(req, async (body) => {
-            const { title, description, assigneeId, status, priority, orderIndex, result } = body as Record<string, unknown>;
-            return teamTaskHandlers?.["updateSubtask"]?.(subtaskByIdMatch[1], {
+        },
+        res,
+      );
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/subtasks/batch") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamTaskHandlers) {
+            throw new Error("PostgreSQL subtask store is not configured");
+          }
+          const { taskId, subtasks } = body;
+          if (!taskId) {
+            throw new Error("taskId is required");
+          }
+          const parsedSubtasks =
+            (subtasks as Array<Record<string, unknown>>)?.map((s) => ({
+              title: String(s.title),
+              description: s.description ? String(s.description) : undefined,
+              assigneeId: s.assigneeId ? String(s.assigneeId) : undefined,
+              priority: s.priority ? Number(s.priority) : undefined,
+            })) ?? [];
+          return teamTaskHandlers["createSubtasks"](
+            String(taskId),
+            parsedSubtasks,
+          );
+        },
+        res,
+      );
+      return;
+    }
+
+    const subtaskAssignMatch = pathname.match(SUBTASK_ASSIGN_RE);
+    if (subtaskAssignMatch && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          const userId =
+            (typeof body.userId === "string" ? body.userId : undefined) ??
+            authCtx.userId;
+          if (!userId) {
+            throw new Error("userId is required");
+          }
+          if (!teamTaskHandlers) {
+            throw new Error("PostgreSQL subtask store is not configured");
+          }
+          return teamTaskHandlers["assignSubtask"](
+            subtaskAssignMatch[1],
+            String(userId),
+          );
+        },
+        res,
+      );
+      return;
+    }
+
+    const subtaskCompleteMatch = pathname.match(SUBTASK_COMPLETE_RE);
+    if (subtaskCompleteMatch && req.method === "POST") {
+      void handleJsonBody(
+        req,
+        async (body) => {
+          if (!teamTaskHandlers) {
+            throw new Error("PostgreSQL subtask store is not configured");
+          }
+          const { result } = body;
+          return teamTaskHandlers["completeSubtask"](
+            subtaskCompleteMatch[1],
+            result as Record<string, unknown> | undefined,
+          );
+        },
+        res,
+      );
+      return;
+    }
+
+    const subtaskByIdMatch = pathname.match(SUBTASK_BY_ID_RE);
+    if (subtaskByIdMatch) {
+      const subtaskId = subtaskByIdMatch[1];
+      if (req.method === "GET") {
+        void respondJson(res, 200, async () => {
+          if (!teamTaskHandlers) return null;
+          return teamTaskHandlers["getSubtask"](subtaskId);
+        });
+        return;
+      }
+      if (req.method === "PATCH" || req.method === "PUT") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!teamTaskHandlers) {
+              throw new Error("PostgreSQL subtask store is not configured");
+            }
+            const {
+              title,
+              description,
+              assigneeId,
+              status,
+              priority,
+              orderIndex,
+              result,
+            } = body;
+            return teamTaskHandlers["updateSubtask"](subtaskId, {
               title: title ? String(title) : undefined,
-              description: description !== undefined ? String(description) : undefined,
-              assigneeId: assigneeId !== undefined ? String(assigneeId) : undefined,
-              status: status ? String(status) as any : undefined,
+              description:
+                description !== undefined ? String(description) : undefined,
+              assigneeId:
+                assigneeId !== undefined ? String(assigneeId) : undefined,
+              status: status ? (String(status) as any) : undefined,
               priority: priority ? Number(priority) : undefined,
               orderIndex: orderIndex ? Number(orderIndex) : undefined,
               result: result as Record<string, unknown> | undefined,
-            }) ?? { error: "Not configured" };
-          }, res);
-          return;
-        }
-        if (req.method === "DELETE") {
-          void handleJsonBody(req, async (body) => {
-            const { userId } = body as Record<string, unknown>;
-            return teamTaskHandlers?.["deleteSubtask"]?.(subtaskByIdMatch[1], userId ? String(userId) : undefined) ?? { error: "Not configured" };
-          }, res);
-          return;
-        }
-      }
-
-      // Assign subtask
-      if (subtaskByIdMatch && req.method === "POST" && req.url?.endsWith("/assign")) {
-        void handleJsonBody(req, async (body) => {
-          const { userId } = body as Record<string, unknown>;
-          return teamTaskHandlers?.["assignSubtask"]?.(subtaskByIdMatch[1], String(userId)) ?? { error: "Not configured" };
-        }, res);
+            });
+          },
+          res,
+        );
         return;
       }
-
-      // Complete subtask
-      if (subtaskByIdMatch && req.method === "POST" && req.url?.endsWith("/complete")) {
-        void handleJsonBody(req, async (body) => {
-          const { result } = body as Record<string, unknown>;
-          return teamTaskHandlers?.["completeSubtask"]?.(subtaskByIdMatch[1], result as Record<string, unknown> | undefined) ?? { error: "Not configured" };
-        }, res);
-        return;
-      }
-
-      // Get user subtasks
-      if (req.method === "GET" && req.url === "/api/my/subtasks") {
-        void handleJsonBody(req, async (body) => {
-          const { userId, status } = body as Record<string, unknown>;
-          return teamTaskHandlers?.["getUserSubtasks"]?.(String(userId), status ? String(status) as any : undefined) ?? { error: "Not configured" };
-        }, res);
+      if (req.method === "DELETE") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            if (!teamTaskHandlers) return { ok: true };
+            const userId =
+              (typeof body.userId === "string" ? body.userId : undefined) ??
+              query.get("userId") ??
+              authCtx.userId ??
+              undefined;
+            await teamTaskHandlers["deleteSubtask"](subtaskId, userId);
+            return { ok: true };
+          },
+          res,
+        );
         return;
       }
     }
 
-    // ========================================
-    // Orca-Inspired Orchestration Runtime API (always available, memory + PG/file sync)
-    // ========================================
-    if (req.url?.startsWith("/api/orchestration")) {
-      const parsedUrl = new URL(req.url, "http://localhost");
-      const pathname = parsedUrl.pathname;
+    if (req.method === "GET" && pathname === "/api/my/subtasks") {
+      const userId = query.get("userId") ?? authCtx.userId ?? undefined;
+      const status = query.get("status") ?? undefined;
+      if (!userId) {
+        writeError(res, 400, "Missing userId query parameter", "INVALID_QUERY");
+        return;
+      }
+      void respondJson(res, 200, async () => {
+        if (!teamTaskHandlers) return [];
+        return teamTaskHandlers["getUserSubtasks"](userId, status as any);
+      });
+      return;
+    }
 
+    // ========================================
+    // Orca-Inspired Orchestration Runtime API
+    // ========================================
+    if (pathname.startsWith("/api/orchestration")) {
       if (req.method === "GET" && pathname === "/api/orchestration/runs") {
-        const workspaceId = parsedUrl.searchParams.get("workspaceId") ?? undefined;
+        const workspaceId = query.get("workspaceId") ?? undefined;
         void respondJson(res, 200, async () =>
           orchestrationHandlers["orchestration.runs.list"]({ workspaceId }),
         );
@@ -1028,7 +1909,11 @@ export function createHttpServer(deps: {
       if (req.method === "POST" && pathname === "/api/orchestration/runs") {
         void handleJsonBody(
           req,
-          async (body) => orchestrationHandlers["orchestration.runs.create"](body),
+          async (body) =>
+            orchestrationHandlers["orchestration.runs.create"]({
+              tenantId: authCtx.tenantId,
+              ...body,
+            }),
           res,
         );
         return;
@@ -1037,7 +1922,9 @@ export function createHttpServer(deps: {
       const runMatch = pathname.match(/^\/api\/orchestration\/runs\/([^/]+)$/);
       if (runMatch && req.method === "GET") {
         void respondJson(res, 200, async () =>
-          orchestrationHandlers["orchestration.runs.get"]({ runId: runMatch[1] }),
+          orchestrationHandlers["orchestration.runs.get"]({
+            runId: runMatch[1],
+          }),
         );
         return;
       }
@@ -1059,7 +1946,7 @@ export function createHttpServer(deps: {
       }
 
       const dispatchActionMatch = pathname.match(
-        /^\/api\/orchestration\/dispatches\/([^/]+)\/(done|escalate|retry)$/,
+        /^\/api\/orchestration\/dispatches\/([^/]+)\/(done|escalate|retry|cleanup)$/,
       );
       if (dispatchActionMatch && req.method === "POST") {
         const [, dispatchId, action] = dispatchActionMatch;
@@ -1068,7 +1955,9 @@ export function createHttpServer(deps: {
             ? "orchestration.dispatches.done"
             : action === "escalate"
               ? "orchestration.dispatches.escalate"
-              : "orchestration.dispatches.retry";
+              : action === "cleanup"
+                ? "orchestration.dispatches.cleanup"
+                : "orchestration.dispatches.retry";
         void handleJsonBody(
           req,
           async (body) =>
@@ -1106,8 +1995,11 @@ export function createHttpServer(deps: {
         return;
       }
 
-      if (req.method === "GET" && pathname === "/api/orchestration/needs-you") {
-        const statusParam = parsedUrl.searchParams.get("status");
+      if (
+        req.method === "GET" &&
+        pathname === "/api/orchestration/needs-you"
+      ) {
+        const statusParam = query.get("status");
         const status =
           statusParam === "open" || statusParam === "resolved"
             ? statusParam
@@ -1119,7 +2011,7 @@ export function createHttpServer(deps: {
       }
 
       if (req.method === "GET" && pathname === "/api/orchestration/memory") {
-        const assistantId = parsedUrl.searchParams.get("assistantId") ?? undefined;
+        const assistantId = query.get("assistantId") ?? undefined;
         void respondJson(res, 200, async () =>
           orchestrationHandlers["orchestration.memory.get"]({ assistantId }),
         );
@@ -1144,25 +2036,22 @@ async function respondJson(
     const msg = error instanceof Error ? error.message : String(error);
     console.error("[gateway] 500 error:", msg);
     res.writeHead(500, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: false, error: "服务暂时不可用，请稍后重试" }));
+    res.end(
+      JSON.stringify({ ok: false, error: "服务暂时不可用，请稍后重试" }),
+    );
   }
 }
 
-function setCorsHeaders(res: http.ServerResponse): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-}
-
-/** Unified error response: { ok: false, error: string, code?: string }.
- *  5xx: generic user message, actual error logged separately. */
+/**
+ * Unified error response: `{ ok: false, error: string, code?: string }`.
+ * Note: CORS headers are already applied at the top of the request handler via `applyCorsHeaders`.
+ */
 function writeError(
   res: http.ServerResponse,
   statusCode: number,
   error: string,
   code?: string,
 ): void {
-  setCorsHeaders(res);
   if (statusCode >= 500) {
     console.error(`[gateway] ${statusCode} error:`, error);
     error = "服务暂时不可用，请稍后重试";
@@ -1176,7 +2065,11 @@ function writeError(
   res.end(JSON.stringify(payload));
 }
 
-type RegisterBody = { id: string; name?: string; kind?: RegisteredDevice["kind"] };
+type RegisterBody = {
+  id: string;
+  name?: string;
+  kind?: RegisteredDevice["kind"];
+};
 
 async function handleRegisterAssistant(
   req: http.IncomingMessage,
@@ -1187,7 +2080,6 @@ async function handleRegisterAssistant(
     persistAssistantsData?: () => void | Promise<void>;
   },
 ): Promise<void> {
-  setCorsHeaders(res);
   let body: RegisterBody;
   try {
     const raw = await readRequestBody(req);
@@ -1201,7 +2093,10 @@ async function handleRegisterAssistant(
     return;
   }
   const kind =
-    body.kind === "pc" || body.kind === "sdk" || body.kind === "custom" || body.kind === "openclaw"
+    body.kind === "pc" ||
+    body.kind === "sdk" ||
+    body.kind === "custom" ||
+    body.kind === "openclaw"
       ? body.kind
       : "pc";
   deps.devices.upsert({
@@ -1217,9 +2112,6 @@ async function handleRegisterAssistant(
   res.end(JSON.stringify({ ok: true, id: body.id }));
 }
 
-/**
- * Handle POST /api/assistants/:id/connection - Save connection config
- */
 async function handleConnection(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -1229,7 +2121,6 @@ async function handleConnection(
     persistAssistantsData?: () => void | Promise<void>;
   },
 ): Promise<void> {
-  setCorsHeaders(res);
   let body: {
     type?: string;
     url?: string;
@@ -1245,15 +2136,14 @@ async function handleConnection(
     return;
   }
 
-  // Validate connection type
   const validTypes = ["plugin", "direct", "rest"];
-  const connectionType = validTypes.includes(body.type ?? "") ? body.type : "plugin";
+  const connectionType = validTypes.includes(body.type ?? "")
+    ? body.type
+    : "plugin";
 
-  // Get existing config or default
   const existingConfig = deps.assistantConfig.get(assistantId);
   const assistantName = existingConfig?.name ?? assistantId;
 
-  // Update connection config
   const updated = deps.assistantConfig.update(assistantId, assistantName, {
     connection: {
       type: connectionType as "plugin" | "direct" | "rest",
@@ -1269,18 +2159,14 @@ async function handleConnection(
   res.end(JSON.stringify({ ok: true, connection: updated.connection }));
 }
 
-/**
- * Handle POST /api/assistants/:id/test-connection - Test connection
- */
 async function handleTestConnection(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   assistantId: string,
-  deps: {
+  _deps: {
     assistantConfig: AssistantConfigStore;
   },
 ): Promise<void> {
-  setCorsHeaders(res);
   let body: {
     type?: string;
     url?: string;
@@ -1300,7 +2186,6 @@ async function handleTestConnection(
 
   try {
     if (connectionType === "rest") {
-      // Test REST API connection
       const restUrl = body.restUrl;
       const restToken = body.restToken;
       if (!restUrl) {
@@ -1308,26 +2193,31 @@ async function handleTestConnection(
         return;
       }
 
-      // Simple health check to REST endpoint
       const response = await fetch(`${restUrl}/v1/models`, {
         headers: restToken ? { Authorization: `Bearer ${restToken}` } : {},
       });
 
       if (response.ok) {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          type: "rest",
-          message: "REST API connection successful",
-          agents: ["Available via REST (limited)"],
-        }));
+        res.end(
+          JSON.stringify({
+            ok: true,
+            type: "rest",
+            message: "REST API connection successful",
+            agents: ["Available via REST (limited)"],
+          }),
+        );
       } else {
-        writeError(res, 400, `REST API error: ${response.status}`, "CONNECTION_FAILED");
+        writeError(
+          res,
+          400,
+          `REST API error: ${response.status}`,
+          "CONNECTION_FAILED",
+        );
       }
       return;
     }
 
-    // For direct mode, try WebSocket connection
     const url = body.url;
     const token = body.token;
     if (!url) {
@@ -1335,7 +2225,6 @@ async function handleTestConnection(
       return;
     }
 
-    // Import dynamically to avoid circular deps
     const { OpenClawAdapter } = await import("@aifc/client-openclaw-adapter");
     const adapter = new OpenClawAdapter({
       url,
@@ -1348,15 +2237,17 @@ async function handleTestConnection(
       const hello = await adapter.connect();
       adapter.disconnect();
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        ok: true,
-        type: "direct",
-        message: "OpenClaw connection successful",
-        hello: {
-          protocol: hello.protocol,
-          server: hello.server,
-        },
-      }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          type: "direct",
+          message: "OpenClaw connection successful",
+          hello: {
+            protocol: hello.protocol,
+            server: hello.server,
+          },
+        }),
+      );
     } catch (err) {
       writeError(
         res,
@@ -1391,7 +2282,11 @@ async function handleJsonBody(
 ): Promise<void> {
   try {
     const bodyStr = await readRequestBody(req);
-    const body = bodyStr ? JSON.parse(bodyStr) : {};
+    const parsed = bodyStr ? (JSON.parse(bodyStr) as unknown) : {};
+    const body =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
     const result = await handler(body);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(result));
@@ -1436,7 +2331,9 @@ async function resolveAssistantWithProvider(
     openClaw: deps.openClaw,
   });
   const found = assistants.find((a) => a.id === id);
-  return found ? { id: found.id, name: found.name, provider: found.provider } : null;
+  return found
+    ? { id: found.id, name: found.name, provider: found.provider }
+    : null;
 }
 
 async function handleGetAssistant(
@@ -1445,7 +2342,6 @@ async function handleGetAssistant(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const { assistants } = await getAssistantsList({
     devices: deps.devices,
     openClaw: deps.openClaw,
@@ -1467,7 +2363,6 @@ async function handleDeleteAssistant(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const rawList = await getAssistantsListRaw({
     devices: deps.devices,
     openClaw: deps.openClaw,
@@ -1493,7 +2388,6 @@ async function handlePatchAssistant(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const { assistants } = await getAssistantsList({
     devices: deps.devices,
     openClaw: deps.openClaw,
@@ -1541,7 +2435,9 @@ function extractChatContent(message: unknown): string {
       .map((entry) => {
         if (!entry || typeof entry !== "object") return "";
         const typed = entry as { type?: unknown; text?: unknown };
-        return typed.type === "text" && typeof typed.text === "string" ? typed.text : "";
+        return typed.type === "text" && typeof typed.text === "string"
+          ? typed.text
+          : "";
       })
       .join("");
   }
@@ -1554,13 +2450,15 @@ async function handleGetAssistantConfig(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
     return;
   }
-  const config = deps.assistantConfig.getOrDefault(assistant.id, assistant.name);
+  const config = deps.assistantConfig.getOrDefault(
+    assistant.id,
+    assistant.name,
+  );
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(config));
 }
@@ -1571,7 +2469,6 @@ async function handlePatchAssistantConfig(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1599,7 +2496,6 @@ async function handleTrainingChatSend(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1641,7 +2537,12 @@ async function handleTrainingChatSend(
   }
   const cost = costMonthlyLimitBlocks(cfg);
   if (cost.blocked) {
-    writeError(res, 429, cost.reason ?? "Monthly token limit reached", "COST_LIMIT");
+    writeError(
+      res,
+      429,
+      cost.reason ?? "Monthly token limit reached",
+      "COST_LIMIT",
+    );
     return;
   }
   const sessionKey =
@@ -1658,7 +2559,11 @@ async function handleTrainingChatSend(
   try {
     const prefix = buildPersonaSystemPrefix(cfg);
     const augmented = prefix ? prefix + message : message;
-    console.log("[training/chat/send] start", { assistantId, sessionKey, messageLen: message.length });
+    console.log("[training/chat/send] start", {
+      assistantId,
+      sessionKey,
+      messageLen: message.length,
+    });
     const rawMessage = await deps.openClaw.sendChatForTraining({
       sessionKey,
       message: augmented,
@@ -1672,12 +2577,19 @@ async function handleTrainingChatSend(
       costControl: { tokenUsedThisMonthM: used + usageDeltaM },
     });
     await deps.persistAssistantsData?.();
-    console.log("[training/chat/send] ok", { assistantId, contentLen: String(content).length });
+    console.log("[training/chat/send] ok", {
+      assistantId,
+      contentLen: String(content).length,
+    });
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ role: "assistant", content }));
   } catch (error) {
     const msg = error instanceof Error ? error.message : "OpenClaw chat failed";
-    console.warn("[training/chat/send] failed", { assistantId, sessionKey, error: msg });
+    console.warn("[training/chat/send] failed", {
+      assistantId,
+      sessionKey,
+      error: msg,
+    });
     writeError(res, 502, msg, "OPENCLAW_CHAT_FAILED");
   }
 }
@@ -1688,7 +2600,6 @@ async function handleTrainingTools(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1705,13 +2616,15 @@ async function handleChatEvaluate(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
     return;
   }
-  let body: { messages?: Array<{ role: string; content: string }>; testPrompt?: string };
+  let body: {
+    messages?: Array<{ role: string; content: string }>;
+    testPrompt?: string;
+  };
   try {
     const raw = await readRequestBody(req);
     body = JSON.parse(raw) as typeof body;
@@ -1720,10 +2633,17 @@ async function handleChatEvaluate(
     return;
   }
   let messages = body.messages ?? [];
-  const testPrompt = typeof body.testPrompt === "string" ? body.testPrompt.trim() : "";
-  const evalConfig = deps.assistantConfig.getOrDefault(assistant.id, assistant.name);
+  const testPrompt =
+    typeof body.testPrompt === "string" ? body.testPrompt.trim() : "";
+  const evalConfig = deps.assistantConfig.getOrDefault(
+    assistant.id,
+    assistant.name,
+  );
   if (testPrompt) {
-    const preDeny = contentViolatesDenyConstraints(testPrompt, evalConfig.constraints);
+    const preDeny = contentViolatesDenyConstraints(
+      testPrompt,
+      evalConfig.constraints,
+    );
     if (preDeny.violated) {
       writeError(
         res,
@@ -1751,7 +2671,12 @@ async function handleChatEvaluate(
           { role: "assistant", content },
         ];
       } catch {
-        writeError(res, 502, "Failed to get assistant reply", "OPENCLAW_CHAT_FAILED");
+        writeError(
+          res,
+          502,
+          "Failed to get assistant reply",
+          "OPENCLAW_CHAT_FAILED",
+        );
         return;
       }
     }
@@ -1760,7 +2685,10 @@ async function handleChatEvaluate(
     .filter((m) => m?.role === "user" && typeof m.content === "string")
     .map((m) => m.content)
     .join("\n");
-  const postDeny = contentViolatesDenyConstraints(userBlob, evalConfig.constraints);
+  const postDeny = contentViolatesDenyConstraints(
+    userBlob,
+    evalConfig.constraints,
+  );
   if (postDeny.violated) {
     writeError(
       res,
@@ -1784,7 +2712,6 @@ async function handleExecTest(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1803,12 +2730,20 @@ async function handleExecTest(
     writeError(res, 400, "Missing toolId", "INVALID_BODY");
     return;
   }
-  const execCfg = deps.assistantConfig.getOrDefault(assistant.id, assistant.name);
+  const execCfg = deps.assistantConfig.getOrDefault(
+    assistant.id,
+    assistant.name,
+  );
   if (
     execCfg.tools.length > 0 &&
     !execCfg.tools.some((t) => t.id === toolId)
   ) {
-    writeError(res, 400, "Tool is not in this assistant's mounted tool list", "TOOL_NOT_MOUNTED");
+    writeError(
+      res,
+      400,
+      "Tool is not in this assistant's mounted tool list",
+      "TOOL_NOT_MOUNTED",
+    );
     return;
   }
   const tools = getAssistantTools(assistant.id, deps.assistantConfig);
@@ -1825,7 +2760,10 @@ async function handleExecTest(
   ];
   const passed = toolResults.filter((r) => r.passed).length;
   await deps.trainingProgress.update(assistant.id, {
-    exec: { passRate: Math.round((passed / toolResults.length) * 100), toolResults },
+    exec: {
+      passRate: Math.round((passed / toolResults.length) * 100),
+      toolResults,
+    },
   });
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify(result));
@@ -1837,7 +2775,6 @@ async function handleExecInject(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1855,7 +2792,11 @@ async function handleExecInject(
     writeError(res, 400, "Missing toolId", "INVALID_BODY");
     return;
   }
-  injectToolHints(assistant.id, { toolId: body.toolId, schema: body.schema, examples: body.examples });
+  injectToolHints(assistant.id, {
+    toolId: body.toolId,
+    schema: body.schema,
+    examples: body.examples,
+  });
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ ok: true }));
 }
@@ -1866,7 +2807,6 @@ async function handleTaskAnalyze(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1898,13 +2838,15 @@ async function handleTaskChain(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
     return;
   }
-  let body: { taskId?: string; subtasks?: Array<{ id: string; description: string }> };
+  let body: {
+    taskId?: string;
+    subtasks?: Array<{ id: string; description: string }>;
+  };
   try {
     const raw = await readRequestBody(req);
     body = JSON.parse(raw) as typeof body;
@@ -1927,7 +2869,6 @@ async function handleGetTrainingProgress(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1950,7 +2891,6 @@ async function handlePostTrainingProgress(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1975,7 +2915,6 @@ async function handleAssistantTasks(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -1998,7 +2937,6 @@ async function handleCreateTrainingSession(
   assistantId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
@@ -2016,7 +2954,6 @@ async function handleGetTrainingSession(
   sessionId: string,
   deps: AssistantConfigDeps,
 ): Promise<void> {
-  setCorsHeaders(res);
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");

@@ -9,6 +9,7 @@ import type { HiddenAssistantIds } from "../assistants/assistant-list-state.js";
 import { isGatewayRequestFrame } from "../protocol/frames.js";
 import type { GatewayRequestFrame, GatewayResponseFrame } from "../protocol/frames.js";
 import { createMethodRouter } from "./method-router.js";
+import { registerWsUpgradeRoute } from "./node-bridge-ws.js";
 import type { DeviceManager } from "../devices/device-manager.js";
 import type { OpenClawGatewayService } from "../openclaw/service.js";
 import type { ISessionStore } from "../sessions/session-store.js";
@@ -37,10 +38,8 @@ export function attachGatewayWebSocketServer(params: {
     persistAssistantsData: params.persistAssistantsData,
   });
 
-  const wss = new WebSocketServer({
-    server: params.server,
-    path: params.path,
-  });
+  const wss = new WebSocketServer({ noServer: true });
+  registerWsUpgradeRoute(params.server, params.path, wss);
 
   // 设置 WebSocket Server 到实时事件服务
   realtimeEvents.setWebSocketServer(wss);

@@ -7,99 +7,201 @@ export type InboundConnection = {
   assistantId: string;
   defaultAgentId: string;
   registeredAt: number;
+  lastSeenAt: number;
+  tenantId?: string;
 };
 
 type PendingRequest = {
+  targetId: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
 };
 
-export type InboundEventFrame = { type: "event"; event: string; data?: unknown };
+export type InboundEventFrame = {
+  type: "event";
+  event: string;
+  data?: unknown;
+  assistantId?: string;
+};
 
 export type InboundOpenClawRegistryOptions = {
   onConnectionClosed?: (assistantId: string) => void;
+  /** Optional custom token verifier (e.g. HS256 JWT verifier) in addition to `validTokens`. */
+  verifyToken?: (token: string) => { ok: boolean; tenantId?: string };
 };
 
 /**
- * Registry for OpenClaw "inbound" connections: a client (bridge on user's PC)
- * connects to the gateway and is used to forward requests to local OpenClaw.
+ * Multi-connection registry for OpenClaw "inbound" connections.
+ * Stores active bridges in `Map<string, InboundConnection>` indexed by `assistantId`
+ * so multiple simultaneous nodes/assistants never kick each other out.
  */
 export class InboundOpenClawRegistry {
-  private connection: InboundConnection | null = null;
+  private readonly connections = new Map<string, InboundConnection>();
   private readonly pending = new Map<string, PendingRequest>();
-  private eventListeners = new Set<(frame: InboundEventFrame) => void>();
+  private readonly eventListeners = new Set<(frame: InboundEventFrame) => void>();
   private readonly onConnectionClosed?: (assistantId: string) => void;
+  private readonly verifyToken?: (token: string) => {
+    ok: boolean;
+    tenantId?: string;
+  };
 
-  /** Valid token(s) for register. One match is enough. */
   constructor(
     private readonly validTokens: Set<string>,
     options?: InboundOpenClawRegistryOptions,
   ) {
     this.onConnectionClosed = options?.onConnectionClosed;
+    this.verifyToken = options?.verifyToken;
   }
 
   get connected(): boolean {
-    if (!this.connection) return false;
-    return this.connection.socket.readyState === 1; // OPEN
+    return this.current !== null;
   }
 
+  get size(): number {
+    return this.list().length;
+  }
+
+  /** First active connection in insertion order (backward-compatible default). */
   get current(): InboundConnection | null {
-    if (!this.connection || this.connection.socket.readyState !== 1) return null;
-    return this.connection;
+    for (const [id, conn] of this.connections.entries()) {
+      if (conn.socket.readyState === 1) {
+        return conn;
+      }
+      if (conn.socket.readyState > 1) {
+        this.connections.delete(id);
+      }
+    }
+    return null;
+  }
+
+  get(targetId: string): InboundConnection | null {
+    const conn = this.connections.get(targetId);
+    if (!conn || conn.socket.readyState !== 1) return null;
+    return conn;
+  }
+
+  list(): InboundConnection[] {
+    const active: InboundConnection[] = [];
+    for (const [id, conn] of this.connections.entries()) {
+      if (conn.socket.readyState === 1) {
+        active.push(conn);
+      } else if (conn.socket.readyState > 1) {
+        this.connections.delete(id);
+      }
+    }
+    return active;
+  }
+
+  isTokenValid(token: string): { ok: boolean; tenantId?: string } {
+    if (!token || typeof token !== "string") {
+      return { ok: false };
+    }
+    const trimmed = token.trim();
+    if (!trimmed) {
+      return { ok: false };
+    }
+    if (this.validTokens.has(trimmed)) {
+      return { ok: true };
+    }
+    if (this.verifyToken) {
+      return this.verifyToken(trimmed);
+    }
+    return { ok: false };
   }
 
   /**
-   * Register an inbound connection. Token must match one of validTokens.
-   * Returns error message if invalid.
+   * Register an inbound connection under `assistantId` (defaults to `"aifc-gateway"`).
+   * Only replaces an existing socket when the **same `assistantId`** re-registers;
+   * sibling connections with different IDs remain untouched.
    */
   register(
     socket: WebSocket,
     token: string,
     assistantId?: string,
     defaultAgentId?: string,
-  ): { ok: true; assistantId: string } | { ok: false; error: string } {
-    if (!this.validTokens.has(token)) {
+  ): { ok: true; assistantId: string; tenantId?: string } | { ok: false; error: string } {
+    const tokenCheck = this.isTokenValid(token);
+    if (!tokenCheck.ok) {
       return { ok: false, error: "Invalid or missing token" };
     }
 
-    this.clearConnection();
-    this.connection = {
+    const resolvedId =
+      typeof assistantId === "string" && assistantId.trim()
+        ? assistantId.trim()
+        : "aifc-gateway";
+
+    // Only replace if the SAME assistantId already has an open connection
+    const existing = this.connections.get(resolvedId);
+    if (existing && existing.socket !== socket) {
+      this.evictConnection(resolvedId, existing.socket, false);
+    }
+
+    const now = Date.now();
+    const conn: InboundConnection = {
       socket,
-      assistantId: assistantId ?? "aifc-gateway",
-      defaultAgentId: defaultAgentId ?? "default",
-      registeredAt: Date.now(),
+      assistantId: resolvedId,
+      defaultAgentId:
+        typeof defaultAgentId === "string" && defaultAgentId.trim()
+          ? defaultAgentId.trim()
+          : "default",
+      registeredAt: now,
+      lastSeenAt: now,
+      tenantId: tokenCheck.tenantId,
     };
+    this.connections.set(resolvedId, conn);
 
-    socket.on("message", (raw) => this.handleMessage(raw));
-    socket.on("close", () => this.clearConnection());
-    socket.on("error", () => this.clearConnection());
+    socket.on("message", (raw) => this.handleMessage(resolvedId, raw));
+    socket.on("pong", () => {
+      const current = this.connections.get(resolvedId);
+      if (current && current.socket === socket) {
+        current.lastSeenAt = Date.now();
+      }
+    });
+    socket.on("close", () => this.handleSocketDisconnect(resolvedId, socket));
+    socket.on("error", () => this.handleSocketDisconnect(resolvedId, socket));
 
-    return { ok: true, assistantId: this.connection.assistantId };
+    return {
+      ok: true,
+      assistantId: resolvedId,
+      tenantId: tokenCheck.tenantId,
+    };
   }
 
   /**
-   * Send a request to the inbound connection and wait for response.
-   * Methods match OpenClaw gateway protocol: agents.list, agent, chat.send, etc.
+   * Send an RPC request to `targetId` (or the first active inbound connection when `targetId` is omitted).
    */
   async request<T = unknown>(
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
+    targetId?: string,
   ): Promise<T> {
-    const conn = this.current;
+    const conn = targetId ? this.get(targetId) : this.current;
     if (!conn) {
-      throw new Error("No inbound OpenClaw connection. Connect a bridge to /ws/openclaw-inbound.");
+      if (targetId) {
+        throw new Error(
+          `Inbound connection "${targetId}" is not online.`,
+        );
+      }
+      throw new Error(
+        "No inbound OpenClaw connection. Connect a bridge to /ws/openclaw-inbound.",
+      );
     }
 
     const id = randomUUID();
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Inbound OpenClaw request timed out: ${method}`));
+        reject(
+          new Error(
+            `Inbound OpenClaw request timed out (${conn.assistantId}): ${method}`,
+          ),
+        );
       }, timeoutMs);
 
       this.pending.set(id, {
+        targetId: conn.assistantId,
         resolve: (v) => resolve(v as T),
         reject,
         timer,
@@ -114,14 +216,35 @@ export class InboundOpenClawRegistry {
     return () => this.eventListeners.delete(listener);
   }
 
-  private handleMessage(raw: Buffer | ArrayBuffer | Buffer[]): void {
+  disconnect(targetId: string): void {
+    const existing = this.connections.get(targetId);
+    if (!existing) return;
+    this.evictConnection(targetId, existing.socket, true);
+  }
+
+  closeAll(): void {
+    for (const [id, conn] of [...this.connections.entries()]) {
+      this.evictConnection(id, conn.socket, false);
+    }
+  }
+
+  private handleMessage(
+    assistantId: string,
+    raw: Buffer | ArrayBuffer | Buffer[],
+  ): void {
+    const current = this.connections.get(assistantId);
+    if (current) {
+      current.lastSeenAt = Date.now();
+    }
+
     const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
     let parsed: {
       type?: string;
       id?: string;
       ok?: boolean;
+      result?: unknown;
       payload?: unknown;
-      error?: { message?: string };
+      error?: { code?: string; message?: string } | string;
       event?: string;
       data?: unknown;
     };
@@ -132,11 +255,14 @@ export class InboundOpenClawRegistry {
     }
 
     if (parsed.type === "event") {
+      const eventData =
+        parsed.data !== undefined ? parsed.data : parsed.payload;
       for (const cb of this.eventListeners) {
         cb({
           type: "event",
           event: parsed.event ?? "",
-          data: parsed.payload ?? parsed.data,
+          data: eventData,
+          assistantId,
         });
       }
       return;
@@ -151,29 +277,57 @@ export class InboundOpenClawRegistry {
     clearTimeout(pending.timer);
 
     if (parsed.ok) {
-      pending.resolve(parsed.payload);
+      // Compatible with both Node Bridge (`result`) and legacy OpenClaw (`payload`)
+      const resolvedValue =
+        parsed.result !== undefined ? parsed.result : parsed.payload;
+      pending.resolve(resolvedValue);
     } else {
-      pending.reject(new Error(parsed.error?.message ?? "Inbound OpenClaw request failed"));
+      const errMessage =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : parsed.error?.message ?? "Inbound OpenClaw request failed";
+      pending.reject(new Error(errMessage));
     }
   }
 
-  private clearConnection(): void {
-    const assistantId = this.connection?.assistantId;
-    if (this.connection) {
-      this.connection.socket.removeAllListeners();
-      try {
-        this.connection.socket.terminate();
-      } catch {
-        // ignore
+  private handleSocketDisconnect(assistantId: string, socket: WebSocket): void {
+    const current = this.connections.get(assistantId);
+    // Ignore stale close/error events from an already-replaced socket
+    if (!current || current.socket !== socket) {
+      return;
+    }
+    this.evictConnection(assistantId, socket, true);
+  }
+
+  private evictConnection(
+    assistantId: string,
+    socket: WebSocket,
+    notifyClosed: boolean,
+  ): void {
+    const current = this.connections.get(assistantId);
+    if (current && current.socket === socket) {
+      this.connections.delete(assistantId);
+    }
+    socket.removeAllListeners();
+    try {
+      if (socket.readyState === 0 || socket.readyState === 1) {
+        socket.terminate();
       }
-      this.connection = null;
+    } catch {
+      // ignore
     }
-    for (const [id, p] of this.pending) {
-      clearTimeout(p.timer);
-      p.reject(new Error("Inbound OpenClaw connection closed"));
-      this.pending.delete(id);
+
+    for (const [reqId, pending] of this.pending.entries()) {
+      if (pending.targetId === assistantId) {
+        clearTimeout(pending.timer);
+        pending.reject(
+          new Error(`Inbound OpenClaw connection closed (${assistantId})`),
+        );
+        this.pending.delete(reqId);
+      }
     }
-    if (assistantId && this.onConnectionClosed) {
+
+    if (notifyClosed && this.onConnectionClosed) {
       this.onConnectionClosed(assistantId);
     }
   }

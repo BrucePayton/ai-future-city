@@ -1,5 +1,6 @@
 /**
  * PostgreSQL persistence for assistants state (multi-tenant).
+ * Uses atomic UPSERT + differential deletion instead of full-table DELETE + INSERT.
  */
 
 import type { Pool } from "pg";
@@ -59,8 +60,10 @@ export async function loadAssistantsStatePg(
       name: r.name,
       persona: (r.persona ?? {}) as AssistantsState["configs"][0]["persona"],
       tools: (r.tools ?? []) as AssistantsState["configs"][0]["tools"],
-      constraints: (r.constraints ?? []) as AssistantsState["configs"][0]["constraints"],
-      costControl: (r.cost_control ?? {}) as AssistantsState["configs"][0]["costControl"],
+      constraints: (r.constraints ??
+        []) as AssistantsState["configs"][0]["constraints"],
+      costControl: (r.cost_control ??
+        {}) as AssistantsState["configs"][0]["costControl"],
       chatEvaluatePassThreshold: r.chat_evaluate_pass_threshold ?? undefined,
     }));
 
@@ -79,7 +82,10 @@ export async function loadAssistantsStatePg(
   }
 }
 
-/** Save assistants state to PostgreSQL for the given tenant. */
+/**
+ * Save assistants state to PostgreSQL for the given tenant using UPSERT
+ * (`ON CONFLICT (tenant_id, id) DO UPDATE`) and differential removal of deleted IDs.
+ */
 export async function saveAssistantsStatePg(
   pool: Pool,
   state: AssistantsState,
@@ -89,20 +95,45 @@ export async function saveAssistantsStatePg(
   try {
     await client.query("BEGIN");
 
-    await client.query("DELETE FROM assistants_devices WHERE tenant_id = $1", [tenantId]);
+    // 1. assistants_devices: UPSERT + differential delete
     for (const d of state.devices) {
       await client.query(
         `INSERT INTO assistants_devices (tenant_id, id, kind, status, last_seen_at, name, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           kind = EXCLUDED.kind,
+           status = EXCLUDED.status,
+           last_seen_at = EXCLUDED.last_seen_at,
+           name = EXCLUDED.name,
+           updated_at = NOW()`,
         [tenantId, d.id, d.kind, d.status, d.lastSeenAt, d.name ?? null],
       );
     }
+    if (state.devices.length === 0) {
+      await client.query(
+        "DELETE FROM assistants_devices WHERE tenant_id = $1",
+        [tenantId],
+      );
+    } else {
+      await client.query(
+        "DELETE FROM assistants_devices WHERE tenant_id = $1 AND NOT (id = ANY($2::text[]))",
+        [tenantId, state.devices.map((d) => d.id)],
+      );
+    }
 
-    await client.query("DELETE FROM assistant_configs WHERE tenant_id = $1", [tenantId]);
+    // 2. assistant_configs: UPSERT + differential delete
     for (const c of state.configs) {
       await client.query(
         `INSERT INTO assistant_configs (tenant_id, id, name, persona, tools, constraints, cost_control, chat_evaluate_pass_threshold, updated_at)
-         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, NOW())`,
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, NOW())
+         ON CONFLICT (tenant_id, id) DO UPDATE SET
+           name = EXCLUDED.name,
+           persona = EXCLUDED.persona,
+           tools = EXCLUDED.tools,
+           constraints = EXCLUDED.constraints,
+           cost_control = EXCLUDED.cost_control,
+           chat_evaluate_pass_threshold = EXCLUDED.chat_evaluate_pass_threshold,
+           updated_at = NOW()`,
         [
           tenantId,
           c.id,
@@ -115,20 +146,57 @@ export async function saveAssistantsStatePg(
         ],
       );
     }
-
-    await client.query("DELETE FROM assistant_hidden_ids WHERE tenant_id = $1", [tenantId]);
-    for (const id of state.hiddenIds) {
+    if (state.configs.length === 0) {
       await client.query(
-        "INSERT INTO assistant_hidden_ids (tenant_id, id) VALUES ($1, $2)",
-        [tenantId, id],
+        "DELETE FROM assistant_configs WHERE tenant_id = $1",
+        [tenantId],
+      );
+    } else {
+      await client.query(
+        "DELETE FROM assistant_configs WHERE tenant_id = $1 AND NOT (id = ANY($2::text[]))",
+        [tenantId, state.configs.map((c) => c.id)],
       );
     }
 
-    await client.query("DELETE FROM assistant_delisted_ids WHERE tenant_id = $1", [tenantId]);
+    // 3. assistant_hidden_ids: UPSERT + differential delete
+    for (const id of state.hiddenIds) {
+      await client.query(
+        `INSERT INTO assistant_hidden_ids (tenant_id, id)
+         VALUES ($1, $2)
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
+        [tenantId, id],
+      );
+    }
+    if (state.hiddenIds.length === 0) {
+      await client.query(
+        "DELETE FROM assistant_hidden_ids WHERE tenant_id = $1",
+        [tenantId],
+      );
+    } else {
+      await client.query(
+        "DELETE FROM assistant_hidden_ids WHERE tenant_id = $1 AND NOT (id = ANY($2::text[]))",
+        [tenantId, state.hiddenIds],
+      );
+    }
+
+    // 4. assistant_delisted_ids: UPSERT + differential delete
     for (const id of state.delistedIds) {
       await client.query(
-        "INSERT INTO assistant_delisted_ids (tenant_id, id) VALUES ($1, $2)",
+        `INSERT INTO assistant_delisted_ids (tenant_id, id)
+         VALUES ($1, $2)
+         ON CONFLICT (tenant_id, id) DO NOTHING`,
         [tenantId, id],
+      );
+    }
+    if (state.delistedIds.length === 0) {
+      await client.query(
+        "DELETE FROM assistant_delisted_ids WHERE tenant_id = $1",
+        [tenantId],
+      );
+    } else {
+      await client.query(
+        "DELETE FROM assistant_delisted_ids WHERE tenant_id = $1 AND NOT (id = ANY($2::text[]))",
+        [tenantId, state.delistedIds],
       );
     }
 

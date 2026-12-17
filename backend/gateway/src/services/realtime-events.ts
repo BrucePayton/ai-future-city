@@ -28,6 +28,8 @@ export type RealtimeEventType =
   | "wallet.updated"
   | "orchestration.updated"
   | "orchestration.wakeup"
+  | "dispatch.log"
+  | "node.updated"
   | "notification";
 
 export interface RealtimeEvent {

@@ -225,7 +225,10 @@ export class OpenClawGatewayService {
     const taskId = params.taskId ?? randomUUID();
 
     if (this.useInbound) {
-      const conn = this.inbound!.current!;
+      const targetId =
+        params.assistantId && this.inbound!.get(params.assistantId)
+          ? params.assistantId
+          : undefined;
       return this.inbound!.request(
         "agent",
         {
@@ -236,6 +239,7 @@ export class OpenClawGatewayService {
           timeout: 60,
         },
         this.options.requestTimeoutMs,
+        targetId,
       );
     }
     const adapter = await this.requireOutboundAdapter();
