@@ -105,6 +105,14 @@ async function startTestGateway(options?: {
   });
   await orchestration.init();
 
+  const authOpts: Partial<AuthConfig> = {
+    mode: "compat",
+    jwtSecret: TEST_JWT_SECRET,
+    corsOrigins: ["http://localhost:5173"],
+    nodeEnv: "test",
+    ...options?.auth,
+  };
+
   const server = createHttpServer({
     devices,
     sessions,
@@ -118,13 +126,7 @@ async function startTestGateway(options?: {
     orchestrationStore: store,
     nodeBridge,
     pool: options?.pool,
-    auth: {
-      mode: "compat",
-      jwtSecret: TEST_JWT_SECRET,
-      corsOrigins: ["http://localhost:5173"],
-      nodeEnv: "test",
-      ...options?.auth,
-    },
+    auth: authOpts,
   });
 
   attachGatewayWebSocketServer({
@@ -137,6 +139,7 @@ async function startTestGateway(options?: {
     hiddenIds,
     delistedIds,
     orchestration,
+    auth: authOpts,
   });
 
   attachNodeBridgeWs({
@@ -869,6 +872,7 @@ describe("P0 Stage 3 Gateway Verification", () => {
       "backend/gateway/src/server/http-server.ts",
     ]);
     assert.equal(restored.dispatches[0].status, "closed");
+    assert.equal(restored.dispatches[0].liveness, "confirmed_exited");
     assert.equal(
       restored.dispatches[0].worktreeLease.status,
       "merged_cleaned",
@@ -1127,5 +1131,106 @@ describe("P0 Stage 3 Gateway Verification", () => {
     assert.equal(afterFail.dispatches[0].status, "exited");
     assert.equal(afterFail.needsYou[0].reason, "policy_gate");
     assert.ok(afterFail.needsYou[0].question.includes("sandbox_blocked"));
+  });
+
+  it("enforces JWT and Origin on /ws in enforce mode (4401 close with zero event leaks) and accepts valid ?token=<jwt> or Bearer header", async () => {
+    const gw = await startTestGateway({
+      auth: {
+        mode: "enforce",
+        jwtSecret: TEST_JWT_SECRET,
+        corsOrigins: ["http://localhost:5173"],
+        nodeEnv: "development",
+      },
+    });
+
+    // 1. Connecting to /ws without token in enforce mode is rejected with 4401 and receives zero frames
+    const unauthMessages: string[] = [];
+    const unauthWs = new WebSocket(`${gw.wsBaseUrl}/ws`);
+    unauthWs.on("message", (raw) => unauthMessages.push(raw.toString()));
+    const unauthClose = await new Promise<{ code: number; reason: string }>(
+      (resolve) => {
+        unauthWs.once("close", (code, reason) =>
+          resolve({ code, reason: reason.toString() }),
+        );
+      },
+    );
+    assert.equal(unauthClose.code, 4401);
+    assert.equal(unauthClose.reason, "Unauthorized");
+    assert.equal(unauthMessages.length, 0);
+
+    // 2. Connecting with valid token but untrusted Origin header is also rejected with 4401
+    const { token } = signJwtHs256(
+      {
+        sub: "ws-user-01",
+        userId: "ws-user-01",
+        tenantId: "tenant-default",
+        role: "admin",
+      },
+      TEST_JWT_SECRET,
+    );
+
+    const badOriginMessages: string[] = [];
+    const badOriginWs = new WebSocket(
+      `${gw.wsBaseUrl}/ws?token=${encodeURIComponent(token)}`,
+      { headers: { Origin: "https://evil.example.com" } },
+    );
+    badOriginWs.on("message", (raw) =>
+      badOriginMessages.push(raw.toString()),
+    );
+    const badOriginClose = await new Promise<{ code: number; reason: string }>(
+      (resolve) => {
+        badOriginWs.once("close", (code, reason) =>
+          resolve({ code, reason: reason.toString() }),
+        );
+      },
+    );
+    assert.equal(badOriginClose.code, 4401);
+    assert.equal(badOriginClose.reason, "Unauthorized");
+    assert.equal(badOriginMessages.length, 0);
+
+    // 3. Connecting with valid ?token=<jwt> and allowed Origin succeeds and subscribes to events
+    const authedWs = new WebSocket(
+      `${gw.wsBaseUrl}/ws?token=${encodeURIComponent(token)}`,
+      { headers: { Origin: "http://localhost:5173" } },
+    );
+    activeCleanups.push(async () => {
+      if (authedWs.readyState === WebSocket.OPEN) authedWs.close();
+    });
+    await waitForWsMessage(
+      authedWs,
+      (m) => m.type === "event" && m.event === "connect.challenge",
+    );
+
+    const subAck = waitForWsMessage(authedWs, (m) => m.type === "subscribed");
+    authedWs.send(JSON.stringify({ type: "subscribe" }));
+    await subAck;
+
+    const updatedEventPromise = waitForWsMessage<{
+      event: string;
+      payload: { runId: string };
+    }>(
+      authedWs,
+      (m) => m.type === "event" && m.event === "orchestration.updated",
+    );
+    const createdRun = await gw.orchestration.createRun({
+      title: "WS Enforce Auth Event Test",
+      goal: "Ensure authorized /ws client receives realtime events",
+    });
+    const receivedEvent = await updatedEventPromise;
+    assert.equal(receivedEvent.payload.runId, createdRun.run.runId);
+    assert.equal(unauthMessages.length, 0);
+    assert.equal(badOriginMessages.length, 0);
+
+    // 4. Connecting with Authorization: Bearer <jwt> header also succeeds
+    const bearerWs = new WebSocket(`${gw.wsBaseUrl}/ws`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    activeCleanups.push(async () => {
+      if (bearerWs.readyState === WebSocket.OPEN) bearerWs.close();
+    });
+    await waitForWsMessage(
+      bearerWs,
+      (m) => m.type === "event" && m.event === "connect.challenge",
+    );
   });
 });

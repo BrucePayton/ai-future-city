@@ -8,12 +8,35 @@ import type { DelistedAssistantIds } from "../assistants/assistant-list-state.js
 import type { HiddenAssistantIds } from "../assistants/assistant-list-state.js";
 import { isGatewayRequestFrame } from "../protocol/frames.js";
 import type { GatewayRequestFrame, GatewayResponseFrame } from "../protocol/frames.js";
+import {
+  resolveAuthConfigFromEnv,
+  verifyJwtHs256,
+  type AuthConfig,
+} from "./auth-middleware.js";
 import { createMethodRouter } from "./method-router.js";
 import { registerWsUpgradeRoute } from "./node-bridge-ws.js";
 import type { DeviceManager } from "../devices/device-manager.js";
 import type { OpenClawGatewayService } from "../openclaw/service.js";
 import type { ISessionStore } from "../sessions/session-store.js";
-import { realtimeEvents, type RealtimeEventType } from "../services/realtime-events.js";
+import { realtimeEvents } from "../services/realtime-events.js";
+
+function extractWsToken(req: http.IncomingMessage | undefined): string | null {
+  const authHeader = req?.headers.authorization;
+  if (typeof authHeader === "string") {
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (match && match[1].trim()) {
+      return match[1].trim();
+    }
+  }
+  if (req?.url) {
+    const parsedUrl = new URL(req.url, "http://localhost");
+    const queryToken = parsedUrl.searchParams.get("token");
+    if (queryToken && queryToken.trim()) {
+      return queryToken.trim();
+    }
+  }
+  return null;
+}
 
 export function attachGatewayWebSocketServer(params: {
   server: http.Server;
@@ -25,8 +48,11 @@ export function attachGatewayWebSocketServer(params: {
   hiddenIds: HiddenAssistantIds;
   delistedIds: DelistedAssistantIds;
   orchestration?: OrchestrationRuntimeEngine;
+  auth?: Partial<AuthConfig>;
   persistAssistantsData?: () => void | Promise<void>;
 }) {
+  const authConfig = resolveAuthConfigFromEnv(params.auth);
+
   const router = createMethodRouter({
     devices: params.devices,
     sessions: params.sessions,
@@ -47,7 +73,35 @@ export function attachGatewayWebSocketServer(params: {
   // 客户端连接管理
   const clientSubscriptions = new Map<any, { tenantId?: string; userId?: string }>();
 
-  wss.on("connection", (socket) => {
+  wss.on("connection", (socket, req) => {
+    if (authConfig.mode === "enforce") {
+      const originHeader =
+        typeof req?.headers.origin === "string"
+          ? req.headers.origin.trim()
+          : "";
+      if (originHeader) {
+        const allowedOrigins = authConfig.corsOrigins.filter(
+          (item) => item !== "*",
+        );
+        if (
+          allowedOrigins.length > 0 &&
+          !allowedOrigins.includes(originHeader)
+        ) {
+          socket.close(4401, "Unauthorized");
+          return;
+        }
+      }
+
+      const token = extractWsToken(req);
+      const verified = token
+        ? verifyJwtHs256(token, authConfig.jwtSecret)
+        : { ok: false as const, error: "Missing token" };
+      if (!verified.ok) {
+        socket.close(4401, "Unauthorized");
+        return;
+      }
+    }
+
     const conn = socket as typeof socket & { _registeredDeviceId?: string };
 
     // 注册客户端订阅信息

@@ -1278,6 +1278,7 @@ export class OrchestrationRuntimeEngine {
     } else {
       task.status = "settled";
       dispatch.status = "closed";
+      dispatch.liveness = "confirmed_exited";
       dispatch.holdMailId = undefined;
       dispatch.holdExpiresAt = undefined;
       dispatch.updatedAt = now;
@@ -1693,7 +1694,7 @@ export class OrchestrationRuntimeEngine {
         cleanedAt: baseTs + 120_000,
       },
       status: "closed",
-      liveness: "verified_alive",
+      liveness: "confirmed_exited",
       keepOpen: false,
       followUpCount: 0,
       lastOutputSnippet:

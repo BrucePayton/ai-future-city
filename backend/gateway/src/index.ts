@@ -236,6 +236,7 @@ attachGatewayWebSocketServer({
   hiddenIds,
   delistedIds,
   orchestration,
+  auth: env.auth,
   persistAssistantsData,
 });
 
