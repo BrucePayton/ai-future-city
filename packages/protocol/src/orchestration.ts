@@ -1,5 +1,7 @@
+import type { MountedAssetIds } from "./assets.js";
+
 /**
- * Orca-Inspired Multi-Agent Orchestration Protocol (SSOT)
+ * AIFutureCity Multi-Agent Orchestration Protocol (SSOT)
  *
  * Internalizes five core runtime mechanisms into AIFutureCity:
  * 1. Stateful Run -> Task DAG -> WorkerDispatch lifecycle (with closed-worker follow-up reopen)
@@ -17,6 +19,8 @@ export type AgentDialectId =
   | "deepseek-harness";
 
 export type AgentEffortLevel = "low" | "medium" | "high" | "xhigh";
+
+export type DispatchPriority = "idle" | "normal" | "urgent";
 
 export type WorktreeIsolationMode = "current" | "new-child" | "new-top-level";
 
@@ -46,6 +50,7 @@ export type TaskSpec = {
   editablePaths: string[];
   requiredEvidence: string[];
   deliverable: string;
+  gateCommand?: string;
 };
 
 export type OrchestrationTaskStatus =
@@ -65,6 +70,9 @@ export type VerificationReceipt = {
   openBlockers: string[];
   summary: string;
   memoryRuleExtracted?: string;
+  merged?: boolean;
+  mergeCommitSha?: string;
+  reworkAttempt?: number;
   verifiedAt: number;
 };
 
@@ -79,6 +87,20 @@ export type OrchestrationTask = {
   status: OrchestrationTaskStatus;
   activeDispatchId?: string;
   receipt?: VerificationReceipt;
+  /** Cumulative Auto-QA rework attempts triggered after gate/execution failure. */
+  reworkCount?: number;
+  /** Maximum automatic rework attempts before escalating to `NeedsYou` (default `2`). */
+  maxReworkAttempts?: number;
+  /** Automatically invoke `worktree.merge` + `worktree.cleanup` when `gatePassed === true`. */
+  autoMerge?: boolean;
+  /** Allow the idle-aware scheduler to automatically match and dispatch this task when `ready`. */
+  autoSchedule?: boolean;
+  /** Per-task enterprise MCP & Skill asset IDs mounted ephemerally into `.aifc-runtime/`. */
+  mountedAssetIds?: MountedAssetIds;
+  /** Cumulative re-queue count caused by user-return preemption or node disconnect. */
+  requeueCount?: number;
+  /** Scheduling priority (`"idle"` yields immediately upon workstation user activity). */
+  priority?: DispatchPriority;
   createdAt: number;
   updatedAt: number;
 };
@@ -100,8 +122,12 @@ export type WorkerDispatch = {
   runId: string;
   taskId: string;
   assistantId: string;
+  nodeId?: string;
   agentDialect: AgentDialectId;
   effort: AgentEffortLevel;
+  priority?: DispatchPriority;
+  mountedAssetIds?: MountedAssetIds;
+  reworkAttempt?: number;
   worktreeLease: WorktreeLease;
   status: WorkerDispatchStatus;
   liveness: WorkerLivenessState;
@@ -150,7 +176,9 @@ export type NeedsYouReason =
   | "policy_gate"
   | "worker_exited"
   | "liveness_unverifiable"
-  | "gate_failed";
+  | "gate_failed"
+  | "rework_exhausted"
+  | "merge_conflict";
 
 export type NeedsYouItem = {
   itemId: string;
@@ -183,6 +211,11 @@ export type OrchestrationRun = {
   repository: string;
   baseBranch: string;
   status: OrchestrationRunStatus;
+  reworkCount?: number;
+  maxReworkAttempts?: number;
+  autoMerge?: boolean;
+  autoSchedule?: boolean;
+  mountedAssetIds?: MountedAssetIds;
   createdAt: number;
   updatedAt: number;
 };
@@ -193,6 +226,26 @@ export type OrchestrationRunSnapshot = {
   dispatches: WorkerDispatch[];
   mailbox: OrchestrationMail[];
   needsYou: NeedsYouItem[];
+};
+
+export type OrchestrationPlanRequest = {
+  goal: string;
+  repoRoot: string;
+  baseRef: string;
+  defaultGateCommand?: string;
+  autoRework?: boolean;
+  maxReworkAttempts?: number;
+  autoMerge?: boolean;
+  autoSchedule?: boolean;
+  mountedAssetIds?: MountedAssetIds;
+};
+
+export type OrchestrationPlanResponse = {
+  ok: true;
+  runId: string;
+  plannerSource: "llm" | "builtin-lifecycle";
+  plannedTasks: OrchestrationTask[];
+  snapshot: OrchestrationRunSnapshot;
 };
 
 export type MemoryLedgerEntry = {

@@ -1,17 +1,19 @@
+import type { MountedDispatchAssets } from "./assets.js";
 import type {
   AgentDialectId,
   AgentEffortLevel,
+  DispatchPriority,
   WorkerLivenessState,
   WorktreeIsolationMode,
 } from "./orchestration.js";
 
 /**
- * Multi-Connection Node Bridge Protocol (`/ws/node-bridge`)
+ * AIFutureCity Multi-Connection Execution Node Bridge Protocol (`/ws/node-bridge`)
  *
  * Shared Single Source of Truth (SSOT) across:
- * - `ai-future-city` (`@aifc/backend-gateway` control plane & connection pool)
- * - `OCRA/orca` (`orca aifc bridge` host execution & seatbelt/process-guarded sandbox)
- * - `AIFutureCity-Web/Aifuturecity` (`GET /api/nodes` & realtime `dispatch.log` streaming)
+ * - `ai-future-city` (`@aifc/backend-gateway` control plane, idle-aware scheduler & connection pool)
+ * - AIFutureCity Execution Node (`aifc-bridge` / `aifc-node` host daemon & seatbelt/process-guarded sandbox)
+ * - `AIFutureCity-Web/Aifuturecity` (`GET /api/nodes`, idle telemetry & realtime `dispatch.log` streaming)
  */
 
 export const NODE_BRIDGE_WS_PATH = "/ws/node-bridge" as const;
@@ -45,14 +47,37 @@ export const DEFAULT_BLOCKED_COMMAND_PATTERNS: readonly string[] = [
   ":\\(\\)\\s*\\{\\s*:\\s*\\|\\s*:\\s*&\\s*\\}\\s*;\\s*:",
 ] as const;
 
-export type NodeHostType = "orca" | "openclaw" | "local-cli" | "cloud-runner";
+export type NodeHostType =
+  | "aifc-node"
+  | "openclaw"
+  | "local-cli"
+  | "cloud-runner";
 
 export const NODE_HOST_TYPES: readonly NodeHostType[] = [
-  "orca",
+  "aifc-node",
   "openclaw",
   "local-cli",
   "cloud-runner",
 ] as const;
+
+/**
+ * Normalizes raw persisted or inbound host type strings to a canonical `NodeHostType`.
+ * Historical pre-P1 host identifiers and unknown values transparently map to `"aifc-node"`.
+ */
+export function normalizeNodeHostType(raw: unknown): NodeHostType {
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase();
+    if (
+      normalized === "aifc-node" ||
+      normalized === "openclaw" ||
+      normalized === "local-cli" ||
+      normalized === "cloud-runner"
+    ) {
+      return normalized;
+    }
+  }
+  return "aifc-node";
+}
 
 export type SandboxBackend =
   | "seatbelt"
@@ -103,6 +128,45 @@ export interface NodeCapabilities {
 export type NodeActiveStatus = "idle" | "busy" | "draining";
 export type NodeStatus = NodeActiveStatus | "offline";
 
+/**
+ * Fine-grained scheduling availability computed from HID idle state, resource watermarks,
+ * concurrency slots, and allowed schedule windows.
+ */
+export type NodeAvailability =
+  | "idle_ready"
+  | "user_active_busy"
+  | "slot_full"
+  | "outside_window"
+  | "draining"
+  | "offline";
+
+export const NODE_AVAILABILITIES: readonly NodeAvailability[] = [
+  "idle_ready",
+  "user_active_busy",
+  "slot_full",
+  "outside_window",
+  "draining",
+  "offline",
+] as const;
+
+/**
+ * Real-time workstation idle and resource telemetry reported by an AIFutureCity Execution Node.
+ */
+export interface NodeIdleTelemetry {
+  /** OS HID (keyboard/mouse/trackpad) idle duration in seconds. */
+  hidIdleSec: number;
+  /** 1-minute system load average. */
+  cpuLoad1m: number;
+  /** Free/available system memory percentage (0-100). */
+  memoryFreePct: number;
+  /** Whether a human user is currently active at the workstation. */
+  userActive: boolean;
+  /** Whether current local time falls within the node's allowed background execution window. */
+  inAllowedWindow: boolean;
+  /** Cumulative count of background tasks yielded/preempted due to user return. */
+  preemptCount?: number;
+}
+
 // ============================================================================
 // 1. Handshake, Registration & Heartbeat Frames
 // ============================================================================
@@ -120,7 +184,7 @@ export interface NodeBridgeReadyFrame {
 export interface NodeRegisterFrame {
   type: "node.register";
   token: string;
-  /** Globally unique host node identifier, e.g. `"orca-macbook-zhengpei"`. */
+  /** Globally unique host node identifier, e.g. `"aifc-node-macbook-01"`. */
   nodeId: string;
   tenantId?: string;
   hostType: NodeHostType;
@@ -128,6 +192,8 @@ export interface NodeRegisterFrame {
   /** Whitelisted local git repository roots allowed to accept dispatches. */
   repoRoots: string[];
   capabilities: NodeCapabilities;
+  availability?: NodeAvailability;
+  telemetry?: NodeIdleTelemetry;
 }
 
 export interface NodeRegisterOkFrame {
@@ -150,6 +216,8 @@ export interface NodeHeartbeatFrame {
   activeSlots: number;
   maxSlots: number;
   status: NodeActiveStatus;
+  availability?: NodeAvailability;
+  telemetry?: NodeIdleTelemetry;
   timestamp: number;
 }
 
@@ -162,6 +230,8 @@ export interface NodeSummary {
   hostType: NodeHostType;
   hostname: string;
   status: NodeStatus;
+  availability?: NodeAvailability;
+  telemetry?: NodeIdleTelemetry;
   activeSlots: number;
   maxSlots: number;
   capabilities: NodeCapabilities;
@@ -185,6 +255,7 @@ export type NodeRpcMethod =
   | "dispatch.execute"
   | "dispatch.cancel"
   | "dispatch.probe"
+  | "worktree.merge"
   | "worktree.cleanup";
 
 export const NODE_RPC_METHODS: readonly NodeRpcMethod[] = [
@@ -192,6 +263,7 @@ export const NODE_RPC_METHODS: readonly NodeRpcMethod[] = [
   "dispatch.execute",
   "dispatch.cancel",
   "dispatch.probe",
+  "worktree.merge",
   "worktree.cleanup",
 ] as const;
 
@@ -219,6 +291,8 @@ export interface DispatchExecuteParams {
   command?: string;
   gateCommand?: string;
   effort?: AgentEffortLevel;
+  priority?: DispatchPriority;
+  mountedAssets?: MountedDispatchAssets;
   sandboxPolicy: SandboxPolicy;
 }
 
@@ -244,6 +318,23 @@ export interface DispatchProbeResult {
   liveness: WorkerLivenessState;
 }
 
+export type WorktreeMergeStrategy = "ff-only" | "squash";
+
+export interface WorktreeMergeParams {
+  repoRoot: string;
+  worktreePath: string;
+  branchName: string;
+  baseRef: string;
+  strategy?: WorktreeMergeStrategy;
+  commitMessage?: string;
+}
+
+export interface WorktreeMergeResult {
+  merged: boolean;
+  mergeCommitSha?: string;
+  conflictFiles?: string[];
+}
+
 export interface WorktreeCleanupParams {
   repoRoot: string;
   worktreePath: string;
@@ -260,6 +351,7 @@ export interface NodeRpcParamsMap {
   "dispatch.execute": DispatchExecuteParams;
   "dispatch.cancel": DispatchCancelParams;
   "dispatch.probe": DispatchProbeParams;
+  "worktree.merge": WorktreeMergeParams;
   "worktree.cleanup": WorktreeCleanupParams;
 }
 
@@ -268,6 +360,7 @@ export interface NodeRpcResultMap {
   "dispatch.execute": DispatchExecuteResult;
   "dispatch.cancel": DispatchCancelResult;
   "dispatch.probe": DispatchProbeResult;
+  "worktree.merge": WorktreeMergeResult;
   "worktree.cleanup": WorktreeCleanupResult;
 }
 
@@ -346,6 +439,7 @@ export type DispatchFailureReason =
   | "process_exited"
   | "timeout"
   | "cancelled"
+  | "preempted"
   | "internal_error"
   | (string & {});
 
@@ -359,17 +453,36 @@ export interface DispatchFailedEventData {
   sandboxBackend?: SandboxBackend;
 }
 
+export type NodePreemptReason =
+  | "user_activity_detected"
+  | "outside_allowed_window"
+  | "resource_pressure"
+  | "node_draining"
+  | (string & {});
+
+export interface NodePreemptedEventData {
+  nodeId: string;
+  dispatchId: string;
+  runId: string;
+  taskId: string;
+  reason: NodePreemptReason;
+  hidIdleSec: number;
+  ts: number;
+}
+
 export type NodeEventName =
   | "dispatch.log"
   | "dispatch.needs_you"
   | "dispatch.completed"
-  | "dispatch.failed";
+  | "dispatch.failed"
+  | "node.preempted";
 
 export const NODE_EVENT_NAMES: readonly NodeEventName[] = [
   "dispatch.log",
   "dispatch.needs_you",
   "dispatch.completed",
   "dispatch.failed",
+  "node.preempted",
 ] as const;
 
 export interface NodeEventDataMap {
@@ -377,6 +490,7 @@ export interface NodeEventDataMap {
   "dispatch.needs_you": DispatchNeedsYouEventData;
   "dispatch.completed": DispatchCompletedEventData;
   "dispatch.failed": DispatchFailedEventData;
+  "node.preempted": NodePreemptedEventData;
 }
 
 export type NodeEventFrame<E extends NodeEventName = NodeEventName> = {
@@ -413,6 +527,27 @@ export function isNodeHostType(value: unknown): value is NodeHostType {
   return (
     typeof value === "string" &&
     (NODE_HOST_TYPES as readonly string[]).includes(value)
+  );
+}
+
+export function isNodeAvailability(value: unknown): value is NodeAvailability {
+  return (
+    typeof value === "string" &&
+    (NODE_AVAILABILITIES as readonly string[]).includes(value)
+  );
+}
+
+export function isNodeIdleTelemetry(
+  value: unknown,
+): value is NodeIdleTelemetry {
+  return (
+    isRecord(value) &&
+    typeof value.hidIdleSec === "number" &&
+    typeof value.cpuLoad1m === "number" &&
+    typeof value.memoryFreePct === "number" &&
+    typeof value.userActive === "boolean" &&
+    typeof value.inAllowedWindow === "boolean" &&
+    (value.preemptCount === undefined || typeof value.preemptCount === "number")
   );
 }
 
@@ -456,7 +591,10 @@ export function isNodeRegisterFrame(frame: unknown): frame is NodeRegisterFrame 
     typeof caps.supportsWorktree === "boolean" &&
     Array.isArray(caps.sandboxBackends) &&
     caps.sandboxBackends.every(isSandboxBackend) &&
-    typeof caps.maxConcurrentSlots === "number"
+    typeof caps.maxConcurrentSlots === "number" &&
+    (frame.availability === undefined ||
+      isNodeAvailability(frame.availability)) &&
+    (frame.telemetry === undefined || isNodeIdleTelemetry(frame.telemetry))
   );
 }
 
@@ -496,6 +634,9 @@ export function isNodeHeartbeatFrame(
     (frame.status === "idle" ||
       frame.status === "busy" ||
       frame.status === "draining") &&
+    (frame.availability === undefined ||
+      isNodeAvailability(frame.availability)) &&
+    (frame.telemetry === undefined || isNodeIdleTelemetry(frame.telemetry)) &&
     typeof frame.timestamp === "number"
   );
 }

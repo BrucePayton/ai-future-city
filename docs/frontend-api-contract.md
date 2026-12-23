@@ -236,9 +236,10 @@ const detail = oc.platformConnected && oc.platformUrl
 | `tools.list` | 平台工具列表 | `{}` | `{ tools: [...] }` |
 | `orchestration.runs.list` | 编排批次列表（Run + Task DAG + Dispatch + Mailbox + NeedsYou） | `{ workspaceId? }` | `{ runs: OrchestrationRunSnapshot[] }`（同 `GET /api/orchestration/runs`） |
 | `orchestration.runs.get` | 获取单次编排快照 | `{ runId }` | `OrchestrationRunSnapshot`（同 `GET /api/orchestration/runs/:runId`） |
-| `orchestration.runs.create` | 新建 DAG 编排批次 | `{ title, goal?, workspaceId?, repository?, baseBranch?, tasks? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/runs`） |
-| `orchestration.dispatches.start` | 分配 Worktree 租约并启动异构 Worker | `{ runId, taskId, nodeId?, agentDialect?, effort?, worktreeMode?, hostPlacement?, keepOpen? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/runs/:runId/dispatches`） |
-| `orchestration.dispatches.done` | 提交自证回执结算任务（门禁失败禁止标记 settled，通过则自动蒸馏 `MEMORY.md`） | `{ dispatchId, commitSha, gateCommand, gatePassed, summary, memoryRuleExtracted? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/done`） |
+| `orchestration.runs.create` | 新建 DAG 编排批次 | `{ title, goal?, workspaceId?, repository?, baseBranch?, autoMerge?, autoSchedule?, maxReworkAttempts?, mountedAssetIds?, tasks? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/runs`） |
+| `orchestration.runs.plan` | 自动拆单生成结构化多阶段 DAG 任务图 | `{ runId, goal, repoRoot, baseRef, defaultGateCommand?, autoRework?, maxReworkAttempts?, autoMerge?, autoSchedule?, mountedAssetIds? }` | `OrchestrationPlanResponse`（同 `POST /api/orchestration/runs/:runId/plan`） |
+| `orchestration.dispatches.start` | 分配 Worktree 租约并启动异构 Worker | `{ runId, taskId, nodeId?, agentDialect?, effort?, priority?, mountedAssetIds?, worktreeMode?, hostPlacement?, keepOpen? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/runs/:runId/dispatches`） |
+| `orchestration.dispatches.done` | 提交自证回执结算任务（门禁失败触发 Auto-QA 返修或阻塞，通过则可选自动合并并蒸馏 `MEMORY.md`） | `{ dispatchId, commitSha, gateCommand, gatePassed, summary, memoryRuleExtracted? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/done`） |
 | `orchestration.dispatches.escalate` | 存活感知异常升级（区分 `lost` 存活未知防双写 vs `exited` 确认退出） | `{ dispatchId, stopReason: "exited" \| "lost" \| "policy_blocked", detail }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/escalate`） |
 | `orchestration.dispatches.retry` | 安全重派（当 `liveness === "unverifiable"` 时默认拒绝重放） | `{ dispatchId, forceAfterHumanLivenessConfirm? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/dispatches/:dispatchId/retry`） |
 | `orchestration.mail.send` | 发送反应式唤醒信箱帧（`status` 不唤醒且受 24h Mail Hold 锁保护；向 `closed` Worker 发信自动原址复活） | `{ runId, dispatchId?, from?, to?, type, subject?, body }` | `{ mail, snapshot }`（同 `POST /api/orchestration/mail`） |
@@ -251,7 +252,7 @@ const detail = oc.platformConnected && oc.platformUrl
 
 ## P0 锁定契约：统一鉴权、多租户与 CORS
 
-> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts` 及 `packages/protocol/src/node-bridge.ts`）导出，供 `@aifc/backend-gateway`、`OCRA/orca`（`orca aifc bridge`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
+> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts`、`packages/protocol/src/node-bridge.ts`、`packages/protocol/src/orchestration.ts` 及 `packages/protocol/src/assets.ts`）导出，供 `@aifc/backend-gateway`、AIFutureCity Execution Node（`aifc-bridge` / `aifc-node`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
 
 ### 1. 网关鉴权与 CORS 环境变量
 
@@ -353,15 +354,20 @@ const query = urlObj.searchParams;
 
 ---
 
-## P0 锁定契约：宿主机节点列表（`GET /api/nodes`）与 `/ws/node-bridge` 协议
+## P0 & P1 锁定契约：宿主机节点列表（`GET /api/nodes`）与 `/ws/node-bridge` 协议
 
 ### 1. `GET /api/nodes`（查询在线/已登记执行宿主机节点）
 
-**用途**：主前端 `ClusterPage` 与 `Workspace` 派单弹窗查询已通过 `/ws/node-bridge`（或兼容入口 `/ws/openclaw-inbound`）注册的 Orca / OpenClaw 多终端执行节点。
+**用途**：主前端 `ClusterPage` 与 `Workspace` 派单弹窗查询已通过 `/ws/node-bridge`（或兼容入口 `/ws/openclaw-inbound`）注册的 AIFutureCity Execution Node（`aifc-node`）与 OpenClaw 多终端执行节点。
+
+**统一品牌规范（0 外部宿主旧品牌残留）**：
+- `NodeHostType` 标准取值为 `"aifc-node" | "openclaw" | "local-cli" | "cloud-runner"`。
+- 网关对数据库中历史持久化的旧标识通过 `normalizeNodeHostType(raw)` 透明规范化为 `"aifc-node"`，确保对外 HTTP/WS 响应与前端 UI 无任何旧宿主品牌残留。
 
 **Query 参数**：
 - `tenantId`（可选）：按租户过滤；未传时取鉴权上下文 `tenantId`。
 - `status`（可选）：按状态过滤，取值 `"idle" | "busy" | "draining" | "offline"`。
+- `availability`（可选，P1 新增）：按细粒度调度可用态过滤，取值 `"idle_ready" | "user_active_busy" | "slot_full" | "outside_window" | "draining" | "offline"`。
 
 **响应**（200，`ListNodesResponse`）：
 
@@ -370,11 +376,20 @@ const query = urlObj.searchParams;
   "ok": true,
   "nodes": [
     {
-      "nodeId": "orca-macbook-a",
+      "nodeId": "aifc-node-macbook-a",
       "tenantId": "tenant-default",
-      "hostType": "orca",
+      "hostType": "aifc-node",
       "hostname": "MacBook-Pro.local",
       "status": "idle",
+      "availability": "idle_ready",
+      "telemetry": {
+        "hidIdleSec": 420,
+        "cpuLoad1m": 1.35,
+        "memoryFreePct": 62.4,
+        "userActive": false,
+        "inAllowedWindow": true,
+        "preemptCount": 1
+      },
       "activeSlots": 0,
       "maxSlots": 4,
       "capabilities": {
@@ -398,20 +413,20 @@ const query = urlObj.searchParams;
 完整 TypeScript 定义与类型守卫见 `@aifc/protocol` 中的 `packages/protocol/src/node-bridge.ts`。
 
 #### 连接池与向后兼容规则
-- **多节点并存**：网关按 `nodeId` 维护多连接池 `Map<string, ManagedNodeConnection>`，不同 `nodeId`（如 `node-a` 与 `node-b`）同时在线互不踢出；仅当**相同 `nodeId`** 重新发起注册时才替换其旧连接。
+- **多节点并存**：网关按 `nodeId` 维护多连接池 `Map<string, ManagedNodeConnection>`，不同 `nodeId`（如 `aifc-node-a` 与 `aifc-node-b`）同时在线互不踢出；仅当**相同 `nodeId`** 重新发起注册时才替换其旧连接。
 - **旧入口兼容**：保留 `/ws/openclaw-inbound`，底层复用同一 `NodeConnectionPool`（映射为 `hostType: "openclaw"`）。
-- **心跳与失联巡检**：宿主机默认每 `30s`（`NODE_HEARTBEAT_INTERVAL_MS`）上报一次 `node.heartbeat`；网关每 `15s` 巡检一次，超过 `60s`（`NODE_HEARTBEAT_TIMEOUT_MS`）未收到 `ping/pong` 或 `node.heartbeat` 的节点自动置为 `offline`，并将其名下活跃 Dispatch 的 `liveness` 置为 `"unverifiable"`。
+- **心跳与失联巡检**：宿主机默认每 `30s`（`NODE_HEARTBEAT_INTERVAL_MS`）上报一次 `node.heartbeat`（携带最新 `availability` 与 `telemetry`）；网关每 `15s` 巡检一次，超过 `60s`（`NODE_HEARTBEAT_TIMEOUT_MS`）未收到 `ping/pong` 或 `node.heartbeat` 的节点自动置为 `status: "offline"`、`availability: "offline"`，并将其名下活跃 Dispatch 的 `liveness` 置为 `"unverifiable"`。
 
 #### 节点 ↔ 网关握手与心跳帧
 - **网关 → 节点就绪帧**（`NodeBridgeReadyFrame`）：
   `{ "type": "event", "event": "node.bridge.ready", "data": { "message": "...", "heartbeatIntervalMs": 30000, "heartbeatTimeoutMs": 60000 } }`
 - **节点 → 网关注册帧**（`NodeRegisterFrame`）：
-  `{ "type": "node.register", "token": "<AIFC_NODE_TOKEN>", "nodeId": "orca-node-a", "tenantId"?: "...", "hostType": "orca", "hostname": "...", "repoRoots": ["/abs/repo"], "capabilities": { "dialects": [...], "supportsWorktree": true, "sandboxBackends": ["seatbelt"], "maxConcurrentSlots": 4 } }`
+  `{ "type": "node.register", "token": "<AIFC_NODE_TOKEN>", "nodeId": "aifc-node-a", "tenantId"?: "...", "hostType": "aifc-node", "hostname": "...", "repoRoots": ["/abs/repo"], "capabilities": { "dialects": [...], "supportsWorktree": true, "sandboxBackends": ["seatbelt"], "maxConcurrentSlots": 4 }, "availability"?: "idle_ready", "telemetry"?: { ... } }`
 - **网关 → 节点注册确认 / 拒绝**：
-  - 成功（`NodeRegisterOkFrame`）：`{ "type": "node.register_ok", "nodeId": "orca-node-a", "tenantId": "tenant-default", "registeredAt": 1734393600000, "heartbeatIntervalMs": 30000 }`
+  - 成功（`NodeRegisterOkFrame`）：`{ "type": "node.register_ok", "nodeId": "aifc-node-a", "tenantId": "tenant-default", "registeredAt": 1734393600000, "heartbeatIntervalMs": 30000 }`
   - 失败（`NodeRegisterErrorFrame`）：`{ "type": "node.register_error", "code": "UNAUTHORIZED", "error": "Invalid node token" }`（随后关闭连接）
 - **节点 → 网关周期心跳帧**（`NodeHeartbeatFrame`）：
-  `{ "type": "node.heartbeat", "nodeId": "orca-node-a", "activeSlots": 1, "maxSlots": 4, "status": "busy", "timestamp": 1734393630000 }`
+  `{ "type": "node.heartbeat", "nodeId": "aifc-node-a", "activeSlots": 1, "maxSlots": 4, "status": "busy", "availability": "idle_ready", "telemetry": { "hidIdleSec": 310, "cpuLoad1m": 1.8, "memoryFreePct": 58, "userActive": false, "inAllowedWindow": true, "preemptCount": 0 }, "timestamp": 1734393630000 }`
 
 #### 网关 → 节点双向 RPC（`NodeRpcRequestFrame` / `NodeRpcResponseFrame`）
 - 请求统一格式：`{ "type": "req", "id": "<uuid>", "method": "<NodeRpcMethod>", "params": { ... } }`
@@ -420,10 +435,11 @@ const query = urlObj.searchParams;
 | `method` (`NodeRpcMethod`) | `params` 核心字段 | `result` 返回结构 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `worktree.provision` | `{ dispatchId, repoRoot, baseRef, branchName, mode }` | `{ worktreePath, branchName, headSha }` | 校验 `repoRoot` 在节点白名单内并创建物理 Git Worktree |
-| `dispatch.execute` | `{ dispatchId, runId, taskId, worktreePath, dialect, prompt, command?, gateCommand?, effort?, sandboxPolicy }` | `{ accepted: true, sessionId }` | 在 `SandboxPolicy`（默认禁止读 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`，仅允许写 `[worktreePath, "/tmp"]`，拦截高危命令，超时 `900000ms`）下启动受控子进程 |
+| `dispatch.execute` | `{ dispatchId, runId, taskId, worktreePath, dialect, prompt, command?, gateCommand?, effort?, priority?, mountedAssets?, sandboxPolicy }` | `{ accepted: true, sessionId }` | 在 `SandboxPolicy`（默认禁止读 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`，仅允许写 `[worktreePath, "/tmp"]`，拦截高危命令，超时 `900000ms`）下启动受控子进程，并在 `.aifc-runtime/` 下按单挂载 `mountedAssets` |
 | `dispatch.cancel` | `{ dispatchId, reason }` | `{ cancelled: boolean }` | 终止指定 Dispatch 的正在运行进程组 |
 | `dispatch.probe` | `{ dispatchId }` | `{ liveness: "verified_alive" \| "confirmed_exited" \| "unverifiable" }` | 存活探测，支撑安全重派防双写 |
-| `worktree.cleanup` | `{ repoRoot, worktreePath, branchName, force? }` | `{ cleaned: boolean }` | 任务结算或放弃后物理清理 Worktree 与临时分支 |
+| `worktree.merge` | `{ repoRoot, worktreePath, branchName, baseRef, strategy?: "ff-only" \| "squash", commitMessage? }` | `{ merged: boolean, mergeCommitSha?: string, conflictFiles?: string[] }` | P1 新增：在 `gatePassed === true` 且开启 `autoMerge` 时将任务分支合入 `baseRef`，冲突时返回 `merged: false` 与 `conflictFiles` |
+| `worktree.cleanup` | `{ repoRoot, worktreePath, branchName, force? }` | `{ cleaned: boolean }` | 任务结算、合并或放弃后物理清理 Worktree（含 `.aifc-runtime/` 临时挂载目录）与临时分支 |
 
 #### 节点 → 网关异步执行事件（`NodeEventFrame`）
 格式：`{ "type": "event", "event": "<NodeEventName>", "data": { ... } }`
@@ -432,19 +448,162 @@ const query = urlObj.searchParams;
 | :--- | :--- | :--- |
 | `dispatch.log` | `{ dispatchId, runId, taskId?, nodeId?, stream: "stdout" \| "stderr", chunk, seq, ts }` | 执行期间实时切片上报标准输出/错误流；网关实时转发至前端 `/ws` 订阅端并更新 `lastOutputSnippet` |
 | `dispatch.needs_you` | `{ dispatchId, runId, taskId, question, options?, title? }` | Worker 遇到阻塞问题请求人工决策；网关自动落盘 `NeedsYouItem` 并广播唤醒 |
-| `dispatch.completed` | `{ dispatchId, runId, taskId, commitSha, changedFiles, gateCommand, gatePassed, sandboxBackend, summary, exitCode, memoryRuleExtracted? }` | 进程正常结束并采集真实 `git rev-parse HEAD` 与 `git diff --name-only`；`gatePassed === true` 方可标记 `settled` |
-| `dispatch.failed` | `{ dispatchId, runId, taskId, reason, detail, exitCode?, sandboxBackend? }` | 沙箱拦截（`reason: "sandbox_blocked"`）、超时、Worktree 失败或非零退出；网关记录失败原因并按策略转入 `needs_you` / `failed` |
+| `dispatch.completed` | `{ dispatchId, runId, taskId, commitSha, changedFiles, gateCommand, gatePassed, sandboxBackend, summary, exitCode, memoryRuleExtracted? }` | 进程正常结束并采集真实 `git rev-parse HEAD` 与 `git diff --name-only`；`gatePassed === true` 方可标记 `settled`（若开启 `autoMerge` 则自动触发 `worktree.merge`），失败则进入 Auto-QA 返修闭环 |
+| `dispatch.failed` | `{ dispatchId, runId, taskId, reason, detail, exitCode?, sandboxBackend? }` | 沙箱拦截（`reason: "sandbox_blocked"` 直接转入 `NeedsYou`）、超时、Worktree 失败或非零退出；非策略拦截失败在 `reworkCount < maxReworkAttempts` 时自动进入返修循环 |
+| `node.preempted` | `{ nodeId, dispatchId, runId, taskId, reason, hidIdleSec, ts }` | P1 新增：节点执行 `priority === "idle"` 任务期间检测到用户回归活跃（如 `hidIdleSec < 15`），优雅让出槽位并上报；网关将任务重置为 `ready`（递增 `requeueCount`）并重排至其他 `idle_ready` 节点 |
 
 ---
 
-## P0 锁定契约：编排持久化与前端实时事件流（`/ws`）
+## P1 锁定契约：多终端闲忙感知、用户回归抢占与智能调度器
 
-### 1. 编排状态双模式同构落盘契约
+### 1. 节点可用态（`NodeAvailability`）与闲忙遥测（`NodeIdleTelemetry`）
 
-- **零内存丢失**：网关编排引擎默认使用本地 SQLite 落盘，生产环境通过 `DATABASE_URL` 切换至同构 PostgreSQL（覆盖 `execution_nodes`、`orchestration_runs`、`orchestration_tasks`、`orchestration_dispatches`、`orchestration_mail`、`orchestration_needs_you` 六张核心表）。网关进程重启后，所有 Run、Task DAG、Dispatch、Worktree 租约、Mailbox、NeedsYou 队列与真实 `VerificationReceipt`（`commitSha`、`changedFiles`）均完整恢复。
-- **真实节点派发约束**：`POST /api/orchestration/runs/:runId/dispatches`（及 WS RPC `orchestration.dispatches.start`）新增可选参数 `nodeId?: string`。当指定 `nodeId` 在 `NodeConnectionPool` 在线时，网关真实下发 `worktree.provision` + `dispatch.execute`；当无可用在线节点时，明确返回错误（或显式标记 `runtimeMode: "simulated"`），**严禁静默伪造假 `commitSha`**。
+`ClusterPage` 与 `Workspace` 节点选择器通过 `NodeSummary.availability` 与 `NodeSummary.telemetry` 展示员工终端实时闲忙水位：
 
-### 2. 前端 `/ws` 实时推送事件流格式（含 `dispatch.log`）
+| `availability` 取值 | 触发条件与调度语义 | 前端 UI 展示建议 |
+| :--- | :--- | :--- |
+| `idle_ready` | HID 键鼠空闲达标 + CPU/内存水位健康 + 处于允许接单时段 + 有空闲槽位；**优先接收 `idle` / `normal` 任务** | 绿色徽标「闲时就绪」 |
+| `user_active_busy` | 检测到用户正在活跃使用键鼠（`userActive: true`），**禁止派发 `priority: "idle"` 后台单** | 琥珀色徽标「员工活跃办公中」 |
+| `slot_full` | `activeSlots >= maxSlots` 并发槽位已满 | 蓝色徽标「槽位已满」 |
+| `outside_window` | `inAllowedWindow === false`，当前不在节点配置的允许接单时间窗内 | 灰色徽标「非接单时段」 |
+| `draining` | 节点正在排空或优雅让出中，不再接新单 | 橙色徽标「排空让出中」 |
+| `offline` | WebSocket 断开或心跳超时 | 深灰徽标「离线」 |
+
+`NodeIdleTelemetry` 字段说明：
+- `hidIdleSec`（`number`）：操作系统键鼠空闲秒数（如 macOS `IOHIDSystem` 采样）。
+- `cpuLoad1m`（`number`）：1 分钟系统平均负载。
+- `memoryFreePct`（`number`）：可用空闲内存百分比（`0-100`）。
+- `userActive`（`boolean`）：是否判定用户正在活跃办公。
+- `inAllowedWindow`（`boolean`）：是否处于允许接单时段。
+- `preemptCount`（`number?`）：节点累计因用户回归而主动让出（抢占）后台任务的次数。
+
+### 2. 用户回归抢占（Preemption）与网关智能撮合调度
+
+- **零打扰让出闭环**：当节点开启 `--preempt-on-user-active` 并在执行 `priority: "idle"` 任务时检测到 `hidIdleSec < 15`，节点立即终止当前后台子进程、清理临时工作树，并发送 `node.preempted` 事件。网关收到后不将任务判为失败，而是将其状态恢复为 `ready`、递增 `task.requeueCount`，由后台调度器自动重派给其他 `idle_ready` 节点。
+- **自动撮合评分顺序**：网关调度器对 `status === "ready"` 且 `autoSchedule === true` 的编排任务，按 **`availability === "idle_ready"` 优先 > `preferredDialect` 能力匹配 > `repoRoot` 白名单命中 > 剩余空闲槽位最多 > `cpuLoad1m` 最低** 自动选点派发。
+
+---
+
+## P1 锁定契约：全生命周期无人化流水线闭环（自动拆单 + Auto-QA 返修 + 自动合并）
+
+### 1. 自动拆单接口：`POST /api/orchestration/runs/:runId/plan`
+
+**用途**：在已有或新建的编排批次上，根据自然语言目标 `goal` 与目标仓库 `repoRoot` 自动规划生成结构化多阶段 DAG 任务图（支持挂接 OpenClaw/LLM 或内置工程生命周期规划器）。
+
+**请求**（`Content-Type: application/json`，`OrchestrationPlanRequest`）：
+
+```json
+{
+  "goal": "为订单模块补充导出 CSV 接口并通过类型与单测门禁",
+  "repoRoot": "/Users/aiassistant/Projects/MyProjects/AIFutureCity/ai-future-city",
+  "baseRef": "main",
+  "defaultGateCommand": "pnpm typecheck && pnpm build",
+  "autoRework": true,
+  "maxReworkAttempts": 2,
+  "autoMerge": true,
+  "autoSchedule": true,
+  "mountedAssetIds": {
+    "mcpIds": ["mcp_postgres_ro"],
+    "skillIds": ["skill_clean_arch"]
+  }
+}
+```
+
+**响应**（200，`OrchestrationPlanResponse`）：
+
+```json
+{
+  "ok": true,
+  "runId": "run_4a19b002",
+  "plannerSource": "builtin-lifecycle",
+  "plannedTasks": [
+    {
+      "taskId": "task_plan_01",
+      "runId": "run_4a19b002",
+      "title": "Schema & Contract Definition",
+      "dependsOn": [],
+      "spec": {
+        "target": "...",
+        "constraints": ["..."],
+        "editablePaths": ["packages/protocol/src/"],
+        "requiredEvidence": ["pnpm typecheck"],
+        "deliverable": "...",
+        "gateCommand": "pnpm typecheck && pnpm build"
+      },
+      "preferredDialect": "gemini",
+      "worktreeMode": "new-child",
+      "status": "ready",
+      "reworkCount": 0,
+      "maxReworkAttempts": 2,
+      "autoMerge": true,
+      "autoSchedule": true,
+      "mountedAssetIds": {
+        "mcpIds": ["mcp_postgres_ro"],
+        "skillIds": ["skill_clean_arch"]
+      },
+      "createdAt": 1734393600000,
+      "updatedAt": 1734393600000
+    }
+  ],
+  "snapshot": { "run": { "...": "..." }, "tasks": [], "dispatches": [], "mailbox": [], "needsYou": [] }
+}
+```
+
+### 2. Auto-QA 自动质检与失败返修循环（Rework Loop）
+
+- `OrchestrationTask` 与 `OrchestrationRun` 包含 P1 策略字段：`reworkCount?: number`、`maxReworkAttempts?: number`（默认 `2`）、`autoMerge?: boolean`、`autoSchedule?: boolean`、`mountedAssetIds?: { mcpIds?: string[]; skillIds?: string[] }`。
+- 当节点上报 `dispatch.completed` 且 `gatePassed === false`（或上报非 `sandbox_blocked` 的 `dispatch.failed`）：
+  1. **未超上限（`(reworkCount ?? 0) < (maxReworkAttempts ?? 2)`）**：网关递增 `task.reworkCount`，自动注入上一次失败退出码、失败 `gateCommand` 及标准错误输出摘要构造返修 Prompt，自动发起新一轮返修 Dispatch，并向前端 `/ws` 推送 `orchestration.rework_triggered` 事件。
+  2. **达到上限（`reworkCount >= maxReworkAttempts`）**：网关停止自动重试，创建 `reason: "rework_exhausted"` 的 `NeedsYouItem` 人工决策项并推送 `orchestration.wakeup`。
+
+### 3. 自动合并交付（Auto-Merge）
+
+- 当 `dispatch.completed` 上报 `gatePassed === true` 且任务/Run 开启 `autoMerge === true` 时：
+  1. 网关向执行节点调用 `worktree.merge` RPC（默认 `strategy: "ff-only"`，可配置 `"squash"`）。
+  2. 若 `result.merged === true`：网关将 `mergeCommitSha` 写入 `task.receipt.mergeCommitSha`（`receipt.merged = true`），随即调用 `worktree.cleanup` 物理清零 Worktree 并将 `worktreeLease.status` 更新为 `"merged_cleaned"`，任务进入 `settled`。
+  3. 若 `result.merged === false`（存在 `conflictFiles`）：保留现场 Worktree 供排查，自动创建 `reason: "merge_conflict"` 的 `NeedsYouItem` 通知人工介入。
+
+---
+
+## P1 锁定契约：企业级 MCP & Skills 资产注册中心与按单零残留挂载
+
+前端 `Ecosystem.tsx` 与 `Workspace.tsx` 挂载选择器彻底移除静态 Mock 与 `setTimeout` 假安装动画，真实对接以下持久化资产 API（SQLite `mcp_assets` / `skill_assets` 与 PostgreSQL 双模式同构，类型定义见 `@aifc/protocol` 的 `packages/protocol/src/assets.ts`）。
+
+### 1. MCP Server 资产 CRUD（`/api/assets/mcp`）
+
+| 方法与路径 | Query / Body 参数 | 成功响应（200 / 201） | 说明与安全约束 |
+| :--- | :--- | :--- | :--- |
+| `GET /api/assets/mcp` | Query: `tenantId?, visibility?, status?, tag?, search?, limit?, offset?` | `{ "ok": true, "items": McpAsset[], "total": number }` | 返回当前租户可见（本租户 `tenant`/`team` + 全局 `public`）的 MCP 资产 |
+| `POST /api/assets/mcp` | Body (`CreateMcpAssetInput`): `{ namespace, name, version?, description?, transport: "stdio" \| "sse" \| "http", command?, args?, url?, envRefs?, visibility?, tags?, status? }` | `{ "ok": true, "asset": McpAsset }` | **`envRefs` 仅允许存环境变量引用名（如 `["GITHUB_TOKEN"]`），严禁写入明文密钥或 `KEY=VALUE`** |
+| `PATCH /api/assets/mcp/:id` | Body (`UpdateMcpAssetInput`): 上述可变字段子集 | `{ "ok": true, "asset": McpAsset }` | 仅允许所属租户更新，跨租户修改返回 `403/404` |
+| `DELETE /api/assets/mcp/:id` | Query: `hard?: "true"`（默认归档或删除本租户资产） | `{ "ok": true, "id": "<id>" }` | 移除或标记 `deprecated` |
+
+### 2. Skill 资产 CRUD（`/api/assets/skills`）
+
+| 方法与路径 | Query / Body 参数 | 成功响应（200 / 201） | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET /api/assets/skills` | Query: `tenantId?, visibility?, status?, tag?, search?, limit?, offset?` | `{ "ok": true, "items": SkillAsset[], "total": number }` | 返回当前租户可见的企业级 Skill 资产（含 `contentMd`） |
+| `POST /api/assets/skills` | Body (`CreateSkillAssetInput`): `{ namespace, name, version?, description?, contentMd, visibility?, tags?, status? }` | `{ "ok": true, "asset": SkillAsset }` | 注册 Markdown 原生 Skill 资产 |
+| `PATCH /api/assets/skills/:id` | Body (`UpdateSkillAssetInput`): 上述可变字段子集 | `{ "ok": true, "asset": SkillAsset }` | 更新 Skill 正文、版本、可见性或状态 |
+| `DELETE /api/assets/skills/:id` | Query: `hard?: "true"` | `{ "ok": true, "id": "<id>" }` | 移除或标记 `deprecated` |
+
+### 3. 按单零残留动态挂载协议（`mountedAssets`）
+
+1. 前端在创建 Run、自动拆单（`POST /api/orchestration/runs/:runId/plan`）或手动派单（`POST /api/orchestration/runs/:runId/dispatches`）时传入 `mountedAssetIds: { mcpIds: [...], skillIds: [...] }`。
+2. 网关校验租户可见性后解析为 `MountedDispatchAssets`（`{ mcpServers: MountedMcpAsset[], skills: MountedSkillAsset[] }`），随 `dispatch.execute` RPC 下发给执行节点。
+3. 执行节点仅在当前任务专属 `<worktreePath>/.aifc-runtime/` 下生成 `mcp-servers.json` 与 `skills/<name>/SKILL.md`，并将 `AIFC_MCP_CONFIG_PATH`、`AIFC_SKILLS_DIR` 注入受控子进程环境变量（**严禁写入 `~/.openclaw`、`~/.claude` 等宿主全局目录**）。
+4. 任务完成或终止执行 `worktree.cleanup` 时，`.aifc-runtime/` 随临时 Worktree 一并物理销毁，实现 **零污染、零残留**。
+
+---
+
+## P0 & P1 锁定契约：编排持久化与前端实时事件流（`/ws`）
+
+### 1. 编排与资产状态双模式同构落盘契约
+
+- **零内存丢失**：网关编排引擎与资产中心默认使用本地 SQLite 落盘（路径 `backend/gateway/data/*.sqlite*` 已加入 `.gitignore`），生产环境通过 `DATABASE_URL` 切换至同构 PostgreSQL（覆盖 `execution_nodes`、`orchestration_runs`、`orchestration_tasks`、`orchestration_dispatches`、`orchestration_mail`、`orchestration_needs_you`、`mcp_assets`、`skill_assets` 八张核心表）。网关进程重启后，所有状态与真实 `VerificationReceipt`（`commitSha`、`changedFiles`、`mergeCommitSha`）均完整恢复。
+- **真实节点派发约束**：`POST /api/orchestration/runs/:runId/dispatches`（及 WS RPC `orchestration.dispatches.start`）支持 `nodeId?: string`、`priority?: "idle" | "normal" | "urgent"` 与 `mountedAssetIds?: MountedAssetIds`。当指定或调度命中的 `nodeId` 在 `NodeConnectionPool` 在线时，网关真实下发 `worktree.provision` + `dispatch.execute`；当无可用在线节点时，明确返回错误（或显式标记 `runtimeMode: "simulated"`），**严禁静默伪造假 `commitSha`**。
+
+### 2. 前端 `/ws` 实时推送事件流格式（含 `dispatch.log`、抢占与返修事件）
 
 主前端建议收敛为全局单一 WebSocket 客户端连接 `${GATEWAY_WS_URL}`（默认 `ws://localhost:3001/ws`，具备指数退避重连与 `30s` 保活心跳）。网关通过 `/ws` 向已连接前端推送以下实时事件帧：
 
@@ -456,7 +615,7 @@ const query = urlObj.searchParams;
     "dispatchId": "dsp_8f31c2a0",
     "runId": "run_4a19b002",
     "taskId": "task_1303995aa1b4",
-    "nodeId": "orca-macbook-a",
+    "nodeId": "aifc-node-macbook-a",
     "stream": "stdout",
     "chunk": "✓ pnpm typecheck passed (0 errors)\n",
     "seq": 14,
@@ -470,18 +629,23 @@ const query = urlObj.searchParams;
 | :--- | :--- | :--- |
 | `dispatch.log` | `DispatchLogEventData`（`dispatchId, runId, taskId?, nodeId?, stream, chunk, seq, ts`） | `Workspace` 实时终端流式输出面板（按 `dispatchId` 聚合、按 `seq` 排序追加） |
 | `orchestration.updated` | `{ runId, reason, snapshot?: OrchestrationRunSnapshot }` | `Workspace` 刷新 Run / Task / Dispatch / Receipt 状态（无需重新建连 WS） |
-| `orchestration.wakeup` | `{ runId, dispatchId?, mail: OrchestrationMail, needsYou?: NeedsYouItem }` | `Workspace` / 全局通知条弹出 `Needs You` 决策提醒 |
-| `node.updated` | `{ node: NodeSummary }` | `ClusterPage` 与 `Workspace` 节点选择器实时刷新在线槽位与心跳时间 |
+| `orchestration.rework_triggered` | `{ runId, taskId, previousDispatchId, reworkCount, maxReworkAttempts, reason }` | `Workspace` 实时展示 Auto-QA 失败自动返修轮次轨迹与告警提示 |
+| `orchestration.preempted` | `{ runId, taskId, dispatchId, nodeId, hidIdleSec, requeueCount, reason }` | `Workspace` / `ClusterPage` 展示节点因员工回归办公触发零打扰让出重排 |
+| `orchestration.wakeup` | `{ runId, dispatchId?, mail: OrchestrationMail, needsYou?: NeedsYouItem }` | `Workspace` / 全局通知条弹出 `Needs You` 决策提醒（含返修超限与合并冲突） |
+| `node.updated` | `{ node: NodeSummary }` | `ClusterPage` 与 `Workspace` 节点选择器实时刷新在线槽位、`availability` 与 `telemetry` 水位 |
 
 ---
 
 ## 前端对接检查清单
 
 - [ ] 网关 / OpenClaw 状态：使用 `GET /healthz`，不再用 mock。
+- [ ] 0 外部旧品牌残留：`ClusterPage`、`Workspace`、`orchestration.ts` 等全站 UI 文案与默认配置统一展示为 `AIFutureCity Execution Node`（`aifc-node` / `aifc-bridge`）。
 - [ ] 统一鉴权接入：挂载 `AuthProvider`，所有受保护 HTTP 请求自动附加 `Authorization: Bearer <jwt>` 与可选 `X-Tenant-Id`；开发联调可通过 `POST /api/auth/dev-token` 获取测试 JWT，遇到 `401 UNAUTHORIZED` 显式提示而非静默吞错。
-- [ ] 消除静默 Mock 兜底：移除 `SkillStore`、`training`、`Workspace` 等 API `catch` 块中静默返回假数据或预填假 `commitSha` 的逻辑，失败时显式展示错误态与重试操作。
-- [ ] 集群与宿主机节点：对接 `GET /api/nodes` 与 `GET /api/cluster/instances?tenantId=...`，移除硬编码 `"tenant-001"`。
-- [ ] 单一 WS Hub 与实时日志：收敛为带指数退避重连和 `30s` 心跳的单例 WS 客户端，订阅 `dispatch.log`、`orchestration.updated`、`orchestration.wakeup`、`node.updated`。
+- [ ] 消除静默 Mock 兜底：移除 `Ecosystem`、`SkillStore`、`training`、`Workspace` 等页面中静态 Mock、假安装动画或预填假 `commitSha` 的逻辑，失败时显式展示错误态与重试操作。
+- [ ] 集群与闲忙遥测：对接 `GET /api/nodes` 与 `node.updated`，在 `ClusterPage` 实时展示 `availability`、HID 空闲秒数、CPU 负载、空闲内存占比、接单时间窗与抢占计数。
+- [ ] 无人化流水线与按单挂载：`Workspace` 对接 `POST /api/orchestration/runs/:runId/plan` 一键自动拆单、展示 `reworkCount / maxReworkAttempts` 返修轨迹、提供 `autoMerge` 开关与按单挂载 MCP/Skills 选择器。
+- [ ] 企业级资产中心：`Ecosystem` 真实对接 `/api/assets/mcp` 与 `/api/assets/skills` 完整 CRUD（仅传 `envRefs` 引用名，禁止传明文密钥）。
+- [ ] 单一 WS Hub 与实时日志：收敛为带指数退避重连和 `30s` 心跳的单例 WS 客户端，订阅 `dispatch.log`、`orchestration.updated`、`orchestration.rework_triggered`、`orchestration.preempted`、`orchestration.wakeup`、`node.updated`。
 - [ ] 助手列表与注册：使用 `GET /api/assistants`（或 WS `assistants.list`）与 `POST /api/assistants/register`（Body 为 `{ id, name?, kind? }`）。
 - [ ] 环境变量配置网关 HTTP/WS base URL（与 [onboarding-manual.md](./onboarding-manual.md) 五、前端与网关联调 一致）。
 - [ ] 若使用 `packages/shared` 的 `AssistantRecord`，注意 `provider` 在本网关为 `openclaw` | `sdk` | `pc` | `custom`；与 `native` / `hybrid` 的映射在前端完成。
