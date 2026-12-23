@@ -12,29 +12,35 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import type {
-  AgentDialectId,
-  AgentEffortLevel,
-  EscalationStopReason,
-  NeedsYouItem,
-  NeedsYouReason,
-  NodeCapabilities,
-  NodeHostType,
-  NodeStatus,
-  NodeSummary,
-  OrchestrationMail,
-  OrchestrationMailType,
-  OrchestrationRun,
-  OrchestrationRunStatus,
-  OrchestrationTask,
-  OrchestrationTaskStatus,
-  TaskSpec,
-  VerificationReceipt,
-  WorkerDispatch,
-  WorkerDispatchStatus,
-  WorkerLivenessState,
-  WorktreeIsolationMode,
-  WorktreeLease,
+import {
+  isNodeAvailability,
+  isNodeIdleTelemetry,
+  normalizeNodeHostType,
+  type AgentDialectId,
+  type AgentEffortLevel,
+  type DispatchPriority,
+  type EscalationStopReason,
+  type MountedAssetIds,
+  type NeedsYouItem,
+  type NeedsYouReason,
+  type NodeAvailability,
+  type NodeCapabilities,
+  type NodeIdleTelemetry,
+  type NodeStatus,
+  type NodeSummary,
+  type OrchestrationMail,
+  type OrchestrationMailType,
+  type OrchestrationRun,
+  type OrchestrationRunStatus,
+  type OrchestrationTask,
+  type OrchestrationTaskStatus,
+  type TaskSpec,
+  type VerificationReceipt,
+  type WorkerDispatch,
+  type WorkerDispatchStatus,
+  type WorkerLivenessState,
+  type WorktreeIsolationMode,
+  type WorktreeLease,
 } from "@aifc/protocol";
 import type { Pool } from "pg";
 
@@ -71,6 +77,12 @@ export interface OrchestrationPersistedState {
   needsYou: NeedsYouItem[];
 }
 
+export interface ListNodesFilter {
+  tenantId?: string;
+  status?: NodeStatus;
+  availability?: NodeAvailability;
+}
+
 export interface IOrchestrationStore {
   init(): Promise<void>;
   loadAll(): Promise<OrchestrationPersistedState>;
@@ -83,14 +95,8 @@ export interface IOrchestrationStore {
     updatedAt?: number,
     tenantId?: string,
   ): void | Promise<void>;
-  listNodes(filter?: {
-    tenantId?: string;
-    status?: NodeStatus;
-  }): Promise<NodeSummary[]>;
-  listNodesSync?(filter?: {
-    tenantId?: string;
-    status?: NodeStatus;
-  }): NodeSummary[];
+  listNodes(filter?: ListNodesFilter): Promise<NodeSummary[]>;
+  listNodesSync?(filter?: ListNodesFilter): NodeSummary[];
   close(): void | Promise<void>;
 }
 
@@ -116,7 +122,7 @@ const DEFAULT_WORKTREE_LEASE: WorktreeLease = {
   worktreePath: "/workspace",
   baseRef: "origin/main",
   hostPlacement: "local",
-  hostLabel: "local",
+  hostLabel: "local-aifc-daemon",
   status: "active",
   createdAt: 0,
 };
@@ -149,10 +155,32 @@ function toOptionalNumber(val: unknown): number | undefined {
   return toNumber(val);
 }
 
+function toBoolean(val: unknown, fallback = false): boolean {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  if (typeof val === "bigint") return val !== 0n;
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    if (lower === "1" || lower === "true" || lower === "t") return true;
+    if (lower === "0" || lower === "false" || lower === "f") return false;
+  }
+  return fallback;
+}
+
+function normalizePriority(raw: unknown): DispatchPriority {
+  if (raw === "idle" || raw === "normal" || raw === "urgent") {
+    return raw;
+  }
+  return "normal";
+}
+
 type DispatchExtraMetadata = {
   repoRoot?: string;
   runtimeMode?: OrchestrationRuntimeMode;
   sessionId?: string;
+  priority?: DispatchPriority;
+  mountedAssetIds?: MountedAssetIds;
+  reworkAttempt?: number;
 };
 
 type MailExtraMetadata = {
@@ -163,12 +191,29 @@ type MailExtraMetadata = {
 };
 
 function mapNodeRow(row: Record<string, unknown>): NodeSummary {
+  const status = String(row.status || "offline") as NodeStatus;
+  const rawAvailability = row.availability;
+  const availability: NodeAvailability =
+    status === "offline"
+      ? "offline"
+      : isNodeAvailability(rawAvailability)
+        ? rawAvailability
+        : "offline";
+  const parsedTelemetry = parseJsonValue<unknown>(row.telemetry_json, null);
+  const telemetry: NodeIdleTelemetry | undefined = isNodeIdleTelemetry(
+    parsedTelemetry,
+  )
+    ? parsedTelemetry
+    : undefined;
+
   return {
     nodeId: String(row.node_id),
     tenantId: String(row.tenant_id || DEFAULT_TENANT_ID),
-    hostType: String(row.host_type || "orca") as NodeHostType,
+    hostType: normalizeNodeHostType(row.host_type),
     hostname: String(row.hostname || "localhost"),
-    status: String(row.status || "offline") as NodeStatus,
+    status,
+    availability,
+    ...(telemetry ? { telemetry } : {}),
     activeSlots: toNumber(row.active_slots, 0),
     maxSlots: toNumber(row.max_slots, 1),
     capabilities: parseJsonValue<NodeCapabilities>(
@@ -186,6 +231,10 @@ function mapRunRow(row: Record<string, unknown>): PersistedOrchestrationRun {
   const runtimeModeRaw = String(row.runtime_mode || "live");
   const runtimeMode: OrchestrationRuntimeMode =
     runtimeModeRaw === "simulated" ? "simulated" : "live";
+  const mountedAssetIds = parseJsonValue<MountedAssetIds | null>(
+    row.mounted_asset_ids_json,
+    null,
+  );
   return {
     runId: String(row.run_id),
     tenantId: String(row.tenant_id || DEFAULT_TENANT_ID),
@@ -196,6 +245,11 @@ function mapRunRow(row: Record<string, unknown>): PersistedOrchestrationRun {
     baseBranch: String(row.base_ref || "origin/main"),
     status: String(row.status || "active") as OrchestrationRunStatus,
     runtimeMode,
+    reworkCount: toNumber(row.rework_count, 0),
+    maxReworkAttempts: toNumber(row.max_rework_attempts, 2),
+    autoMerge: toBoolean(row.auto_merge, false),
+    autoSchedule: toBoolean(row.auto_schedule, false),
+    ...(mountedAssetIds ? { mountedAssetIds } : {}),
     createdAt: toNumber(row.created_at),
     updatedAt: toNumber(row.updated_at),
   };
@@ -204,6 +258,10 @@ function mapRunRow(row: Record<string, unknown>): PersistedOrchestrationRun {
 function mapTaskRow(row: Record<string, unknown>): OrchestrationTask {
   const receipt = parseJsonValue<VerificationReceipt | null>(
     row.receipt_json,
+    null,
+  );
+  const mountedAssetIds = parseJsonValue<MountedAssetIds | null>(
+    row.mounted_asset_ids_json,
     null,
   );
   return {
@@ -223,6 +281,13 @@ function mapTaskRow(row: Record<string, unknown>): OrchestrationTask {
       ? { activeDispatchId: String(row.active_dispatch_id) }
       : {}),
     ...(receipt ? { receipt } : {}),
+    reworkCount: toNumber(row.rework_count, 0),
+    maxReworkAttempts: toNumber(row.max_rework_attempts, 2),
+    autoMerge: toBoolean(row.auto_merge, false),
+    autoSchedule: toBoolean(row.auto_schedule, false),
+    requeueCount: toNumber(row.requeue_count, 0),
+    priority: normalizePriority(row.priority),
+    ...(mountedAssetIds ? { mountedAssetIds } : {}),
     createdAt: toNumber(row.created_at),
     updatedAt: toNumber(row.updated_at),
   };
@@ -239,6 +304,11 @@ function mapDispatchRow(row: Record<string, unknown>): PersistedWorkerDispatch {
     ...(row.node_id ? { nodeId: String(row.node_id) } : {}),
     agentDialect: String(row.agent_dialect || "openclaw") as AgentDialectId,
     effort: String(row.effort || "high") as AgentEffortLevel,
+    ...(meta.priority ? { priority: meta.priority } : {}),
+    ...(meta.mountedAssetIds ? { mountedAssetIds: meta.mountedAssetIds } : {}),
+    ...(meta.reworkAttempt !== undefined
+      ? { reworkAttempt: meta.reworkAttempt }
+      : {}),
     worktreeLease: parseJsonValue<WorktreeLease>(
       row.worktree_lease_json,
       DEFAULT_WORKTREE_LEASE,
@@ -322,6 +392,8 @@ CREATE TABLE IF NOT EXISTS execution_nodes (
   host_type TEXT NOT NULL,
   hostname TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'offline',
+  availability TEXT NOT NULL DEFAULT 'offline',
+  telemetry_json TEXT,
   active_slots INTEGER NOT NULL DEFAULT 0,
   max_slots INTEGER NOT NULL DEFAULT 1,
   capabilities_json TEXT NOT NULL DEFAULT '{}',
@@ -344,6 +416,11 @@ CREATE TABLE IF NOT EXISTS orchestration_runs (
   base_ref TEXT NOT NULL,
   status TEXT NOT NULL,
   runtime_mode TEXT NOT NULL DEFAULT 'live',
+  rework_count INTEGER NOT NULL DEFAULT 0,
+  max_rework_attempts INTEGER NOT NULL DEFAULT 2,
+  auto_merge INTEGER NOT NULL DEFAULT 0,
+  auto_schedule INTEGER NOT NULL DEFAULT 0,
+  mounted_asset_ids_json TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -362,6 +439,13 @@ CREATE TABLE IF NOT EXISTS orchestration_tasks (
   status TEXT NOT NULL,
   active_dispatch_id TEXT,
   receipt_json TEXT,
+  rework_count INTEGER NOT NULL DEFAULT 0,
+  max_rework_attempts INTEGER NOT NULL DEFAULT 2,
+  auto_merge INTEGER NOT NULL DEFAULT 0,
+  auto_schedule INTEGER NOT NULL DEFAULT 0,
+  requeue_count INTEGER NOT NULL DEFAULT 0,
+  priority TEXT NOT NULL DEFAULT 'normal',
+  mounted_asset_ids_json TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -433,6 +517,107 @@ CREATE INDEX IF NOT EXISTS idx_orchestration_needs_you_run_status
   ON orchestration_needs_you(run_id, status);
 `;
 
+function ensureSqliteColumn(
+  db: DatabaseSync,
+  tableName: string,
+  columnName: string,
+  columnDefinition: string,
+): void {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    name?: string;
+  }>;
+  if (!rows.some((r) => r.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition}`);
+  }
+}
+
+function migrateSqliteP1Columns(db: DatabaseSync): void {
+  ensureSqliteColumn(
+    db,
+    "execution_nodes",
+    "availability",
+    "TEXT NOT NULL DEFAULT 'offline'",
+  );
+  ensureSqliteColumn(db, "execution_nodes", "telemetry_json", "TEXT");
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_execution_nodes_tenant_availability ON execution_nodes(tenant_id, availability);",
+  );
+
+  ensureSqliteColumn(
+    db,
+    "orchestration_runs",
+    "rework_count",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_runs",
+    "max_rework_attempts",
+    "INTEGER NOT NULL DEFAULT 2",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_runs",
+    "auto_merge",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_runs",
+    "auto_schedule",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_runs",
+    "mounted_asset_ids_json",
+    "TEXT",
+  );
+
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "rework_count",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "max_rework_attempts",
+    "INTEGER NOT NULL DEFAULT 2",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "auto_merge",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "auto_schedule",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "requeue_count",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "priority",
+    "TEXT NOT NULL DEFAULT 'normal'",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "mounted_asset_ids_json",
+    "TEXT",
+  );
+}
+
 export class SqliteOrchestrationStore implements IOrchestrationStore {
   private readonly db: DatabaseSync;
   private closed = false;
@@ -445,10 +630,11 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SQLITE_ORCHESTRATION_DDL);
+    migrateSqliteP1Columns(this.db);
   }
 
   async init(): Promise<void> {
-    // Schema already initialized synchronously in constructor.
+    // Schema and P1 column migrations already initialized synchronously in constructor.
   }
 
   loadAllSync(): OrchestrationPersistedState {
@@ -491,8 +677,9 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
         .prepare(
           `INSERT INTO orchestration_runs (
              run_id, tenant_id, workspace_id, title, goal, repo_root, base_ref,
-             status, runtime_mode, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             status, runtime_mode, rework_count, max_rework_attempts, auto_merge,
+             auto_schedule, mounted_asset_ids_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(run_id) DO UPDATE SET
              tenant_id = excluded.tenant_id,
              workspace_id = excluded.workspace_id,
@@ -502,6 +689,11 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
              base_ref = excluded.base_ref,
              status = excluded.status,
              runtime_mode = excluded.runtime_mode,
+             rework_count = excluded.rework_count,
+             max_rework_attempts = excluded.max_rework_attempts,
+             auto_merge = excluded.auto_merge,
+             auto_schedule = excluded.auto_schedule,
+             mounted_asset_ids_json = excluded.mounted_asset_ids_json,
              updated_at = excluded.updated_at`,
         )
         .run(
@@ -514,15 +706,37 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
           run.baseBranch,
           run.status,
           run.runtimeMode ?? "live",
+          run.reworkCount ?? 0,
+          run.maxReworkAttempts ?? 2,
+          run.autoMerge ? 1 : 0,
+          run.autoSchedule ? 1 : 0,
+          run.mountedAssetIds ? JSON.stringify(run.mountedAssetIds) : null,
           run.createdAt,
           run.updatedAt,
         );
 
+      // Delete stale tasks removed during re-planning when they have no dispatches
+      const keepTaskIds = new Set(tasks.map((t) => t.taskId));
+      const existingTaskIds = this.db
+        .prepare("SELECT task_id FROM orchestration_tasks WHERE run_id = ?")
+        .all(run.runId) as Array<{ task_id: string }>;
+      for (const row of existingTaskIds) {
+        if (!keepTaskIds.has(row.task_id)) {
+          this.db
+            .prepare(
+              "DELETE FROM orchestration_tasks WHERE task_id = ? AND run_id = ?",
+            )
+            .run(row.task_id, run.runId);
+        }
+      }
+
       const upsertTask = this.db.prepare(
         `INSERT INTO orchestration_tasks (
            task_id, run_id, title, depends_on_json, spec_json, preferred_dialect,
-           worktree_mode, status, active_dispatch_id, receipt_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           worktree_mode, status, active_dispatch_id, receipt_json,
+           rework_count, max_rework_attempts, auto_merge, auto_schedule,
+           requeue_count, priority, mounted_asset_ids_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
            title = excluded.title,
            depends_on_json = excluded.depends_on_json,
@@ -532,6 +746,13 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
            status = excluded.status,
            active_dispatch_id = excluded.active_dispatch_id,
            receipt_json = excluded.receipt_json,
+           rework_count = excluded.rework_count,
+           max_rework_attempts = excluded.max_rework_attempts,
+           auto_merge = excluded.auto_merge,
+           auto_schedule = excluded.auto_schedule,
+           requeue_count = excluded.requeue_count,
+           priority = excluded.priority,
+           mounted_asset_ids_json = excluded.mounted_asset_ids_json,
            updated_at = excluded.updated_at`,
       );
       for (const t of tasks) {
@@ -546,6 +767,13 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
           t.status,
           t.activeDispatchId ?? null,
           t.receipt ? JSON.stringify(t.receipt) : null,
+          t.reworkCount ?? 0,
+          t.maxReworkAttempts ?? 2,
+          t.autoMerge ? 1 : 0,
+          t.autoSchedule ? 1 : 0,
+          t.requeueCount ?? 0,
+          t.priority ?? "normal",
+          t.mountedAssetIds ? JSON.stringify(t.mountedAssetIds) : null,
           t.createdAt,
           t.updatedAt,
         );
@@ -636,6 +864,11 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
       ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
       ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
       ...(d.sessionId ? { sessionId: d.sessionId } : {}),
+      ...(d.priority ? { priority: d.priority } : {}),
+      ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
+      ...(d.reworkAttempt !== undefined
+        ? { reworkAttempt: d.reworkAttempt }
+        : {}),
     };
     this.db
       .prepare(
@@ -686,16 +919,24 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
   upsertNode(node: NodeSummary): void {
     if (this.closed) return;
     const now = node.updatedAt ?? Date.now();
+    const hostType = normalizeNodeHostType(node.hostType);
+    const availability: NodeAvailability =
+      node.status === "offline"
+        ? "offline"
+        : (node.availability ?? "idle_ready");
     this.db
       .prepare(
         `INSERT INTO execution_nodes (
-           node_id, tenant_id, host_type, hostname, status, active_slots,
-           max_slots, capabilities_json, repo_roots_json, last_heartbeat_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           node_id, tenant_id, host_type, hostname, status, availability,
+           telemetry_json, active_slots, max_slots, capabilities_json,
+           repo_roots_json, last_heartbeat_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(tenant_id, node_id) DO UPDATE SET
            host_type = excluded.host_type,
            hostname = excluded.hostname,
            status = excluded.status,
+           availability = excluded.availability,
+           telemetry_json = excluded.telemetry_json,
            active_slots = excluded.active_slots,
            max_slots = excluded.max_slots,
            capabilities_json = excluded.capabilities_json,
@@ -706,9 +947,11 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
       .run(
         node.nodeId,
         node.tenantId || DEFAULT_TENANT_ID,
-        node.hostType,
+        hostType,
         node.hostname,
         node.status,
+        availability,
+        node.telemetry ? JSON.stringify(node.telemetry) : null,
         node.activeSlots,
         node.maxSlots,
         JSON.stringify(node.capabilities),
@@ -728,7 +971,7 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
       this.db
         .prepare(
           `UPDATE execution_nodes
-           SET status = 'offline', active_slots = 0, updated_at = ?
+           SET status = 'offline', availability = 'offline', active_slots = 0, updated_at = ?
            WHERE node_id = ? AND tenant_id = ?`,
         )
         .run(updatedAt, nodeId, tenantId);
@@ -736,37 +979,32 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
       this.db
         .prepare(
           `UPDATE execution_nodes
-           SET status = 'offline', active_slots = 0, updated_at = ?
+           SET status = 'offline', availability = 'offline', active_slots = 0, updated_at = ?
            WHERE node_id = ?`,
         )
         .run(updatedAt, nodeId);
     }
   }
 
-  listNodesSync(filter?: {
-    tenantId?: string;
-    status?: NodeStatus;
-  }): NodeSummary[] {
+  listNodesSync(filter?: ListNodesFilter): NodeSummary[] {
     const rows = this.db
       .prepare("SELECT * FROM execution_nodes ORDER BY updated_at DESC")
       .all();
-    return rows
-      .map(mapNodeRow)
-      .filter((n) => {
-        if (filter?.tenantId && !isSameTenant(n.tenantId, filter.tenantId)) {
-          return false;
-        }
-        if (filter?.status && n.status !== filter.status) {
-          return false;
-        }
-        return true;
-      });
+    return rows.map(mapNodeRow).filter((n) => {
+      if (filter?.tenantId && !isSameTenant(n.tenantId, filter.tenantId)) {
+        return false;
+      }
+      if (filter?.status && n.status !== filter.status) {
+        return false;
+      }
+      if (filter?.availability && n.availability !== filter.availability) {
+        return false;
+      }
+      return true;
+    });
   }
 
-  async listNodes(filter?: {
-    tenantId?: string;
-    status?: NodeStatus;
-  }): Promise<NodeSummary[]> {
+  async listNodes(filter?: ListNodesFilter): Promise<NodeSummary[]> {
     return this.listNodesSync(filter);
   }
 
@@ -788,6 +1026,8 @@ CREATE TABLE IF NOT EXISTS execution_nodes (
   host_type TEXT NOT NULL,
   hostname TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'offline',
+  availability TEXT NOT NULL DEFAULT 'offline',
+  telemetry_json JSONB,
   active_slots INT NOT NULL DEFAULT 0,
   max_slots INT NOT NULL DEFAULT 1,
   capabilities_json JSONB NOT NULL DEFAULT '{}',
@@ -797,8 +1037,14 @@ CREATE TABLE IF NOT EXISTS execution_nodes (
   PRIMARY KEY (tenant_id, node_id)
 );
 
+ALTER TABLE execution_nodes ADD COLUMN IF NOT EXISTS availability TEXT NOT NULL DEFAULT 'offline';
+ALTER TABLE execution_nodes ADD COLUMN IF NOT EXISTS telemetry_json JSONB;
+
 CREATE INDEX IF NOT EXISTS idx_execution_nodes_tenant_status
   ON execution_nodes(tenant_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_execution_nodes_tenant_availability
+  ON execution_nodes(tenant_id, availability);
 
 CREATE TABLE IF NOT EXISTS orchestration_runs (
   run_id TEXT PRIMARY KEY,
@@ -810,9 +1056,20 @@ CREATE TABLE IF NOT EXISTS orchestration_runs (
   base_ref TEXT NOT NULL,
   status TEXT NOT NULL,
   runtime_mode TEXT NOT NULL DEFAULT 'live',
+  rework_count INT NOT NULL DEFAULT 0,
+  max_rework_attempts INT NOT NULL DEFAULT 2,
+  auto_merge BOOLEAN NOT NULL DEFAULT FALSE,
+  auto_schedule BOOLEAN NOT NULL DEFAULT FALSE,
+  mounted_asset_ids_json JSONB,
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
+
+ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS rework_count INT NOT NULL DEFAULT 0;
+ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS max_rework_attempts INT NOT NULL DEFAULT 2;
+ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS auto_merge BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS auto_schedule BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS mounted_asset_ids_json JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_runs_tenant_updated
   ON orchestration_runs(tenant_id, updated_at DESC);
@@ -828,9 +1085,24 @@ CREATE TABLE IF NOT EXISTS orchestration_tasks (
   status TEXT NOT NULL,
   active_dispatch_id TEXT,
   receipt_json JSONB,
+  rework_count INT NOT NULL DEFAULT 0,
+  max_rework_attempts INT NOT NULL DEFAULT 2,
+  auto_merge BOOLEAN NOT NULL DEFAULT FALSE,
+  auto_schedule BOOLEAN NOT NULL DEFAULT FALSE,
+  requeue_count INT NOT NULL DEFAULT 0,
+  priority TEXT NOT NULL DEFAULT 'normal',
+  mounted_asset_ids_json JSONB,
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
+
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS rework_count INT NOT NULL DEFAULT 0;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS max_rework_attempts INT NOT NULL DEFAULT 2;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS auto_merge BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS auto_schedule BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS requeue_count INT NOT NULL DEFAULT 0;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'normal';
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS mounted_asset_ids_json JSONB;
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_run_status
   ON orchestration_tasks(run_id, status);
@@ -855,6 +1127,8 @@ CREATE TABLE IF NOT EXISTS orchestration_dispatches (
   started_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
+
+ALTER TABLE orchestration_dispatches DROP CONSTRAINT IF EXISTS orchestration_dispatches_status_check;
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_dispatches_run_task
   ON orchestration_dispatches(run_id, task_id);
@@ -944,8 +1218,9 @@ export class PgOrchestrationStore implements IOrchestrationStore {
       await client.query(
         `INSERT INTO orchestration_runs (
            run_id, tenant_id, workspace_id, title, goal, repo_root, base_ref,
-           status, runtime_mode, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           status, runtime_mode, rework_count, max_rework_attempts, auto_merge,
+           auto_schedule, mounted_asset_ids_json, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
          ON CONFLICT (run_id) DO UPDATE SET
            tenant_id = EXCLUDED.tenant_id,
            workspace_id = EXCLUDED.workspace_id,
@@ -955,6 +1230,11 @@ export class PgOrchestrationStore implements IOrchestrationStore {
            base_ref = EXCLUDED.base_ref,
            status = EXCLUDED.status,
            runtime_mode = EXCLUDED.runtime_mode,
+           rework_count = EXCLUDED.rework_count,
+           max_rework_attempts = EXCLUDED.max_rework_attempts,
+           auto_merge = EXCLUDED.auto_merge,
+           auto_schedule = EXCLUDED.auto_schedule,
+           mounted_asset_ids_json = EXCLUDED.mounted_asset_ids_json,
            updated_at = EXCLUDED.updated_at`,
         [
           run.runId,
@@ -966,17 +1246,36 @@ export class PgOrchestrationStore implements IOrchestrationStore {
           run.baseBranch,
           run.status,
           run.runtimeMode ?? "live",
+          run.reworkCount ?? 0,
+          run.maxReworkAttempts ?? 2,
+          Boolean(run.autoMerge),
+          Boolean(run.autoSchedule),
+          run.mountedAssetIds ? JSON.stringify(run.mountedAssetIds) : null,
           run.createdAt,
           run.updatedAt,
         ],
       );
 
+      if (tasks.length > 0) {
+        await client.query(
+          "DELETE FROM orchestration_tasks WHERE run_id = $1 AND NOT (task_id = ANY($2::text[]))",
+          [run.runId, tasks.map((t) => t.taskId)],
+        );
+      } else {
+        await client.query(
+          "DELETE FROM orchestration_tasks WHERE run_id = $1",
+          [run.runId],
+        );
+      }
+
       for (const t of tasks) {
         await client.query(
           `INSERT INTO orchestration_tasks (
              task_id, run_id, title, depends_on_json, spec_json, preferred_dialect,
-             worktree_mode, status, active_dispatch_id, receipt_json, created_at, updated_at
-           ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10::jsonb, $11, $12)
+             worktree_mode, status, active_dispatch_id, receipt_json,
+             rework_count, max_rework_attempts, auto_merge, auto_schedule,
+             requeue_count, priority, mounted_asset_ids_json, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19)
            ON CONFLICT (task_id) DO UPDATE SET
              title = EXCLUDED.title,
              depends_on_json = EXCLUDED.depends_on_json,
@@ -986,6 +1285,13 @@ export class PgOrchestrationStore implements IOrchestrationStore {
              status = EXCLUDED.status,
              active_dispatch_id = EXCLUDED.active_dispatch_id,
              receipt_json = EXCLUDED.receipt_json,
+             rework_count = EXCLUDED.rework_count,
+             max_rework_attempts = EXCLUDED.max_rework_attempts,
+             auto_merge = EXCLUDED.auto_merge,
+             auto_schedule = EXCLUDED.auto_schedule,
+             requeue_count = EXCLUDED.requeue_count,
+             priority = EXCLUDED.priority,
+             mounted_asset_ids_json = EXCLUDED.mounted_asset_ids_json,
              updated_at = EXCLUDED.updated_at`,
           [
             t.taskId,
@@ -998,6 +1304,13 @@ export class PgOrchestrationStore implements IOrchestrationStore {
             t.status,
             t.activeDispatchId ?? null,
             t.receipt ? JSON.stringify(t.receipt) : null,
+            t.reworkCount ?? 0,
+            t.maxReworkAttempts ?? 2,
+            Boolean(t.autoMerge),
+            Boolean(t.autoSchedule),
+            t.requeueCount ?? 0,
+            t.priority ?? "normal",
+            t.mountedAssetIds ? JSON.stringify(t.mountedAssetIds) : null,
             t.createdAt,
             t.updatedAt,
           ],
@@ -1009,6 +1322,11 @@ export class PgOrchestrationStore implements IOrchestrationStore {
           ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
           ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
           ...(d.sessionId ? { sessionId: d.sessionId } : {}),
+          ...(d.priority ? { priority: d.priority } : {}),
+          ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
+          ...(d.reworkAttempt !== undefined
+            ? { reworkAttempt: d.reworkAttempt }
+            : {}),
         };
         await client.query(
           `INSERT INTO orchestration_dispatches (
@@ -1129,6 +1447,11 @@ export class PgOrchestrationStore implements IOrchestrationStore {
       ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
       ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
       ...(d.sessionId ? { sessionId: d.sessionId } : {}),
+      ...(d.priority ? { priority: d.priority } : {}),
+      ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
+      ...(d.reworkAttempt !== undefined
+        ? { reworkAttempt: d.reworkAttempt }
+        : {}),
     };
     await this.pool.query(
       `INSERT INTO orchestration_dispatches (
@@ -1177,15 +1500,23 @@ export class PgOrchestrationStore implements IOrchestrationStore {
 
   async upsertNode(node: NodeSummary): Promise<void> {
     const now = node.updatedAt ?? Date.now();
+    const hostType = normalizeNodeHostType(node.hostType);
+    const availability: NodeAvailability =
+      node.status === "offline"
+        ? "offline"
+        : (node.availability ?? "idle_ready");
     await this.pool.query(
       `INSERT INTO execution_nodes (
-         node_id, tenant_id, host_type, hostname, status, active_slots,
-         max_slots, capabilities_json, repo_roots_json, last_heartbeat_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11)
+         node_id, tenant_id, host_type, hostname, status, availability,
+         telemetry_json, active_slots, max_slots, capabilities_json,
+         repo_roots_json, last_heartbeat_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10::jsonb, $11::jsonb, $12, $13)
        ON CONFLICT (tenant_id, node_id) DO UPDATE SET
          host_type = EXCLUDED.host_type,
          hostname = EXCLUDED.hostname,
          status = EXCLUDED.status,
+         availability = EXCLUDED.availability,
+         telemetry_json = EXCLUDED.telemetry_json,
          active_slots = EXCLUDED.active_slots,
          max_slots = EXCLUDED.max_slots,
          capabilities_json = EXCLUDED.capabilities_json,
@@ -1195,9 +1526,11 @@ export class PgOrchestrationStore implements IOrchestrationStore {
       [
         node.nodeId,
         node.tenantId || DEFAULT_TENANT_ID,
-        node.hostType,
+        hostType,
         node.hostname,
         node.status,
+        availability,
+        node.telemetry ? JSON.stringify(node.telemetry) : null,
         node.activeSlots,
         node.maxSlots,
         JSON.stringify(node.capabilities),
@@ -1216,24 +1549,21 @@ export class PgOrchestrationStore implements IOrchestrationStore {
     if (tenantId) {
       await this.pool.query(
         `UPDATE execution_nodes
-         SET status = 'offline', active_slots = 0, updated_at = $1
+         SET status = 'offline', availability = 'offline', active_slots = 0, updated_at = $1
          WHERE node_id = $2 AND tenant_id = $3`,
         [updatedAt, nodeId, tenantId],
       );
     } else {
       await this.pool.query(
         `UPDATE execution_nodes
-         SET status = 'offline', active_slots = 0, updated_at = $1
+         SET status = 'offline', availability = 'offline', active_slots = 0, updated_at = $1
          WHERE node_id = $2`,
         [updatedAt, nodeId],
       );
     }
   }
 
-  async listNodes(filter?: {
-    tenantId?: string;
-    status?: NodeStatus;
-  }): Promise<NodeSummary[]> {
+  async listNodes(filter?: ListNodesFilter): Promise<NodeSummary[]> {
     const res = await this.pool.query(
       "SELECT * FROM execution_nodes ORDER BY updated_at DESC",
     );
@@ -1242,6 +1572,9 @@ export class PgOrchestrationStore implements IOrchestrationStore {
         return false;
       }
       if (filter?.status && n.status !== filter.status) {
+        return false;
+      }
+      if (filter?.availability && n.availability !== filter.availability) {
         return false;
       }
       return true;

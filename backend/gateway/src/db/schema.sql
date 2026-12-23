@@ -402,6 +402,8 @@ CREATE TABLE IF NOT EXISTS execution_nodes (
   host_type TEXT NOT NULL,
   hostname TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'offline' CHECK (status IN ('idle', 'busy', 'draining', 'offline')),
+  availability TEXT NOT NULL DEFAULT 'offline' CHECK (availability IN ('idle_ready', 'user_active_busy', 'slot_full', 'outside_window', 'draining', 'offline')),
+  telemetry_json JSONB,
   active_slots INT NOT NULL DEFAULT 0,
   max_slots INT NOT NULL DEFAULT 1,
   capabilities_json JSONB NOT NULL DEFAULT '{}',
@@ -412,6 +414,7 @@ CREATE TABLE IF NOT EXISTS execution_nodes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_execution_nodes_tenant_status ON execution_nodes(tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_execution_nodes_tenant_availability ON execution_nodes(tenant_id, availability);
 
 -- 23) Orchestration Runs (DAG 编排批次)
 CREATE TABLE IF NOT EXISTS orchestration_runs (
@@ -424,6 +427,11 @@ CREATE TABLE IF NOT EXISTS orchestration_runs (
   base_ref TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('active', 'needs_you', 'completed', 'failed')),
   runtime_mode TEXT NOT NULL DEFAULT 'live',
+  rework_count INT NOT NULL DEFAULT 0,
+  max_rework_attempts INT NOT NULL DEFAULT 2,
+  auto_merge BOOLEAN NOT NULL DEFAULT FALSE,
+  auto_schedule BOOLEAN NOT NULL DEFAULT FALSE,
+  mounted_asset_ids_json JSONB,
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
@@ -442,6 +450,13 @@ CREATE TABLE IF NOT EXISTS orchestration_tasks (
   status TEXT NOT NULL CHECK (status IN ('pending', 'ready', 'dispatched', 'needs_you', 'settled', 'failed')),
   active_dispatch_id TEXT,
   receipt_json JSONB,
+  rework_count INT NOT NULL DEFAULT 0,
+  max_rework_attempts INT NOT NULL DEFAULT 2,
+  auto_merge BOOLEAN NOT NULL DEFAULT FALSE,
+  auto_schedule BOOLEAN NOT NULL DEFAULT FALSE,
+  requeue_count INT NOT NULL DEFAULT 0,
+  priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('idle', 'normal', 'urgent')),
+  mounted_asset_ids_json JSONB,
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
@@ -458,7 +473,7 @@ CREATE TABLE IF NOT EXISTS orchestration_dispatches (
   agent_dialect TEXT NOT NULL,
   effort TEXT NOT NULL,
   worktree_lease_json JSONB NOT NULL DEFAULT '{}',
-  status TEXT NOT NULL CHECK (status IN ('working', 'waiting_reply', 'closed', 'exited', 'lost')),
+  status TEXT NOT NULL CHECK (status IN ('working', 'waiting_reply', 'closed', 'exited', 'lost', 'preempted')),
   liveness TEXT NOT NULL CHECK (liveness IN ('verified_alive', 'confirmed_exited', 'unverifiable')),
   hold_mail_id TEXT,
   hold_expires_at BIGINT,
@@ -508,6 +523,48 @@ CREATE TABLE IF NOT EXISTS orchestration_needs_you (
 );
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_needs_you_run_status ON orchestration_needs_you(run_id, status);
+
+-- 28) Enterprise MCP Server Assets (企业级 MCP 资产注册表)
+CREATE TABLE IF NOT EXISTS mcp_assets (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  namespace TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL DEFAULT '1.0.0',
+  description TEXT NOT NULL DEFAULT '',
+  transport TEXT NOT NULL CHECK (transport IN ('stdio', 'sse', 'http')),
+  command TEXT,
+  args_json JSONB,
+  url TEXT,
+  env_refs_json JSONB NOT NULL DEFAULT '[]',
+  visibility TEXT NOT NULL DEFAULT 'tenant' CHECK (visibility IN ('tenant', 'team', 'public')),
+  tags_json JSONB NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deprecated')),
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcp_assets_tenant_status ON mcp_assets(tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_mcp_assets_visibility_status ON mcp_assets(visibility, status);
+
+-- 29) Enterprise Skill Assets (企业级 Skill 资产注册表)
+CREATE TABLE IF NOT EXISTS skill_assets (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  namespace TEXT NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL DEFAULT '1.0.0',
+  description TEXT NOT NULL DEFAULT '',
+  content_md TEXT NOT NULL,
+  visibility TEXT NOT NULL DEFAULT 'tenant' CHECK (visibility IN ('tenant', 'team', 'public')),
+  tags_json JSONB NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deprecated')),
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_assets_tenant_status ON skill_assets(tenant_id, status);
+CREATE INDEX IF NOT EXISTS idx_skill_assets_visibility_status ON skill_assets(visibility, status);
 
 -- Default tenant for development
 INSERT INTO tenants (id, name, slug, type, plan, status)

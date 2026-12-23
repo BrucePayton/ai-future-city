@@ -3,20 +3,26 @@ import type http from "node:http";
 import type { Duplex } from "node:stream";
 
 import {
+  isNodeAvailability,
   isNodeEventFrame,
   isNodeHeartbeatFrame,
+  isNodeIdleTelemetry,
   isNodeRegisterFrame,
   isNodeRpcResponseFrame,
   NODE_BRIDGE_WS_PATH,
   NODE_HEARTBEAT_INTERVAL_MS,
   NODE_HEARTBEAT_SWEEP_INTERVAL_MS,
   NODE_HEARTBEAT_TIMEOUT_MS,
+  normalizeNodeHostType,
   type NodeActiveStatus,
+  type NodeAvailability,
   type NodeBridgeReadyFrame,
   type NodeCapabilities,
   type NodeEventFrame,
   type NodeHeartbeatFrame,
   type NodeHostType,
+  type NodeIdleTelemetry,
+  type NodePreemptedEventData,
   type NodeRegisterErrorFrame,
   type NodeRegisterFrame,
   type NodeRegisterOkFrame,
@@ -92,8 +98,11 @@ export interface ManagedNodeConnection {
   repoRoots: string[];
   capabilities: NodeCapabilities;
   status: NodeActiveStatus;
+  reportedAvailability?: NodeAvailability;
+  telemetry?: NodeIdleTelemetry;
   activeSlots: number;
   maxSlots: number;
+  allocatedDispatches: Set<string>;
   registeredAt: number;
   lastHeartbeatAt: number;
   socket: WebSocket;
@@ -122,12 +131,49 @@ export interface NodeBridgeRegistryOptions {
   autoStartSweep?: boolean;
 }
 
+function deriveAvailability(
+  conn: ManagedNodeConnection,
+  connected: boolean,
+): NodeAvailability {
+  if (!connected) {
+    return "offline";
+  }
+  if (conn.status === "draining") {
+    return "draining";
+  }
+  if (conn.activeSlots >= conn.maxSlots) {
+    return "slot_full";
+  }
+  if (
+    conn.reportedAvailability &&
+    conn.reportedAvailability !== "offline" &&
+    conn.reportedAvailability !== "slot_full"
+  ) {
+    return conn.reportedAvailability;
+  }
+  if (conn.telemetry) {
+    if (!conn.telemetry.inAllowedWindow) {
+      return "outside_window";
+    }
+    if (conn.telemetry.userActive) {
+      return "user_active_busy";
+    }
+  }
+  return "idle_ready";
+}
+
 export class NodeBridgeRegistry {
   private readonly connections = new Map<string, ManagedNodeConnection>();
   private readonly knownOfflineNodes = new Map<string, NodeSummary>();
   private readonly pendingRpcs = new Map<string, PendingNodeRpc>();
   private readonly eventListeners = new Set<
     (nodeId: string, frame: NodeEventFrame) => void | Promise<void>
+  >();
+  private readonly preemptedListeners = new Set<
+    (nodeId: string, data: NodePreemptedEventData) => void | Promise<void>
+  >();
+  private readonly availabilityListeners = new Set<
+    (node: NodeSummary) => void | Promise<void>
   >();
   private readonly offlineListeners = new Set<
     (nodeId: string, reason: NodeOfflineReason) => void | Promise<void>
@@ -188,9 +234,49 @@ export class NodeBridgeRegistry {
     return this.knownOfflineNodes.get(nodeId);
   }
 
+  /**
+   * Reserves an execution slot synchronously when the gateway dispatches a worker
+   * so rapid consecutive scheduler picks never over-commit a node before its next heartbeat.
+   */
+  acquireSlot(nodeId: string, dispatchId: string): void {
+    const conn = this.connections.get(nodeId);
+    if (!conn) return;
+    if (!conn.allocatedDispatches.has(dispatchId)) {
+      conn.allocatedDispatches.add(dispatchId);
+      conn.activeSlots = Math.min(
+        conn.maxSlots,
+        Math.max(conn.activeSlots + 1, conn.allocatedDispatches.size),
+      );
+      if (conn.status === "idle" && conn.activeSlots > 0) {
+        conn.status = "busy";
+      }
+      const summary = this.toNodeSummary(conn, true);
+      void this.persistNode(summary);
+      realtimeEvents.broadcastTo("node.updated", { node: summary }, conn.tenantId);
+    }
+  }
+
+  /**
+   * Releases a previously reserved execution slot upon settlement, failure, or preemption.
+   */
+  releaseSlot(nodeId: string, dispatchId: string): void {
+    const conn = this.connections.get(nodeId);
+    if (!conn) return;
+    if (conn.allocatedDispatches.delete(dispatchId)) {
+      conn.activeSlots = Math.max(0, conn.activeSlots - 1);
+      if (conn.status === "busy" && conn.activeSlots === 0) {
+        conn.status = "idle";
+      }
+      const summary = this.toNodeSummary(conn, true);
+      void this.persistNode(summary);
+      realtimeEvents.broadcastTo("node.updated", { node: summary }, conn.tenantId);
+    }
+  }
+
   listOnlineNodes(filter?: {
     tenantId?: string;
     status?: NodeActiveStatus;
+    availability?: NodeAvailability;
   }): NodeSummary[] {
     const list: NodeSummary[] = [];
     for (const [nodeId, conn] of this.connections.entries()) {
@@ -210,6 +296,9 @@ export class NodeBridgeRegistry {
       if (filter?.status && summary.status !== filter.status) {
         continue;
       }
+      if (filter?.availability && summary.availability !== filter.availability) {
+        continue;
+      }
       list.push(summary);
     }
     return list;
@@ -217,11 +306,13 @@ export class NodeBridgeRegistry {
 
   /**
    * Merges live connected nodes in memory with persisted `execution_nodes` records from DB.
-   * Any DB node not currently connected in memory is presented with `status: "offline"` and `connected: false`.
+   * Any DB node not currently connected in memory is presented with `status: "offline"`,
+   * `availability: "offline"`, and `connected: false`.
    */
   async listMergedNodes(filter?: {
     tenantId?: string;
     status?: NodeStatus;
+    availability?: NodeAvailability;
   }): Promise<NodeSummary[]> {
     const byKey = new Map<string, NodeSummary>();
 
@@ -230,7 +321,9 @@ export class NodeBridgeRegistry {
       for (const n of persisted) {
         byKey.set(n.nodeId, {
           ...n,
+          hostType: normalizeNodeHostType(n.hostType),
           status: "offline",
+          availability: "offline",
           activeSlots: 0,
           connected: false,
         });
@@ -241,7 +334,9 @@ export class NodeBridgeRegistry {
       if (!byKey.has(nodeId)) {
         byKey.set(nodeId, {
           ...offlineSummary,
+          hostType: normalizeNodeHostType(offlineSummary.hostType),
           status: "offline",
+          availability: "offline",
           activeSlots: 0,
           connected: false,
         });
@@ -261,6 +356,12 @@ export class NodeBridgeRegistry {
           return false;
         }
         if (filter?.status && node.status !== filter.status) {
+          return false;
+        }
+        if (
+          filter?.availability &&
+          node.availability !== filter.availability
+        ) {
           return false;
         }
         return true;
@@ -301,6 +402,7 @@ export class NodeBridgeRegistry {
       tokenRes.tenantId ||
       DEFAULT_TENANT_ID;
     const now = Date.now();
+    const hostType = normalizeNodeHostType(frame.hostType);
 
     // Only replace if the exact same nodeId re-registers; never touch other nodeIds
     const existing = this.connections.get(nodeId);
@@ -312,7 +414,7 @@ export class NodeBridgeRegistry {
     const conn: ManagedNodeConnection = {
       nodeId,
       tenantId,
-      hostType: frame.hostType,
+      hostType,
       hostname: frame.hostname || "unknown-host",
       repoRoots: [...frame.repoRoots],
       capabilities: {
@@ -320,8 +422,15 @@ export class NodeBridgeRegistry {
         maxConcurrentSlots: maxSlots,
       },
       status: "idle",
+      ...(isNodeAvailability(frame.availability)
+        ? { reportedAvailability: frame.availability }
+        : {}),
+      ...(isNodeIdleTelemetry(frame.telemetry)
+        ? { telemetry: { ...frame.telemetry } }
+        : {}),
       activeSlots: 0,
       maxSlots,
+      allocatedDispatches: new Set<string>(),
       registeredAt: now,
       lastHeartbeatAt: now,
       socket,
@@ -336,6 +445,10 @@ export class NodeBridgeRegistry {
     void this.persistNode(summary);
     this.syncDeviceStatus(conn, "online");
     realtimeEvents.broadcastTo("node.updated", { node: summary }, tenantId);
+
+    if (summary.availability === "idle_ready" && summary.activeSlots < summary.maxSlots) {
+      this.notifyAvailabilityListeners(summary);
+    }
 
     return {
       ok: true,
@@ -380,8 +493,10 @@ export class NodeBridgeRegistry {
         maxConcurrentSlots: 1,
       },
       status: "idle",
+      reportedAvailability: "idle_ready",
       activeSlots: 0,
       maxSlots: 1,
+      allocatedDispatches: new Set<string>(),
       registeredAt: now,
       lastHeartbeatAt: now,
       socket: params.socket,
@@ -428,6 +543,14 @@ export class NodeBridgeRegistry {
     conn.activeSlots = Math.max(0, frame.activeSlots);
     conn.maxSlots = Math.max(1, frame.maxSlots);
     conn.status = frame.status;
+    if (frame.availability !== undefined && isNodeAvailability(frame.availability)) {
+      conn.reportedAvailability = frame.availability;
+    } else {
+      conn.reportedAvailability = undefined;
+    }
+    if (frame.telemetry !== undefined && isNodeIdleTelemetry(frame.telemetry)) {
+      conn.telemetry = { ...frame.telemetry };
+    }
     conn.lastHeartbeatAt = Date.now();
 
     const summary = this.toNodeSummary(conn, true);
@@ -437,6 +560,10 @@ export class NodeBridgeRegistry {
       { node: summary },
       conn.tenantId,
     );
+
+    if (summary.availability === "idle_ready" && summary.activeSlots < summary.maxSlots) {
+      this.notifyAvailabilityListeners(summary);
+    }
   }
 
   /**
@@ -505,6 +632,23 @@ export class NodeBridgeRegistry {
     return () => this.eventListeners.delete(listener);
   }
 
+  onNodePreempted(
+    listener: (
+      nodeId: string,
+      data: NodePreemptedEventData,
+    ) => void | Promise<void>,
+  ): () => void {
+    this.preemptedListeners.add(listener);
+    return () => this.preemptedListeners.delete(listener);
+  }
+
+  onNodeAvailabilityChanged(
+    listener: (node: NodeSummary) => void | Promise<void>,
+  ): () => void {
+    this.availabilityListeners.add(listener);
+    return () => this.availabilityListeners.delete(listener);
+  }
+
   onNodeOffline(
     listener: (
       nodeId: string,
@@ -519,6 +663,17 @@ export class NodeBridgeRegistry {
     this.stopSweepTimer();
     for (const [nodeId, conn] of [...this.connections.entries()]) {
       this.evictConnection(nodeId, conn.socket, "disconnected", false);
+    }
+  }
+
+  private notifyAvailabilityListeners(summary: NodeSummary): void {
+    for (const listener of this.availabilityListeners) {
+      void Promise.resolve(listener(summary)).catch((err) => {
+        console.error(
+          `[gateway:node-bridge] Error in availability listener for ${summary.nodeId}:`,
+          err,
+        );
+      });
     }
   }
 
@@ -624,7 +779,26 @@ export class NodeBridgeRegistry {
       const conn = this.connections.get(nodeId);
       if (conn) {
         conn.lastHeartbeatAt = Date.now();
+        if (parsed.event === "node.preempted") {
+          this.applyNodePreemptedState(conn, parsed.data);
+        }
       }
+
+      if (parsed.event === "node.preempted") {
+        const preemptData: NodePreemptedEventData = {
+          ...parsed.data,
+          nodeId: parsed.data.nodeId || nodeId,
+        };
+        for (const listener of this.preemptedListeners) {
+          void Promise.resolve(listener(nodeId, preemptData)).catch((err) => {
+            console.error(
+              `[gateway:node-bridge] Error handling node.preempted from ${nodeId}:`,
+              err,
+            );
+          });
+        }
+      }
+
       for (const listener of this.eventListeners) {
         void Promise.resolve(listener(nodeId, parsed)).catch((err) => {
           console.error(
@@ -634,6 +808,49 @@ export class NodeBridgeRegistry {
         });
       }
     }
+  }
+
+  private applyNodePreemptedState(
+    conn: ManagedNodeConnection,
+    data: NodePreemptedEventData,
+  ): void {
+    conn.allocatedDispatches.delete(data.dispatchId);
+    conn.activeSlots = Math.max(0, conn.activeSlots - 1);
+    if (conn.activeSlots === 0 && conn.status === "busy") {
+      conn.status = "idle";
+    }
+
+    if (data.reason === "outside_allowed_window") {
+      conn.reportedAvailability = "outside_window";
+    } else if (data.reason === "node_draining") {
+      conn.status = "draining";
+      conn.reportedAvailability = "draining";
+    } else {
+      conn.reportedAvailability = "user_active_busy";
+    }
+
+    const prevTelemetry = conn.telemetry;
+    conn.telemetry = {
+      hidIdleSec:
+        typeof data.hidIdleSec === "number"
+          ? data.hidIdleSec
+          : (prevTelemetry?.hidIdleSec ?? 0),
+      cpuLoad1m: prevTelemetry?.cpuLoad1m ?? 0,
+      memoryFreePct: prevTelemetry?.memoryFreePct ?? 50,
+      userActive:
+        data.reason === "user_activity_detected"
+          ? true
+          : (prevTelemetry?.userActive ?? true),
+      inAllowedWindow:
+        data.reason === "outside_allowed_window"
+          ? false
+          : (prevTelemetry?.inAllowedWindow ?? true),
+      preemptCount: (prevTelemetry?.preemptCount ?? 0) + 1,
+    };
+
+    const summary = this.toNodeSummary(conn, true);
+    void this.persistNode(summary);
+    realtimeEvents.broadcastTo("node.updated", { node: summary }, conn.tenantId);
   }
 
   private evictConnection(
@@ -675,6 +892,7 @@ export class NodeBridgeRegistry {
       const offlineSummary: NodeSummary = {
         ...this.toNodeSummary(current, false),
         status: "offline",
+        availability: "offline",
         activeSlots: 0,
         updatedAt: now,
       };
@@ -707,9 +925,11 @@ export class NodeBridgeRegistry {
     return {
       nodeId: conn.nodeId,
       tenantId: conn.tenantId,
-      hostType: conn.hostType,
+      hostType: normalizeNodeHostType(conn.hostType),
       hostname: conn.hostname,
       status: connected ? conn.status : "offline",
+      availability: deriveAvailability(conn, connected),
+      ...(conn.telemetry ? { telemetry: { ...conn.telemetry } } : {}),
       activeSlots: connected ? conn.activeSlots : 0,
       maxSlots: conn.maxSlots,
       capabilities: conn.capabilities,
@@ -795,6 +1015,19 @@ export function attachNodeBridgeWs(params: {
         };
         socket.send(JSON.stringify(errFrame));
         return;
+      }
+
+      // Normalize legacy pre-P1 hostType identifiers transparently before frame validation
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).type === "node.register" &&
+        typeof (parsed as Record<string, unknown>).hostType === "string"
+      ) {
+        (parsed as Record<string, unknown>).hostType = normalizeNodeHostType(
+          (parsed as Record<string, unknown>).hostType,
+        );
       }
 
       if (!isNodeRegisterFrame(parsed)) {

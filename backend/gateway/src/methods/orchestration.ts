@@ -1,7 +1,9 @@
 import type {
   AgentDialectId,
   AgentEffortLevel,
+  DispatchPriority,
   HostPlacementTarget,
+  MountedAssetIds,
   OrchestrationMailType,
   OrchestrationRuntimeEngine,
   TaskSpec,
@@ -47,12 +49,22 @@ export function createOrchestrationMethods(deps: {
         goal?: string;
         repository?: string;
         baseBranch?: string;
+        maxReworkAttempts?: number;
+        autoMerge?: boolean;
+        autoSchedule?: boolean;
+        priority?: DispatchPriority;
+        mountedAssetIds?: MountedAssetIds;
         tasks?: Array<{
           key?: string;
           title: string;
           dependsOnKeys?: string[];
           preferredDialect?: AgentDialectId;
           worktreeMode?: WorktreeIsolationMode;
+          priority?: DispatchPriority;
+          maxReworkAttempts?: number;
+          autoMerge?: boolean;
+          autoSchedule?: boolean;
+          mountedAssetIds?: MountedAssetIds;
           spec?: Partial<TaskSpec>;
         }>;
       };
@@ -66,7 +78,66 @@ export function createOrchestrationMethods(deps: {
         goal: typeof p.goal === "string" && p.goal.trim() ? p.goal : p.title,
         repository: p.repository,
         baseBranch: p.baseBranch,
+        maxReworkAttempts: p.maxReworkAttempts,
+        autoMerge: p.autoMerge,
+        autoSchedule: p.autoSchedule,
+        priority: p.priority,
+        mountedAssetIds: p.mountedAssetIds,
         tasks: p.tasks,
+      });
+    },
+
+    "orchestration.runs.plan": async (params: unknown) => {
+      const p = (params && typeof params === "object" ? params : {}) as {
+        runId?: string;
+        tenantId?: string;
+        workspaceId?: string;
+        goal?: string;
+        repoRoot?: string;
+        baseRef?: string;
+        defaultGateCommand?: string;
+        autoRework?: boolean;
+        maxReworkAttempts?: number;
+        autoMerge?: boolean;
+        autoSchedule?: boolean;
+        priority?: DispatchPriority;
+        mountedAssetIds?: MountedAssetIds;
+      };
+      if (!p.runId || typeof p.runId !== "string") {
+        throw new Error("Missing runId");
+      }
+      if (!p.goal || typeof p.goal !== "string" || !p.goal.trim()) {
+        throw new Error("Missing planning goal");
+      }
+      return orchestration.planRun(p.runId, {
+        tenantId: p.tenantId,
+        workspaceId: p.workspaceId,
+        goal: p.goal,
+        repoRoot: p.repoRoot ?? "",
+        baseRef: p.baseRef,
+        defaultGateCommand: p.defaultGateCommand,
+        autoRework: p.autoRework,
+        maxReworkAttempts: p.maxReworkAttempts,
+        autoMerge: p.autoMerge,
+        autoSchedule: p.autoSchedule,
+        priority: p.priority,
+        mountedAssetIds: p.mountedAssetIds,
+      });
+    },
+
+    "orchestration.scheduler.tick": async (params: unknown) => {
+      const p = (params && typeof params === "object" ? params : {}) as {
+        runId?: string;
+        includeManualReady?: boolean;
+        excludeNodeIds?: string[];
+      };
+      return orchestration.tickScheduler({
+        runId: typeof p.runId === "string" && p.runId ? p.runId : undefined,
+        trigger: "manual",
+        includeManualReady: p.includeManualReady !== false,
+        excludeNodeIds: Array.isArray(p.excludeNodeIds)
+          ? p.excludeNodeIds.filter((x): x is string => typeof x === "string")
+          : undefined,
       });
     },
 
@@ -81,6 +152,8 @@ export function createOrchestrationMethods(deps: {
         assistantId?: string;
         agentDialect?: AgentDialectId;
         effort?: AgentEffortLevel;
+        priority?: DispatchPriority;
+        mountedAssetIds?: MountedAssetIds;
         worktreeMode?: WorktreeIsolationMode;
         hostPlacement?: HostPlacementTarget;
         keepOpen?: boolean;
@@ -99,6 +172,8 @@ export function createOrchestrationMethods(deps: {
         assistantId: p.assistantId,
         agentDialect: p.agentDialect,
         effort: p.effort,
+        priority: p.priority,
+        mountedAssetIds: p.mountedAssetIds,
         worktreeMode: p.worktreeMode,
         hostPlacement: p.hostPlacement,
         keepOpen: p.keepOpen,
@@ -117,6 +192,7 @@ export function createOrchestrationMethods(deps: {
         changedFiles?: string[];
         gateCommand?: string;
         gatePassed?: boolean;
+        exitCode?: number;
         backgroundVerification?: string;
         openBlockers?: string[];
         summary?: string;
@@ -131,6 +207,7 @@ export function createOrchestrationMethods(deps: {
         changedFiles: p.changedFiles,
         gateCommand: p.gateCommand || "pnpm typecheck && pnpm build",
         gatePassed: p.gatePassed !== false,
+        exitCode: p.exitCode,
         backgroundVerification: p.backgroundVerification,
         openBlockers: p.openBlockers,
         summary: p.summary || "Completed isolated worktree task",

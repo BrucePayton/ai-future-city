@@ -483,7 +483,7 @@ describe("P0 Stage 3 Gateway Verification", () => {
           type: "node.register",
           token: TEST_NODE_TOKEN,
           nodeId,
-          hostType: "orca",
+          hostType: "aifc-node",
           hostname: `${nodeId}.local`,
           repoRoots: ["/tmp/repo-a"],
           capabilities: {
@@ -655,7 +655,7 @@ describe("P0 Stage 3 Gateway Verification", () => {
     frontendWs.send(JSON.stringify({ type: "subscribe" }));
     await subAck;
 
-    // 2. Connect mock Orca execution host to /ws/node-bridge
+    // 2. Connect mock AIFutureCity execution node to /ws/node-bridge
     const rpcCalls: string[] = [];
     const nodeWs = new WebSocket(`${gw1.wsBaseUrl}/ws/node-bridge`);
     activeCleanups.push(async () => {
@@ -674,8 +674,8 @@ describe("P0 Stage 3 Gateway Verification", () => {
       JSON.stringify({
         type: "node.register",
         token: TEST_NODE_TOKEN,
-        nodeId: "orca-host-01",
-        hostType: "orca",
+        nodeId: "aifc-node-01",
+        hostType: "aifc-node",
         hostname: "MacStudio.local",
         repoRoots: ["/Users/aiassistant/Projects/ai-future-city"],
         capabilities: {
@@ -725,7 +725,7 @@ describe("P0 Stage 3 Gateway Verification", () => {
               ok: true,
               result: {
                 accepted: true,
-                sessionId: "orca-sess-001",
+                sessionId: "aifc-sess-001",
               },
             }),
           );
@@ -777,7 +777,7 @@ describe("P0 Stage 3 Gateway Verification", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           taskId,
-          nodeId: "orca-host-01",
+          nodeId: "aifc-node-01",
           command: "pnpm typecheck",
         }),
       },
@@ -900,7 +900,7 @@ describe("P0 Stage 3 Gateway Verification", () => {
         type: "node.register",
         token: TEST_NODE_TOKEN,
         nodeId: "stale-node-01",
-        hostType: "orca",
+        hostType: "aifc-node",
         hostname: "StaleHost.local",
         repoRoots: ["/tmp/repo"],
         capabilities: {

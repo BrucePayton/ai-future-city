@@ -11,6 +11,11 @@ import { OrchestrationRuntimeEngine } from "./collaboration/orchestrator.js";
 import { loadGatewayEnv } from "./config/env.js";
 import { loadLocalEnvFiles } from "./config/load-local-env.js";
 import {
+  PgAssetsStore,
+  SqliteAssetsStore,
+  type IAssetsStore,
+} from "./db/assets-store.js";
+import {
   createPgPool,
   ensureDefaultTenant,
   initSchema,
@@ -52,6 +57,8 @@ const assistantsDataPath =
   process.env.AIFC_ASSISTANTS_DATA_PATH ?? "data/assistants.json";
 const assistantsSqlitePath =
   process.env.AIFC_ASSISTANTS_SQLITE_PATH ?? "data/assistants.sqlite";
+const assetsSqlitePath =
+  process.env.AIFC_ASSETS_SQLITE_PATH ?? "data/assets.sqlite";
 const useJsonAssistants = /^(1|true|yes)$/i.test(
   process.env.AIFC_ASSISTANTS_USE_JSON ?? "",
 );
@@ -65,6 +72,7 @@ let pgPool: import("pg").Pool | null = null;
 let assistantsSqlite: ReturnType<typeof openAssistantsSqlitePersistence> | null =
   null;
 let orchestrationStore: IOrchestrationStore;
+let assetsStore: IAssetsStore;
 
 let sessions: import("./sessions/session-store.js").ISessionStore;
 let trainingProgress: import("./training/training-store.js").ITrainingProgressStore;
@@ -76,6 +84,8 @@ if (env.databaseUrl) {
   await ensureDefaultTenant(pgPool);
   orchestrationStore = new PgOrchestrationStore(pgPool);
   await orchestrationStore.init();
+  assetsStore = new PgAssetsStore(pgPool);
+  await assetsStore.init();
 
   const loaded = await loadAssistantsStatePg(pgPool);
   if (loaded) {
@@ -90,13 +100,15 @@ if (env.databaseUrl) {
   trainingProgress = createPgTrainingProgressStore(pgPool);
   trainingSessions = createPgTrainingSessionStore(pgPool);
   console.log(
-    "[gateway] Using PostgreSQL for assistants and orchestration persistence",
+    "[gateway] Using PostgreSQL for assistants, orchestration, and enterprise assets persistence",
   );
 } else if (useJsonAssistants) {
   orchestrationStore = new SqliteOrchestrationStore(
     env.orchestrationSqlitePath,
   );
   await orchestrationStore.init();
+  assetsStore = new SqliteAssetsStore(assetsSqlitePath);
+  await assetsStore.init();
 
   const loaded = await loadAssistantsState(assistantsDataPath);
   if (loaded) {
@@ -118,13 +130,15 @@ if (env.databaseUrl) {
   trainingProgress = new TrainingProgressStore();
   trainingSessions = new TrainingSessionStore();
   console.log(
-    `[gateway] Using JSON assistants persistence (${assistantsDataPath}) and SQLite orchestration persistence (${env.orchestrationSqlitePath})`,
+    `[gateway] Using JSON assistants persistence (${assistantsDataPath}) and SQLite persistence (orchestration: ${env.orchestrationSqlitePath}, assets: ${assetsSqlitePath})`,
   );
 } else {
   orchestrationStore = new SqliteOrchestrationStore(
     env.orchestrationSqlitePath,
   );
   await orchestrationStore.init();
+  assetsStore = new SqliteAssetsStore(assetsSqlitePath);
+  await assetsStore.init();
 
   assistantsSqlite = openAssistantsSqlitePersistence(assistantsSqlitePath, {
     jsonFallbackPath: assistantsDataPath,
@@ -149,7 +163,7 @@ if (env.databaseUrl) {
   trainingProgress = new TrainingProgressStore();
   trainingSessions = new TrainingSessionStore();
   console.log(
-    `[gateway] Using SQLite persistence (assistants: ${assistantsSqlitePath}, orchestration: ${env.orchestrationSqlitePath})`,
+    `[gateway] Using SQLite persistence (assistants: ${assistantsSqlitePath}, orchestration: ${env.orchestrationSqlitePath}, assets: ${assetsSqlitePath})`,
   );
 }
 
@@ -204,8 +218,10 @@ const orchestration = new OrchestrationRuntimeEngine({
   assistantConfig,
   persistAssistantsData,
   store: orchestrationStore,
+  assetsStore,
   nodeBridge,
   seedDefaultRun: env.seedShowcase,
+  autoStartScheduler: true,
 });
 await orchestration.init();
 
@@ -220,6 +236,7 @@ const server = createHttpServer({
   delistedIds,
   orchestration,
   orchestrationStore,
+  assetsStore,
   nodeBridge,
   auth: env.auth,
   persistAssistantsData,
@@ -287,6 +304,7 @@ async function shutdown(): Promise<void> {
   openClawInboundRegistry.closeAll();
   await openClaw.disconnect();
   await orchestrationStore.close();
+  await assetsStore.close();
   if (pgPool) await pgPool.end();
   assistantsSqlite?.close();
   server.close(() => process.exit(0));

@@ -1,6 +1,19 @@
 import http from "node:http";
 
-import type { ListNodesResponse, NodeStatus } from "@aifc/protocol";
+import {
+  isAssetStatus,
+  isAssetVisibility,
+  isNodeAvailability,
+  type CreateMcpAssetInput,
+  type CreateSkillAssetInput,
+  type ListMcpAssetsResponse,
+  type ListNodesResponse,
+  type ListSkillAssetsResponse,
+  type NodeAvailability,
+  type NodeStatus,
+  type UpdateMcpAssetInput,
+  type UpdateSkillAssetInput,
+} from "@aifc/protocol";
 
 import type {
   AssistantConfigPayload,
@@ -17,6 +30,12 @@ import type {
   HiddenAssistantIds,
 } from "../assistants/assistant-list-state.js";
 import { OrchestrationRuntimeEngine } from "../collaboration/orchestrator.js";
+import {
+  AssetStoreValidationError,
+  PgAssetsStore,
+  SqliteAssetsStore,
+  type IAssetsStore,
+} from "../db/assets-store.js";
 import type { PgPool } from "../db/client.js";
 import type { IOrchestrationStore } from "../db/orchestration-store.js";
 import type {
@@ -114,6 +133,9 @@ const SUBTASK_ASSIGN_RE = /^\/api\/subtasks\/([^/]+)\/assign$/;
 const SUBTASK_COMPLETE_RE = /^\/api\/subtasks\/([^/]+)\/complete$/;
 const SUBTASK_BY_ID_RE = /^\/api\/subtasks\/([^/]+)$/;
 
+const ASSET_MCP_BY_ID_RE = /^\/api\/assets\/mcp\/([^/]+)$/;
+const ASSET_SKILL_BY_ID_RE = /^\/api\/assets\/skills\/([^/]+)$/;
+
 function parseOptionalInt(
   raw: string | null,
   defaultVal: number,
@@ -136,6 +158,7 @@ export function createHttpServer(deps: {
   delistedIds: DelistedAssistantIds;
   orchestration?: OrchestrationRuntimeEngine;
   orchestrationStore?: IOrchestrationStore;
+  assetsStore?: IAssetsStore;
   nodeBridge?: NodeBridgeRegistry;
   auth?: Partial<AuthConfig>;
   pool?: PgPool;
@@ -143,6 +166,9 @@ export function createHttpServer(deps: {
   persistAssistantsData?: () => void | Promise<void>;
 }) {
   const authConfig = resolveAuthConfigFromEnv(deps.auth);
+  const assetsStore: IAssetsStore =
+    deps.assetsStore ??
+    (deps.pool ? new PgAssetsStore(deps.pool) : new SqliteAssetsStore(":memory:"));
 
   const orchestrationEngine =
     deps.orchestration ??
@@ -151,6 +177,7 @@ export function createHttpServer(deps: {
       assistantConfig: deps.assistantConfig,
       persistAssistantsData: deps.persistAssistantsData,
       store: deps.orchestrationStore,
+      assetsStore,
       nodeBridge: deps.nodeBridge,
     });
   const orchestrationHandlers = createOrchestrationMethods({
@@ -314,12 +341,16 @@ export function createHttpServer(deps: {
         rawStatus === "offline"
           ? rawStatus
           : undefined;
+      const rawAvailability = query.get("availability");
+      const availabilityFilter: NodeAvailability | undefined =
+        isNodeAvailability(rawAvailability) ? rawAvailability : undefined;
 
       void respondJson(res, 200, async (): Promise<ListNodesResponse> => {
         if (deps.nodeBridge) {
           const nodes = await deps.nodeBridge.listMergedNodes({
             tenantId: tenantParam,
             status: statusFilter,
+            availability: availabilityFilter,
           });
           return { ok: true, nodes };
         }
@@ -327,6 +358,7 @@ export function createHttpServer(deps: {
           const nodes = await deps.orchestrationStore.listNodes({
             tenantId: tenantParam,
             status: statusFilter,
+            availability: availabilityFilter,
           });
           return { ok: true, nodes };
         }
@@ -1895,7 +1927,200 @@ export function createHttpServer(deps: {
     }
 
     // ========================================
-    // Orca-Inspired Orchestration Runtime API
+    // Enterprise MCP & Skills Asset Center API (`/api/assets/*`)
+    // ========================================
+    if (pathname.startsWith("/api/assets")) {
+      const parseAssetListQuery = () => {
+        const rawVis = query.get("visibility");
+        const rawStatus = query.get("status");
+        const limitRaw = query.get("limit");
+        const offsetRaw = query.get("offset");
+        return {
+          requesterTenantId: authCtx.tenantId,
+          tenantId: query.get("tenantId") ?? undefined,
+          visibility: isAssetVisibility(rawVis) ? rawVis : undefined,
+          status: isAssetStatus(rawStatus) ? rawStatus : undefined,
+          tag: query.get("tag") ?? undefined,
+          search: query.get("search") ?? undefined,
+          limit:
+            limitRaw !== null && limitRaw.trim() !== ""
+              ? parseOptionalInt(limitRaw, 50, 1)
+              : undefined,
+          offset: parseOptionalInt(offsetRaw, 0, 0),
+        };
+      };
+
+      const respondAssetResult = async (
+        statusCode: number,
+        fn: () => Promise<unknown>,
+      ): Promise<void> => {
+        try {
+          const payload = await fn();
+          res.writeHead(statusCode, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payload));
+        } catch (err) {
+          if (err instanceof AssetStoreValidationError) {
+            writeError(res, err.statusCode, err.message, err.code);
+            return;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          writeError(res, 400, msg, "INVALID_ASSET_REQUEST");
+        }
+      };
+
+      if (pathname === "/api/assets/mcp") {
+        if (req.method === "GET") {
+          void respondAssetResult(
+            200,
+            async (): Promise<ListMcpAssetsResponse> => {
+              const { items, total } = await assetsStore.listMcpAssets(
+                parseAssetListQuery(),
+              );
+              return { ok: true, items, total };
+            },
+          );
+          return;
+        }
+        if (req.method === "POST") {
+          void respondAssetResult(201, async () => {
+            const raw = await readRequestBody(req);
+            const body = (raw ? JSON.parse(raw) : {}) as CreateMcpAssetInput;
+            const effectiveTenantId = authCtx.authenticated
+              ? authCtx.tenantId
+              : typeof body.tenantId === "string" && body.tenantId.trim()
+                ? body.tenantId.trim()
+                : authCtx.tenantId;
+            const asset = await assetsStore.createMcpAsset({
+              ...body,
+              tenantId: effectiveTenantId,
+            });
+            return { ok: true, asset };
+          });
+          return;
+        }
+      }
+
+      const mcpIdMatch = pathname.match(ASSET_MCP_BY_ID_RE);
+      if (mcpIdMatch) {
+        const assetId = decodeURIComponent(mcpIdMatch[1]);
+        if (req.method === "GET") {
+          void respondAssetResult(200, async () => {
+            const asset = await assetsStore.getMcpAsset(assetId);
+            if (!asset) {
+              throw new AssetStoreValidationError(
+                `MCP asset not found: ${assetId}`,
+                "ASSET_NOT_FOUND",
+                404,
+              );
+            }
+            return { ok: true, asset };
+          });
+          return;
+        }
+        if (req.method === "PATCH") {
+          void respondAssetResult(200, async () => {
+            const raw = await readRequestBody(req);
+            const body = (raw ? JSON.parse(raw) : {}) as UpdateMcpAssetInput;
+            const asset = await assetsStore.updateMcpAsset(
+              assetId,
+              body,
+              authCtx.tenantId,
+            );
+            return { ok: true, asset };
+          });
+          return;
+        }
+        if (req.method === "DELETE") {
+          const hard = query.get("hard") === "true";
+          void respondAssetResult(200, async () => {
+            const result = await assetsStore.deleteMcpAsset(assetId, {
+              requesterTenantId: authCtx.tenantId,
+              hard,
+            });
+            return { ok: true, ...result };
+          });
+          return;
+        }
+      }
+
+      if (pathname === "/api/assets/skills") {
+        if (req.method === "GET") {
+          void respondAssetResult(
+            200,
+            async (): Promise<ListSkillAssetsResponse> => {
+              const { items, total } = await assetsStore.listSkillAssets(
+                parseAssetListQuery(),
+              );
+              return { ok: true, items, total };
+            },
+          );
+          return;
+        }
+        if (req.method === "POST") {
+          void respondAssetResult(201, async () => {
+            const raw = await readRequestBody(req);
+            const body = (raw ? JSON.parse(raw) : {}) as CreateSkillAssetInput;
+            const effectiveTenantId = authCtx.authenticated
+              ? authCtx.tenantId
+              : typeof body.tenantId === "string" && body.tenantId.trim()
+                ? body.tenantId.trim()
+                : authCtx.tenantId;
+            const asset = await assetsStore.createSkillAsset({
+              ...body,
+              tenantId: effectiveTenantId,
+            });
+            return { ok: true, asset };
+          });
+          return;
+        }
+      }
+
+      const skillIdMatch = pathname.match(ASSET_SKILL_BY_ID_RE);
+      if (skillIdMatch) {
+        const assetId = decodeURIComponent(skillIdMatch[1]);
+        if (req.method === "GET") {
+          void respondAssetResult(200, async () => {
+            const asset = await assetsStore.getSkillAsset(assetId);
+            if (!asset) {
+              throw new AssetStoreValidationError(
+                `Skill asset not found: ${assetId}`,
+                "ASSET_NOT_FOUND",
+                404,
+              );
+            }
+            return { ok: true, asset };
+          });
+          return;
+        }
+        if (req.method === "PATCH") {
+          void respondAssetResult(200, async () => {
+            const raw = await readRequestBody(req);
+            const body = (raw ? JSON.parse(raw) : {}) as UpdateSkillAssetInput;
+            const asset = await assetsStore.updateSkillAsset(
+              assetId,
+              body,
+              authCtx.tenantId,
+            );
+            return { ok: true, asset };
+          });
+          return;
+        }
+        if (req.method === "DELETE") {
+          const hard = query.get("hard") === "true";
+          void respondAssetResult(200, async () => {
+            const result = await assetsStore.deleteSkillAsset(assetId, {
+              requesterTenantId: authCtx.tenantId,
+              hard,
+            });
+            return { ok: true, ...result };
+          });
+          return;
+        }
+      }
+    }
+
+    // ========================================
+    // AIFutureCity Multi-Agent Orchestration Runtime API
     // ========================================
     if (pathname.startsWith("/api/orchestration")) {
       if (req.method === "GET" && pathname === "/api/orchestration/runs") {
@@ -1914,6 +2139,36 @@ export function createHttpServer(deps: {
               tenantId: authCtx.tenantId,
               ...body,
             }),
+          res,
+        );
+        return;
+      }
+
+      const runPlanMatch = pathname.match(
+        /^\/api\/orchestration\/runs\/([^/]+)\/plan$/,
+      );
+      if (runPlanMatch && req.method === "POST") {
+        void handleJsonBody(
+          req,
+          async (body) =>
+            orchestrationHandlers["orchestration.runs.plan"]({
+              tenantId: authCtx.tenantId,
+              ...(body && typeof body === "object" ? body : {}),
+              runId: decodeURIComponent(runPlanMatch[1]),
+            }),
+          res,
+        );
+        return;
+      }
+
+      if (
+        req.method === "POST" &&
+        pathname === "/api/orchestration/scheduler/tick"
+      ) {
+        void handleJsonBody(
+          req,
+          async (body) =>
+            orchestrationHandlers["orchestration.scheduler.tick"](body),
           res,
         );
         return;

@@ -4,13 +4,18 @@ import {
   createDefaultSandboxPolicy,
   type AgentDialectId,
   type AgentEffortLevel,
+  type DispatchPriority,
   type EscalationStopReason,
   type HostPlacementTarget,
+  type MountedAssetIds,
   type NeedsYouItem,
   type NeedsYouReason,
   type NodeEventFrame,
+  type NodePreemptedEventData,
   type OrchestrationMail,
   type OrchestrationMailType,
+  type OrchestrationPlanRequest,
+  type OrchestrationPlanResponse,
   type OrchestrationRun,
   type OrchestrationRunSnapshot,
   type OrchestrationRunStatus,
@@ -27,6 +32,7 @@ import {
 } from "@aifc/protocol";
 
 import type { AssistantConfigStore } from "../assistants/assistant-config.js";
+import type { IAssetsStore } from "../db/assets-store.js";
 import type {
   IOrchestrationStore,
   OrchestrationPersistedState,
@@ -40,18 +46,32 @@ import type {
   NodeBridgeRegistry,
   NodeOfflineReason,
 } from "../server/node-bridge-ws.js";
-import { realtimeEvents } from "../services/realtime-events.js";
+import {
+  realtimeEvents,
+  type RealtimeEventType,
+} from "../services/realtime-events.js";
 import { DEFAULT_TENANT_ID } from "../tenant-context.js";
+import {
+  IdleAwareScheduler,
+  pickBestNode,
+  type SchedulableReadyTaskItem,
+  type SchedulerTickOptions,
+  type SchedulerTickResult,
+} from "./scheduler.js";
 
 export type {
   AgentDialectId,
   AgentEffortLevel,
+  DispatchPriority,
   EscalationStopReason,
   HostPlacementTarget,
+  MountedAssetIds,
   NeedsYouItem,
   NeedsYouReason,
   OrchestrationMail,
   OrchestrationMailType,
+  OrchestrationPlanRequest,
+  OrchestrationPlanResponse,
   OrchestrationRun,
   OrchestrationRunSnapshot,
   OrchestrationRunStatus,
@@ -85,6 +105,7 @@ export function buildWorkspacePlan(input: WorkspaceDispatchInput) {
 }
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_REWORK_ATTEMPTS = 2;
 
 function slugify(value: string): string {
   const ascii = value
@@ -109,12 +130,19 @@ export class OrchestrationRuntimeEngine {
   private readonly dispatches = new Map<string, PersistedWorkerDispatch>();
   private readonly mailbox = new Map<string, OrchestrationMail[]>();
   private readonly needsYou = new Map<string, NeedsYouItem>();
+  private readonly pendingReworkPrompts = new Map<string, string>();
 
   private readonly openClaw?: OpenClawGatewayService;
   private readonly assistantConfig?: AssistantConfigStore;
   private readonly persistAssistantsData?: () => void | Promise<void>;
   private readonly store?: IOrchestrationStore;
+  private readonly assetsStore?: IAssetsStore;
+  private readonly llmPlanner?: (
+    runId: string,
+    req: OrchestrationPlanRequest,
+  ) => Promise<OrchestrationTask[] | null>;
   private nodeBridge?: NodeBridgeRegistry;
+  private readonly scheduler: IdleAwareScheduler;
   private readonly seedDefaultRun: boolean;
   private initialized = false;
   private unbindNodeEvent?: () => void;
@@ -125,14 +153,36 @@ export class OrchestrationRuntimeEngine {
     assistantConfig?: AssistantConfigStore;
     persistAssistantsData?: () => void | Promise<void>;
     store?: IOrchestrationStore;
+    assetsStore?: IAssetsStore;
     nodeBridge?: NodeBridgeRegistry;
     seedDefaultRun?: boolean;
+    autoStartScheduler?: boolean;
+    schedulerIntervalMs?: number;
+    llmPlanner?: (
+      runId: string,
+      req: OrchestrationPlanRequest,
+    ) => Promise<OrchestrationTask[] | null>;
   }) {
     this.openClaw = deps?.openClaw;
     this.assistantConfig = deps?.assistantConfig;
     this.persistAssistantsData = deps?.persistAssistantsData;
     this.store = deps?.store;
+    this.assetsStore = deps?.assetsStore;
+    this.llmPlanner = deps?.llmPlanner;
     this.seedDefaultRun = deps?.seedDefaultRun !== false;
+
+    this.scheduler = new IdleAwareScheduler({
+      host: {
+        listSchedulableReadyTasks: (opts) =>
+          this.listSchedulableReadyTasks(opts),
+        dispatchScheduledTask: ({ runId, taskId, nodeId }) =>
+          this.startDispatch({ runId, taskId, nodeId }),
+      },
+      nodeBridge: deps?.nodeBridge,
+      intervalMs: deps?.schedulerIntervalMs,
+      autoStart: Boolean(deps?.autoStartScheduler),
+      autoTickOnNodeReady: true,
+    });
 
     if (deps?.nodeBridge) {
       this.attachNodeBridge(deps.nodeBridge);
@@ -186,6 +236,7 @@ export class OrchestrationRuntimeEngine {
     this.unbindNodeEvent?.();
     this.unbindNodeOffline?.();
     this.nodeBridge = nodeBridge;
+    this.scheduler.attachNodeBridge(nodeBridge);
     this.unbindNodeEvent = nodeBridge.onNodeEvent((nodeId, frame) =>
       this.handleNodeEvent(nodeId, frame),
     );
@@ -195,10 +246,53 @@ export class OrchestrationRuntimeEngine {
   }
 
   dispose(): void {
+    this.scheduler.dispose();
     this.unbindNodeEvent?.();
     this.unbindNodeOffline?.();
     this.unbindNodeEvent = undefined;
     this.unbindNodeOffline = undefined;
+  }
+
+  async tickScheduler(
+    options?: SchedulerTickOptions,
+  ): Promise<SchedulerTickResult> {
+    return this.scheduler.tick(options);
+  }
+
+  listSchedulableReadyTasks(
+    options?: SchedulerTickOptions,
+  ): SchedulableReadyTaskItem[] {
+    const items: SchedulableReadyTaskItem[] = [];
+    for (const task of this.tasks.values()) {
+      if (task.status !== "ready") continue;
+      if (options?.runId && task.runId !== options.runId) continue;
+
+      const run = this.runs.get(task.runId);
+      if (!run || run.status === "completed" || run.status === "failed") {
+        continue;
+      }
+
+      const depsSettled = task.dependsOn.every(
+        (depId) => this.tasks.get(depId)?.status === "settled",
+      );
+      if (!depsSettled) continue;
+
+      if (!options?.includeManualReady) {
+        const autoEnabled = Boolean(task.autoSchedule || run.autoSchedule);
+        if (!autoEnabled) continue;
+      }
+
+      items.push({
+        runId: run.runId,
+        tenantId: run.tenantId,
+        repoRoot:
+          run.repository && run.repository !== "ai-future-city"
+            ? run.repository
+            : run.repository,
+        task,
+      });
+    }
+    return items;
   }
 
   private hydrateFromState(state: OrchestrationPersistedState): void {
@@ -315,17 +409,34 @@ export class OrchestrationRuntimeEngine {
     repository?: string;
     baseBranch?: string;
     runtimeMode?: OrchestrationRuntimeMode;
+    maxReworkAttempts?: number;
+    autoMerge?: boolean;
+    autoSchedule?: boolean;
+    priority?: DispatchPriority;
+    mountedAssetIds?: MountedAssetIds;
     tasks?: Array<{
       key?: string;
       title: string;
       dependsOnKeys?: string[];
       preferredDialect?: AgentDialectId;
       worktreeMode?: WorktreeIsolationMode;
+      priority?: DispatchPriority;
+      maxReworkAttempts?: number;
+      autoMerge?: boolean;
+      autoSchedule?: boolean;
+      mountedAssetIds?: MountedAssetIds;
       spec?: Partial<TaskSpec>;
     }>;
   }): Promise<PersistedRunSnapshot> {
     const now = Date.now();
     const runId = `run-${randomUUID().slice(0, 8)}`;
+    const defaultMaxRework =
+      input.maxReworkAttempts ?? DEFAULT_MAX_REWORK_ATTEMPTS;
+    const defaultAutoMerge = Boolean(input.autoMerge);
+    const defaultAutoSchedule = Boolean(input.autoSchedule);
+    const defaultPriority: DispatchPriority =
+      input.priority ?? (defaultAutoSchedule ? "idle" : "normal");
+
     const run: PersistedOrchestrationRun = {
       runId,
       tenantId: input.tenantId || DEFAULT_TENANT_ID,
@@ -336,6 +447,13 @@ export class OrchestrationRuntimeEngine {
       baseBranch: input.baseBranch || "origin/main",
       status: "active",
       runtimeMode: input.runtimeMode ?? "live",
+      reworkCount: 0,
+      maxReworkAttempts: defaultMaxRework,
+      autoMerge: defaultAutoMerge,
+      autoSchedule: defaultAutoSchedule,
+      ...(input.mountedAssetIds
+        ? { mountedAssetIds: input.mountedAssetIds }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -343,7 +461,7 @@ export class OrchestrationRuntimeEngine {
     this.mailbox.set(runId, []);
 
     const rawTasks =
-      input.tasks && input.tasks.length > 0
+      input.tasks !== undefined
         ? input.tasks
         : [
             {
@@ -385,7 +503,7 @@ export class OrchestrationRuntimeEngine {
               spec: {
                 target: "Live gateway :3001 & background browser assertions",
                 constraints: [
-                  "ORCA_BACKGROUND_LAUNCH=1 non-focus-stealing check",
+                  "AIFC_BACKGROUND_LAUNCH=1 non-focus-stealing check",
                   "Never mark failed assertions settled",
                 ],
                 editablePaths: [],
@@ -409,6 +527,7 @@ export class OrchestrationRuntimeEngine {
       const dependsOn = (t.dependsOnKeys ?? [])
         .map((k) => keyToTaskId.get(k))
         .filter((v): v is string => Boolean(v));
+      const taskMountedAssets = t.mountedAssetIds ?? input.mountedAssetIds;
       const task: OrchestrationTask = {
         taskId,
         runId,
@@ -417,6 +536,13 @@ export class OrchestrationRuntimeEngine {
         preferredDialect: t.preferredDialect ?? "openclaw",
         worktreeMode: t.worktreeMode ?? "new-child",
         status: dependsOn.length === 0 ? "ready" : "pending",
+        reworkCount: 0,
+        maxReworkAttempts: t.maxReworkAttempts ?? defaultMaxRework,
+        autoMerge: t.autoMerge ?? defaultAutoMerge,
+        autoSchedule: t.autoSchedule ?? defaultAutoSchedule,
+        requeueCount: 0,
+        priority: t.priority ?? defaultPriority,
+        ...(taskMountedAssets ? { mountedAssetIds: taskMountedAssets } : {}),
         spec: {
           target: t.spec?.target || input.goal,
           constraints: t.spec?.constraints ?? [
@@ -427,6 +553,7 @@ export class OrchestrationRuntimeEngine {
             "pnpm typecheck && pnpm build",
           ],
           deliverable: t.spec?.deliverable || t.title,
+          ...(t.spec?.gateCommand ? { gateCommand: t.spec.gateCommand } : {}),
         },
         createdAt: now + idx,
         updatedAt: now + idx,
@@ -436,13 +563,268 @@ export class OrchestrationRuntimeEngine {
 
     this.recomputeDagAndRunStatus(runId);
     await this.persistRun(runId);
-    const snapshot = this.getPersistedRunSnapshot(runId)!;
+    let snapshot = this.getPersistedRunSnapshot(runId)!;
     this.broadcastUpdate(
       "orchestration.updated",
       { runId, reason: "run_created", snapshot },
       run.tenantId,
     );
+
+    if (
+      defaultAutoSchedule ||
+      rawTasks.some((t) => Boolean(t.autoSchedule))
+    ) {
+      await this.scheduler.tick({ runId, trigger: "run_created" });
+      snapshot = this.getPersistedRunSnapshot(runId)!;
+    }
+
     return snapshot;
+  }
+
+  /**
+   * Automatically decomposes a high-level engineering `goal` into a multi-stage
+   * DAG (`POST /api/orchestration/runs/:runId/plan`), persists it, and optionally
+   * kicks off idle-aware auto-scheduling.
+   */
+  async planRun(
+    runId: string,
+    input: Omit<OrchestrationPlanRequest, "baseRef"> & {
+      baseRef?: string;
+      tenantId?: string;
+      workspaceId?: string;
+      priority?: DispatchPriority;
+    },
+  ): Promise<OrchestrationPlanResponse> {
+    const goal = typeof input.goal === "string" ? input.goal.trim() : "";
+    if (!goal) {
+      throw new Error("Missing planning goal");
+    }
+
+    const now = Date.now();
+    let run = this.runs.get(runId);
+    const maxReworkAttempts =
+      input.autoRework === false
+        ? 0
+        : (input.maxReworkAttempts ??
+          run?.maxReworkAttempts ??
+          DEFAULT_MAX_REWORK_ATTEMPTS);
+    const autoMerge = input.autoMerge ?? run?.autoMerge ?? false;
+    const autoSchedule = input.autoSchedule ?? run?.autoSchedule ?? false;
+    const repoRoot =
+      (typeof input.repoRoot === "string" && input.repoRoot.trim()) ||
+      run?.repository ||
+      "ai-future-city";
+    const baseRef =
+      (typeof input.baseRef === "string" && input.baseRef.trim()) ||
+      run?.baseBranch ||
+      "main";
+    const mountedAssetIds = input.mountedAssetIds ?? run?.mountedAssetIds;
+    const defaultGateCommand =
+      (typeof input.defaultGateCommand === "string" &&
+        input.defaultGateCommand.trim()) ||
+      "pnpm typecheck && pnpm build";
+    const priority: DispatchPriority =
+      input.priority ?? (autoSchedule ? "idle" : "normal");
+
+    if (!run) {
+      run = {
+        runId,
+        tenantId: input.tenantId || DEFAULT_TENANT_ID,
+        workspaceId: input.workspaceId || "workspace-demo",
+        title: goal.slice(0, 72),
+        goal,
+        repository: repoRoot,
+        baseBranch: baseRef,
+        status: "active",
+        runtimeMode: "live",
+        reworkCount: 0,
+        maxReworkAttempts,
+        autoMerge,
+        autoSchedule,
+        ...(mountedAssetIds ? { mountedAssetIds } : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.runs.set(runId, run);
+      this.mailbox.set(runId, []);
+    } else {
+      const hasDispatches = [...this.dispatches.values()].some(
+        (d) => d.runId === runId,
+      );
+      if (!hasDispatches) {
+        for (const [tid, t] of [...this.tasks.entries()]) {
+          if (t.runId === runId) {
+            this.tasks.delete(tid);
+          }
+        }
+      }
+      run.goal = goal;
+      run.repository = repoRoot;
+      run.baseBranch = baseRef;
+      run.maxReworkAttempts = maxReworkAttempts;
+      run.autoMerge = autoMerge;
+      run.autoSchedule = autoSchedule;
+      if (mountedAssetIds) {
+        run.mountedAssetIds = mountedAssetIds;
+      }
+      run.updatedAt = now;
+    }
+
+    let plannerSource: "llm" | "builtin-lifecycle" = "builtin-lifecycle";
+    let plannedTasks: OrchestrationTask[] | null = null;
+
+    if (this.llmPlanner) {
+      try {
+        const llmResult = await this.llmPlanner(runId, {
+          goal,
+          repoRoot,
+          baseRef,
+          defaultGateCommand,
+          autoRework: input.autoRework,
+          maxReworkAttempts,
+          autoMerge,
+          autoSchedule,
+          mountedAssetIds,
+        });
+        if (llmResult && llmResult.length > 0) {
+          plannedTasks = llmResult;
+          plannerSource = "llm";
+        }
+      } catch {
+        plannedTasks = null;
+      }
+    }
+
+    if (!plannedTasks) {
+      const shortRun = runId.replace(/^run[-_]?/, "").slice(0, 8) || "plan";
+      const t1Id = `task-${shortRun}-plan-1`;
+      const t2Id = `task-${shortRun}-plan-2`;
+      const t3Id = `task-${shortRun}-plan-3`;
+
+      const sharedFields = {
+        runId,
+        reworkCount: 0,
+        maxReworkAttempts,
+        autoMerge,
+        autoSchedule,
+        requeueCount: 0,
+        priority,
+        ...(mountedAssetIds ? { mountedAssetIds } : {}),
+      };
+
+      plannedTasks = [
+        {
+          ...sharedFields,
+          taskId: t1Id,
+          title: "Contract & Architecture Alignment",
+          dependsOn: [],
+          preferredDialect: "gemini",
+          worktreeMode: "new-child",
+          status: "ready",
+          spec: {
+            target: `Inspect ${repoRoot} (${baseRef}) and define safe file boundaries & typed contracts for: ${goal}`,
+            constraints: [
+              "Isolate work inside assigned worktree",
+              "Maintain backward compatibility across public interfaces",
+            ],
+            editablePaths: ["packages/**", "docs/**", "src/**"],
+            requiredEvidence: [defaultGateCommand],
+            deliverable: "Aligned schema & file-boundary plan",
+            gateCommand: defaultGateCommand,
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          ...sharedFields,
+          taskId: t2Id,
+          title: "Isolated Worktree Implementation",
+          dependsOn: [t1Id],
+          preferredDialect: "claude-code",
+          worktreeMode: "new-child",
+          status: "pending",
+          spec: {
+            target: `Implement core logic in ${repoRoot} for: ${goal}`,
+            constraints: [
+              "Zero mutation in primary working tree",
+              "Pass verification gate before settling",
+            ],
+            editablePaths: ["**"],
+            requiredEvidence: [defaultGateCommand, "git diff --check"],
+            deliverable: `Production implementation for: ${goal}`,
+            gateCommand: defaultGateCommand,
+          },
+          createdAt: now + 1,
+          updatedAt: now + 1,
+        },
+        {
+          ...sharedFields,
+          taskId: t3Id,
+          title: "Automated Quality Gate & Delivery Verification",
+          dependsOn: [t2Id],
+          preferredDialect: "codex",
+          worktreeMode: "new-child",
+          status: "pending",
+          spec: {
+            target: `Write regression tests and run full verification gate for: ${goal}`,
+            constraints: [
+              "AIFC_BACKGROUND_LAUNCH=1 non-focus-stealing verification",
+              "Never mark failed gate settled",
+            ],
+            editablePaths: ["**/__tests__/**", "**/*.test.*"],
+            requiredEvidence: [defaultGateCommand, "git diff --check"],
+            deliverable: "Verified commit receipt ready for base branch merge",
+            gateCommand: defaultGateCommand,
+          },
+          createdAt: now + 2,
+          updatedAt: now + 2,
+        },
+      ];
+    }
+
+    for (const task of plannedTasks) {
+      this.tasks.set(task.taskId, task);
+    }
+
+    this.recordMail({
+      runId,
+      from: "planner",
+      to: "coordinator",
+      type: "status",
+      subject: `Planned ${plannedTasks.length}-stage DAG (${plannerSource})`,
+      body: `Goal: ${goal}\nRepo: ${repoRoot} (${baseRef})\nGate: ${defaultGateCommand}\nAutoMerge: ${autoMerge}, AutoSchedule: ${autoSchedule}, MaxRework: ${maxReworkAttempts}`,
+      wakesRecipient: false,
+    });
+
+    this.recomputeDagAndRunStatus(runId);
+    await this.persistRun(runId);
+
+    if (autoSchedule) {
+      await this.scheduler.tick({ runId, trigger: "run_planned" });
+    }
+
+    const snapshot = this.getPersistedRunSnapshot(runId)!;
+    this.broadcastUpdate(
+      "orchestration.updated",
+      {
+        runId,
+        reason: "run_planned",
+        plannerSource,
+        plannedTaskCount: plannedTasks.length,
+        snapshot,
+      },
+      run.tenantId,
+    );
+
+    return {
+      ok: true,
+      runId,
+      plannerSource,
+      plannedTasks: snapshot.tasks.filter((t) =>
+        plannedTasks!.some((p) => p.taskId === t.taskId),
+      ),
+      snapshot,
+    };
   }
 
   async startDispatch(input: {
@@ -455,10 +837,14 @@ export class OrchestrationRuntimeEngine {
     assistantId?: string;
     agentDialect?: AgentDialectId;
     effort?: AgentEffortLevel;
+    priority?: DispatchPriority;
+    mountedAssetIds?: MountedAssetIds;
     worktreeMode?: WorktreeIsolationMode;
     hostPlacement?: HostPlacementTarget;
     keepOpen?: boolean;
     allowSimulated?: boolean;
+    promptContext?: string;
+    reworkAttempt?: number;
   }): Promise<PersistedWorkerDispatch> {
     const run = this.runs.get(input.runId);
     if (!run) throw new Error(`Run not found: ${input.runId}`);
@@ -489,24 +875,54 @@ export class OrchestrationRuntimeEngine {
     }
 
     const agentDialect = input.agentDialect ?? task.preferredDialect;
+    const effectivePriority: DispatchPriority =
+      input.priority ?? task.priority ?? "normal";
+    const effectiveMountedAssetIds =
+      input.mountedAssetIds ?? task.mountedAssetIds ?? run.mountedAssetIds;
+    if (input.mountedAssetIds) {
+      task.mountedAssetIds = input.mountedAssetIds;
+    }
+    if (input.priority) {
+      task.priority = input.priority;
+    }
+
     let targetNodeId = requestedNodeId;
 
-    // Auto-select an available capable online node if nodeId was omitted and live bridge nodes exist
+    // Auto-select best eligible online node via idle-aware scheduler scoring when nodeId is omitted
     if (!targetNodeId && this.nodeBridge && !input.allowSimulated) {
-      const candidates = this.nodeBridge
-        .listOnlineNodes({ tenantId: run.tenantId })
-        .filter(
+      const onlineNodes = this.nodeBridge.listOnlineNodes({
+        tenantId: run.tenantId,
+      });
+      const candidateRepo =
+        (input.repoRoot && input.repoRoot.trim()) ||
+        (run.repository !== "ai-future-city" ? run.repository : undefined);
+      const best = pickBestNode(
+        {
+          ...task,
+          preferredDialect: agentDialect,
+          priority: effectivePriority,
+          worktreeMode: input.worktreeMode ?? task.worktreeMode,
+        },
+        onlineNodes,
+        { repoRoot: candidateRepo },
+      );
+      if (best) {
+        targetNodeId = best.nodeId;
+      } else if (effectivePriority !== "idle") {
+        // Manual non-idle fallback when online nodes exist
+        const fallbackCandidates = onlineNodes.filter(
           (n) =>
             n.status !== "draining" &&
             n.activeSlots < n.maxSlots &&
             (n.capabilities.supportsWorktree || n.repoRoots.length > 0),
         );
-      const matched =
-        candidates.find((n) =>
-          n.capabilities.dialects.includes(agentDialect),
-        ) ?? candidates[0];
-      if (matched) {
-        targetNodeId = matched.nodeId;
+        const matched =
+          fallbackCandidates.find((n) =>
+            n.capabilities.dialects.includes(agentDialect),
+          ) ?? fallbackCandidates[0];
+        if (matched) {
+          targetNodeId = matched.nodeId;
+        }
       }
     }
 
@@ -520,6 +936,15 @@ export class OrchestrationRuntimeEngine {
         : `wt/${run.runId.replace(/^run-/, "")}-${slug}-${dispatchId.slice(-4)}`;
     const hostPlacement = input.hostPlacement ?? "local";
 
+    const queuedReworkContext = this.pendingReworkPrompts.get(task.taskId);
+    if (queuedReworkContext) {
+      this.pendingReworkPrompts.delete(task.taskId);
+    }
+    const extraPromptContext = input.promptContext ?? queuedReworkContext;
+    const effectiveReworkAttempt =
+      input.reworkAttempt ??
+      ((task.reworkCount ?? 0) > 0 ? task.reworkCount : undefined);
+
     // Path A: Real execution over `/ws/node-bridge`
     if (targetNodeId && this.nodeBridge) {
       const nodeSummary = this.nodeBridge.getNode(targetNodeId);
@@ -528,6 +953,8 @@ export class OrchestrationRuntimeEngine {
           `NODE_OFFLINE: Execution node "${targetNodeId}" is not connected.`,
         );
       }
+
+      this.nodeBridge.acquireSlot(targetNodeId, dispatchId);
 
       const effectiveRepoRoot =
         (input.repoRoot && input.repoRoot.trim()) ||
@@ -538,17 +965,27 @@ export class OrchestrationRuntimeEngine {
         nodeSummary.repoRoots[0] ||
         run.repository;
 
-      const provisioned = await this.nodeBridge.request(
-        targetNodeId,
-        "worktree.provision",
-        {
-          dispatchId,
-          repoRoot: effectiveRepoRoot,
-          baseRef: run.baseBranch,
-          branchName: defaultBranchName,
-          mode,
-        },
-      );
+      let provisioned: {
+        worktreePath: string;
+        branchName: string;
+        headSha: string;
+      };
+      try {
+        provisioned = await this.nodeBridge.request(
+          targetNodeId,
+          "worktree.provision",
+          {
+            dispatchId,
+            repoRoot: effectiveRepoRoot,
+            baseRef: run.baseBranch,
+            branchName: defaultBranchName,
+            mode,
+          },
+        );
+      } catch (err) {
+        this.nodeBridge.releaseSlot(targetNodeId, dispatchId);
+        throw err;
+      }
 
       const lease: WorktreeLease = {
         leaseId: `lease-${dispatchId.slice(5)}`,
@@ -572,6 +1009,13 @@ export class OrchestrationRuntimeEngine {
         runtimeMode: "live",
         agentDialect,
         effort: input.effort ?? "high",
+        priority: effectivePriority,
+        ...(effectiveMountedAssetIds
+          ? { mountedAssetIds: effectiveMountedAssetIds }
+          : {}),
+        ...(effectiveReworkAttempt !== undefined
+          ? { reworkAttempt: effectiveReworkAttempt }
+          : {}),
         worktreeLease: lease,
         status: "working",
         liveness: "verified_alive",
@@ -589,19 +1033,32 @@ export class OrchestrationRuntimeEngine {
       run.runtimeMode = "live";
       run.updatedAt = now;
 
-      const prompt = [
+      const promptLines = [
         `[Run ${run.runId} | Task ${task.taskId} | Dispatch ${dispatchId}]`,
         `Title: ${task.title}`,
         `Target: ${task.spec.target}`,
         `Deliverable: ${task.spec.deliverable}`,
         `Constraints: ${task.spec.constraints.join("; ")}`,
         `Required Evidence: ${task.spec.requiredEvidence.join(", ")}`,
-      ].join("\n");
+      ];
+      if (extraPromptContext) {
+        promptLines.push("", extraPromptContext);
+      }
+      const prompt = promptLines.join("\n");
 
       const gateCommand =
         input.gateCommand ||
+        task.spec.gateCommand ||
         task.spec.requiredEvidence[0] ||
         "pnpm typecheck && pnpm build";
+
+      const mountedAssets =
+        effectiveMountedAssetIds && this.assetsStore
+          ? await this.assetsStore.resolveMountedAssets(
+              run.tenantId ?? DEFAULT_TENANT_ID,
+              effectiveMountedAssetIds,
+            )
+          : undefined;
 
       this.recordMail({
         runId: run.runId,
@@ -610,8 +1067,13 @@ export class OrchestrationRuntimeEngine {
         from: "coordinator",
         to: `dispatch:${dispatchId}`,
         type: "handoff",
-        subject: `Dispatch ${task.title} -> ${targetNodeId}`,
-        body: `Node: ${targetNodeId}\nWorktree: ${lease.worktreePath}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}`,
+        subject:
+          effectiveReworkAttempt !== undefined
+            ? `Rework #${effectiveReworkAttempt}: ${task.title} -> ${targetNodeId}`
+            : `Dispatch ${task.title} -> ${targetNodeId}`,
+        body: `Node: ${targetNodeId}\nPriority: ${effectivePriority}\nWorktree: ${lease.worktreePath}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
+          extraPromptContext ? `\n\n${extraPromptContext}` : ""
+        }`,
         wakesRecipient: true,
       });
 
@@ -642,6 +1104,8 @@ export class OrchestrationRuntimeEngine {
             ...(input.command ? { command: input.command } : {}),
             gateCommand,
             effort: dispatch.effort,
+            priority: effectivePriority,
+            ...(mountedAssets ? { mountedAssets } : {}),
             sandboxPolicy,
           },
         );
@@ -652,6 +1116,7 @@ export class OrchestrationRuntimeEngine {
         }
         await this.persistRun(run.runId);
       } catch (err) {
+        this.nodeBridge.releaseSlot(targetNodeId, dispatchId);
         if (mode !== "current") {
           await this.nodeBridge
             .request(targetNodeId, "worktree.cleanup", {
@@ -721,6 +1186,13 @@ export class OrchestrationRuntimeEngine {
       runtimeMode,
       agentDialect,
       effort: input.effort ?? "high",
+      priority: effectivePriority,
+      ...(effectiveMountedAssetIds
+        ? { mountedAssetIds: effectiveMountedAssetIds }
+        : {}),
+      ...(effectiveReworkAttempt !== undefined
+        ? { reworkAttempt: effectiveReworkAttempt }
+        : {}),
       worktreeLease: lease,
       status: "working",
       liveness: "verified_alive",
@@ -739,7 +1211,9 @@ export class OrchestrationRuntimeEngine {
           workspaceId: run.workspaceId,
           assistantId: dispatch.assistantId,
           taskId: task.taskId,
-          prompt: `[Task ${task.taskId} | Dispatch ${dispatchId}]\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}`,
+          prompt: `[Task ${task.taskId} | Dispatch ${dispatchId}]\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}${
+            extraPromptContext ? `\n\n${extraPromptContext}` : ""
+          }`,
         });
       } catch (err) {
         runtimeMode = "simulated";
@@ -765,8 +1239,13 @@ export class OrchestrationRuntimeEngine {
       from: "coordinator",
       to: `dispatch:${dispatchId}`,
       type: "handoff",
-      subject: `Dispatch ${task.title}`,
-      body: `Mode: ${runtimeMode}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}`,
+      subject:
+        effectiveReworkAttempt !== undefined
+          ? `Rework #${effectiveReworkAttempt}: ${task.title}`
+          : `Dispatch ${task.title}`,
+      body: `Mode: ${runtimeMode}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
+        extraPromptContext ? `\n\n${extraPromptContext}` : ""
+      }`,
       wakesRecipient: true,
     });
 
@@ -786,8 +1265,8 @@ export class OrchestrationRuntimeEngine {
   }
 
   /**
-   * Handles asynchronous events (`dispatch.log`, `dispatch.needs_you`, `dispatch.completed`, `dispatch.failed`)
-   * emitted by a host connected over `/ws/node-bridge`.
+   * Handles asynchronous events (`dispatch.log`, `dispatch.needs_you`, `dispatch.completed`,
+   * `dispatch.failed`, `node.preempted`) emitted by a host connected over `/ws/node-bridge`.
    */
   async handleNodeEvent(nodeId: string, frame: NodeEventFrame): Promise<void> {
     switch (frame.event) {
@@ -843,6 +1322,7 @@ export class OrchestrationRuntimeEngine {
           changedFiles: data.changedFiles,
           gateCommand: data.gateCommand,
           gatePassed: Boolean(data.gatePassed && data.exitCode === 0),
+          exitCode: data.exitCode,
           backgroundVerification: `sandbox=${data.sandboxBackend} exitCode=${data.exitCode}`,
           summary: data.summary,
           memoryRuleExtracted: data.memoryRuleExtracted,
@@ -854,11 +1334,27 @@ export class OrchestrationRuntimeEngine {
         const data = frame.data;
         const dispatch = this.dispatches.get(data.dispatchId);
         if (!dispatch) return;
-        const stopReason: "policy_blocked" | "exited" =
-          data.reason === "sandbox_blocked" ? "policy_blocked" : "exited";
-        const detail = `[${data.reason}] ${data.detail}${
-          data.exitCode !== undefined ? ` (exitCode=${data.exitCode})` : ""
-        }${data.sandboxBackend ? ` [sandbox=${data.sandboxBackend}]` : ""}`;
+        if (dispatch.nodeId) {
+          this.nodeBridge?.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
+        }
+
+        if (data.reason === "preempted") {
+          await this.handleNodePreempted(nodeId, {
+            nodeId,
+            dispatchId: data.dispatchId,
+            runId: data.runId,
+            taskId: data.taskId,
+            reason: "user_activity_detected",
+            hidIdleSec: 0,
+            ts: Date.now(),
+          });
+          return;
+        }
+
+        const isPolicyOrNonRetryable =
+          data.reason === "sandbox_blocked" ||
+          data.reason === "worktree_error" ||
+          data.reason === "cancelled";
 
         if (
           !dispatch.keepOpen &&
@@ -868,6 +1364,35 @@ export class OrchestrationRuntimeEngine {
           await this.tryCleanupNodeWorktree(dispatch, "abandoned_cleaned", true);
         }
 
+        const task = this.tasks.get(dispatch.taskId);
+        const run = this.runs.get(dispatch.runId);
+        const currentRework = task?.reworkCount ?? 0;
+        const maxRework =
+          task?.maxReworkAttempts ??
+          run?.maxReworkAttempts ??
+          DEFAULT_MAX_REWORK_ATTEMPTS;
+
+        if (!isPolicyOrNonRetryable && task && run && currentRework < maxRework) {
+          await this.triggerAutoRework({
+            run,
+            task,
+            failedDispatch: dispatch,
+            gateCommand:
+              task.spec.gateCommand ||
+              task.spec.requiredEvidence[0] ||
+              "pnpm typecheck && pnpm build",
+            exitCode: data.exitCode ?? 1,
+            summary: `[${data.reason}] ${data.detail}`,
+          });
+          return;
+        }
+
+        const stopReason: "policy_blocked" | "exited" =
+          data.reason === "sandbox_blocked" ? "policy_blocked" : "exited";
+        const detail = `[${data.reason}] ${data.detail}${
+          data.exitCode !== undefined ? ` (exitCode=${data.exitCode})` : ""
+        }${data.sandboxBackend ? ` [sandbox=${data.sandboxBackend}]` : ""}`;
+
         await this.escalateDispatch({
           dispatchId: data.dispatchId,
           stopReason,
@@ -875,7 +1400,103 @@ export class OrchestrationRuntimeEngine {
         });
         return;
       }
+
+      case "node.preempted": {
+        await this.handleNodePreempted(nodeId, frame.data);
+        return;
+      }
     }
+  }
+
+  /**
+   * Handles workstation user-return preemption (`node.preempted`):
+   * Marks the preempted dispatch `preempted`, releases its slot, resets the task back to `ready`
+   * with mailbox audit trail, and triggers an immediate reschedule onto another `idle_ready` node.
+   */
+  async handleNodePreempted(
+    nodeId: string,
+    data: NodePreemptedEventData,
+  ): Promise<PersistedRunSnapshot | undefined> {
+    const dispatch = this.dispatches.get(data.dispatchId);
+    if (!dispatch) return undefined;
+    const task = this.tasks.get(dispatch.taskId);
+    const run = this.runs.get(dispatch.runId);
+    if (!task || !run) return undefined;
+
+    const effectiveNodeId = data.nodeId || dispatch.nodeId || nodeId;
+    const now = data.ts || Date.now();
+
+    this.nodeBridge?.releaseSlot(effectiveNodeId, dispatch.dispatchId);
+
+    dispatch.status = "preempted" as WorkerDispatchStatus;
+    dispatch.liveness = "confirmed_exited";
+    dispatch.holdMailId = undefined;
+    dispatch.holdExpiresAt = undefined;
+    if (dispatch.worktreeLease.mode !== "current") {
+      dispatch.worktreeLease.status = "abandoned_cleaned";
+      dispatch.worktreeLease.cleanedAt = now;
+    }
+    dispatch.lastOutputSnippet = `Preempted on ${effectiveNodeId} (${data.reason}, hidIdleSec=${data.hidIdleSec}s); re-queued to ready`;
+    dispatch.updatedAt = now;
+
+    const nextRequeue = (task.requeueCount ?? 0) + 1;
+    task.status = "ready";
+    task.activeDispatchId = undefined;
+    task.requeueCount = nextRequeue;
+    task.autoSchedule = true;
+    task.updatedAt = now;
+
+    this.recordMail({
+      runId: run.runId,
+      taskId: task.taskId,
+      dispatchId: dispatch.dispatchId,
+      from: `node:${effectiveNodeId}`,
+      to: "coordinator",
+      type: "status",
+      subject: `Preempted on ${effectiveNodeId} (${data.reason}): ${task.title}`,
+      body: `Node ${effectiveNodeId} yielded background execution (reason=${data.reason}, hidIdleSec=${data.hidIdleSec}s). Dispatch ${dispatch.dispatchId} marked preempted; task ${task.taskId} reset to ready (requeueCount=${nextRequeue}).`,
+      wakesRecipient: false,
+      createdAt: now,
+    });
+
+    this.recomputeDagAndRunStatus(run.runId);
+    await this.persistRun(run.runId);
+
+    realtimeEvents.broadcastTo(
+      "orchestration.preempted" as RealtimeEventType,
+      {
+        runId: run.runId,
+        taskId: task.taskId,
+        dispatchId: dispatch.dispatchId,
+        nodeId: effectiveNodeId,
+        hidIdleSec: data.hidIdleSec,
+        requeueCount: nextRequeue,
+        reason: data.reason,
+      },
+      run.tenantId,
+    );
+
+    this.broadcastUpdate(
+      "orchestration.updated",
+      {
+        runId: run.runId,
+        reason: "task_preempted",
+        nodeId: effectiveNodeId,
+        taskId: task.taskId,
+        dispatchId: dispatch.dispatchId,
+        requeueCount: nextRequeue,
+        snapshot: this.getPersistedRunSnapshot(run.runId),
+      },
+      run.tenantId,
+    );
+
+    await this.scheduler.tick({
+      runId: run.runId,
+      trigger: "preempted",
+      excludeNodeIds: [effectiveNodeId],
+    });
+
+    return this.getPersistedRunSnapshot(run.runId);
   }
 
   /**
@@ -1018,7 +1639,7 @@ export class OrchestrationRuntimeEngine {
       );
     }
 
-    // Closed-worker follow-up reopen (Orca follow-up Task semantics)
+    // Closed-worker follow-up reopen (stateful follow-up task semantics)
     if (
       dispatch &&
       dispatch.status === "closed" &&
@@ -1199,9 +1820,157 @@ export class OrchestrationRuntimeEngine {
     return { mail: replyMail, snapshot };
   }
 
+  private async triggerAutoRework(params: {
+    run: PersistedOrchestrationRun;
+    task: OrchestrationTask;
+    failedDispatch: PersistedWorkerDispatch;
+    gateCommand: string;
+    exitCode: number;
+    summary: string;
+    openBlockers?: string[];
+  }): Promise<PersistedRunSnapshot> {
+    const { run, task, failedDispatch } = params;
+    const now = Date.now();
+    const currentRework = task.reworkCount ?? 0;
+    const maxRework =
+      task.maxReworkAttempts ??
+      run.maxReworkAttempts ??
+      DEFAULT_MAX_REWORK_ATTEMPTS;
+    const nextRework = currentRework + 1;
+
+    failedDispatch.status = "exited";
+    failedDispatch.liveness = "confirmed_exited";
+    failedDispatch.lastOutputSnippet = `Auto-QA rework #${nextRework}/${maxRework} triggered (${params.gateCommand} exitCode=${params.exitCode})`;
+    failedDispatch.updatedAt = now;
+
+    task.reworkCount = nextRework;
+    run.reworkCount = (run.reworkCount ?? 0) + 1;
+    task.updatedAt = now;
+    run.updatedAt = now;
+
+    const reworkContext = [
+      `[AUTO-QA REWORK ATTEMPT ${nextRework}/${maxRework}]`,
+      `Previous Dispatch: ${failedDispatch.dispatchId}`,
+      `Failed Gate Command: ${params.gateCommand}`,
+      `Exit Code: ${params.exitCode}`,
+      `Failure Summary: ${params.summary}`,
+      ...(params.openBlockers && params.openBlockers.length > 0
+        ? [`Blockers: ${params.openBlockers.join("; ")}`]
+        : []),
+    ].join("\n");
+
+    this.recordMail({
+      runId: run.runId,
+      taskId: task.taskId,
+      dispatchId: failedDispatch.dispatchId,
+      from: `dispatch:${failedDispatch.dispatchId}`,
+      to: "coordinator",
+      type: "escalation",
+      stopReason: "gate_failed",
+      subject: `Auto-QA rework #${nextRework}/${maxRework} triggered: ${task.title}`,
+      body: reworkContext,
+      wakesRecipient: false,
+      createdAt: now,
+    });
+
+    realtimeEvents.broadcastTo(
+      "orchestration.rework_triggered" as RealtimeEventType,
+      {
+        runId: run.runId,
+        taskId: task.taskId,
+        previousDispatchId: failedDispatch.dispatchId,
+        reworkCount: nextRework,
+        maxReworkAttempts: maxRework,
+        gateCommand: params.gateCommand,
+        exitCode: params.exitCode,
+        summary: params.summary,
+        reason: "gate_failed",
+      },
+      run.tenantId,
+    );
+
+    // Prefer the same node if still connected and available; otherwise pick best idle_ready node
+    let targetNodeId: string | undefined;
+    if (
+      failedDispatch.nodeId &&
+      this.nodeBridge?.isConnected(failedDispatch.nodeId)
+    ) {
+      const sameNode = this.nodeBridge.getNode(failedDispatch.nodeId);
+      if (
+        sameNode &&
+        sameNode.status !== "offline" &&
+        sameNode.status !== "draining" &&
+        sameNode.activeSlots < sameNode.maxSlots &&
+        (sameNode.availability === "idle_ready" ||
+          sameNode.availability === undefined ||
+          (failedDispatch.priority ?? task.priority) === "urgent")
+      ) {
+        targetNodeId = sameNode.nodeId;
+      }
+    }
+
+    if (!targetNodeId && this.nodeBridge) {
+      const best = pickBestNode(
+        task,
+        this.nodeBridge.listOnlineNodes({ tenantId: run.tenantId }),
+        { repoRoot: failedDispatch.repoRoot || run.repository },
+      );
+      targetNodeId = best?.nodeId;
+    }
+
+    task.status = "ready";
+    task.activeDispatchId = undefined;
+
+    if (targetNodeId || failedDispatch.runtimeMode === "simulated") {
+      await this.persistRun(run.runId);
+      await this.startDispatch({
+        runId: run.runId,
+        taskId: task.taskId,
+        nodeId: targetNodeId,
+        repoRoot: failedDispatch.repoRoot,
+        gateCommand: params.gateCommand,
+        assistantId: failedDispatch.assistantId,
+        agentDialect: failedDispatch.agentDialect,
+        effort: failedDispatch.effort,
+        priority: failedDispatch.priority ?? task.priority,
+        mountedAssetIds:
+          failedDispatch.mountedAssetIds ??
+          task.mountedAssetIds ??
+          run.mountedAssetIds,
+        worktreeMode: failedDispatch.worktreeLease.mode,
+        hostPlacement: failedDispatch.worktreeLease.hostPlacement,
+        keepOpen: failedDispatch.keepOpen,
+        allowSimulated: failedDispatch.runtimeMode === "simulated",
+        promptContext: reworkContext,
+        reworkAttempt: nextRework,
+      });
+    } else {
+      this.pendingReworkPrompts.set(task.taskId, reworkContext);
+      task.autoSchedule = true;
+      this.recomputeDagAndRunStatus(run.runId);
+      await this.persistRun(run.runId);
+    }
+
+    const snapshot = this.getPersistedRunSnapshot(run.runId)!;
+    this.broadcastUpdate(
+      "orchestration.updated",
+      {
+        runId: run.runId,
+        reason: "rework_triggered",
+        taskId: task.taskId,
+        previousDispatchId: failedDispatch.dispatchId,
+        reworkCount: nextRework,
+        maxReworkAttempts: maxRework,
+        snapshot,
+      },
+      run.tenantId,
+    );
+    return snapshot;
+  }
+
   /**
    * Settle a dispatch (`worker_done`) with a VerificationReceipt.
-   * Enforces Orca's hard completion rule: never mark a reported gate failure completed!
+   * Enforces AIFutureCity's hard completion rule: never mark a reported gate failure settled!
    */
   async completeDispatch(input: {
     dispatchId: string;
@@ -1209,6 +1978,7 @@ export class OrchestrationRuntimeEngine {
     changedFiles?: string[];
     gateCommand: string;
     gatePassed: boolean;
+    exitCode?: number;
     backgroundVerification?: string;
     openBlockers?: string[];
     summary: string;
@@ -1220,7 +1990,17 @@ export class OrchestrationRuntimeEngine {
     const run = this.runs.get(dispatch.runId);
     if (!task || !run) throw new Error(`Orphan dispatch: ${input.dispatchId}`);
 
+    if (dispatch.nodeId) {
+      this.nodeBridge?.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
+    }
+
     const now = Date.now();
+    const currentRework = task.reworkCount ?? 0;
+    const maxRework =
+      task.maxReworkAttempts ??
+      run.maxReworkAttempts ??
+      DEFAULT_MAX_REWORK_ATTEMPTS;
+
     const receipt: VerificationReceipt = {
       commitSha: input.commitSha,
       changedFiles: input.changedFiles ?? [],
@@ -1230,22 +2010,41 @@ export class OrchestrationRuntimeEngine {
       openBlockers: input.openBlockers ?? [],
       summary: input.summary,
       memoryRuleExtracted: input.memoryRuleExtracted,
+      reworkAttempt: currentRework,
       verifiedAt: now,
     };
     task.receipt = receipt;
     task.updatedAt = now;
 
-    let wakeupMail: OrchestrationMail;
-    let wakeupNeedsYou: NeedsYouItem | undefined;
-
+    // 1. Gate Failure -> Auto-QA Rework Loop or NeedsYou escalation
     if (!input.gatePassed) {
-      task.status = "failed";
+      if (
+        !dispatch.keepOpen &&
+        dispatch.worktreeLease.mode !== "current" &&
+        dispatch.worktreeLease.status === "active"
+      ) {
+        await this.tryCleanupNodeWorktree(dispatch, "abandoned_cleaned", true);
+      }
+
+      if (currentRework < maxRework) {
+        return this.triggerAutoRework({
+          run,
+          task,
+          failedDispatch: dispatch,
+          gateCommand: input.gateCommand,
+          exitCode: input.exitCode ?? 1,
+          summary: input.summary,
+          openBlockers: receipt.openBlockers,
+        });
+      }
+
+      task.status = "needs_you";
       dispatch.status = "exited";
       dispatch.liveness = "confirmed_exited";
       dispatch.updatedAt = now;
-      dispatch.lastOutputSnippet = `Gate failed (${input.gateCommand})`;
+      dispatch.lastOutputSnippet = `Gate failed (${input.gateCommand}) after ${currentRework}/${maxRework} rework attempts`;
 
-      wakeupMail = this.recordMail({
+      const wakeupMail = this.recordMail({
         runId: run.runId,
         taskId: task.taskId,
         dispatchId: dispatch.dispatchId,
@@ -1253,105 +2052,279 @@ export class OrchestrationRuntimeEngine {
         to: "coordinator",
         type: "escalation",
         stopReason: "gate_failed",
-        subject: `Gate check failed: ${task.title}`,
-        body: `Command: ${input.gateCommand}\nSummary: ${input.summary}\nBlockers: ${
+        subject:
+          maxRework > 0
+            ? `Auto-QA rework exhausted (${currentRework}/${maxRework}): ${task.title}`
+            : `Gate check failed: ${task.title}`,
+        body: `Command: ${input.gateCommand}\nExit Code: ${input.exitCode ?? 1}\nSummary: ${input.summary}\nBlockers: ${
           receipt.openBlockers.join("; ") || "Gate returned non-zero exit"
         }`,
         wakesRecipient: true,
       });
 
+      const nyReason: NeedsYouReason =
+        maxRework > 0 ? "rework_exhausted" : "gate_failed";
       const ny: NeedsYouItem = {
         itemId: `ny-${randomUUID().slice(0, 8)}`,
         runId: run.runId,
         taskId: task.taskId,
         dispatchId: dispatch.dispatchId,
         mailId: wakeupMail.mailId,
-        reason: "gate_failed",
-        title: `Gate blocked completion: ${task.title}`,
-        question: `Verification gate "${input.gateCommand}" failed. Steering reply or retry required before settling.`,
+        reason: nyReason,
+        title:
+          maxRework > 0
+            ? `Rework Exhausted (${currentRework}/${maxRework}): ${task.title}`
+            : `Gate blocked completion: ${task.title}`,
+        question: `Verification gate "${input.gateCommand}" failed (${input.summary}). Human steering reply or manual retry required.`,
         retryAllowed: true,
         status: "open",
         createdAt: now,
       };
       this.needsYou.set(ny.itemId, ny);
-      wakeupNeedsYou = ny;
-    } else {
-      task.status = "settled";
-      dispatch.status = "closed";
-      dispatch.liveness = "confirmed_exited";
-      dispatch.holdMailId = undefined;
-      dispatch.holdExpiresAt = undefined;
-      dispatch.updatedAt = now;
 
-      if (!dispatch.keepOpen && dispatch.worktreeLease.mode !== "current") {
-        await this.tryCleanupNodeWorktree(dispatch, "merged_cleaned", false);
-        // Ensure non-node dispatches also mark lease cleaned
-        if (dispatch.worktreeLease.status === "active") {
-          dispatch.worktreeLease.status = "merged_cleaned";
-          dispatch.worktreeLease.cleanedAt = now;
-        }
-      }
+      this.recomputeDagAndRunStatus(run.runId);
+      await this.persistRun(run.runId);
+      const snapshot = this.getPersistedRunSnapshot(run.runId)!;
+      this.broadcastUpdate(
+        "orchestration.wakeup",
+        {
+          runId: run.runId,
+          dispatchId: dispatch.dispatchId,
+          mail: wakeupMail,
+          needsYou: ny,
+          snapshot,
+        },
+        run.tenantId,
+      );
+      this.broadcastUpdate(
+        "orchestration.updated",
+        {
+          runId: run.runId,
+          reason: nyReason,
+          taskId: task.taskId,
+          snapshot,
+        },
+        run.tenantId,
+      );
+      return snapshot;
+    }
 
-      dispatch.lastOutputSnippet = `Settled (${input.commitSha}) · ${input.gateCommand} passed`;
+    // 2. Gate Passed -> Optional Auto-Merge (`worktree.merge` + `worktree.cleanup`)
+    const shouldAutoMerge = Boolean(task.autoMerge ?? run.autoMerge);
+    if (
+      shouldAutoMerge &&
+      dispatch.worktreeLease.mode !== "current" &&
+      dispatch.nodeId &&
+      this.nodeBridge?.isConnected(dispatch.nodeId)
+    ) {
+      const repoRoot = dispatch.repoRoot || run.repository;
+      let merged = false;
+      let mergeCommitSha: string | undefined;
+      let conflictFiles: string[] = [];
+      let mergeErrorDetail: string | undefined;
 
-      for (const item of this.needsYou.values()) {
-        if (item.dispatchId === dispatch.dispatchId && item.status === "open") {
-          item.status = "resolved";
-          item.resolution = `Settled at ${input.commitSha}`;
-          item.resolvedAt = now;
-        }
-      }
-
-      wakeupMail = this.recordMail({
-        runId: run.runId,
-        taskId: task.taskId,
-        dispatchId: dispatch.dispatchId,
-        from: `dispatch:${dispatch.dispatchId}`,
-        to: "coordinator",
-        type: "worker_done",
-        subject: `Settled: ${task.title} (${input.commitSha})`,
-        body: `${input.summary}\nGate: ${input.gateCommand} (PASS)\nWorktree: ${
-          dispatch.worktreeLease.status === "merged_cleaned"
-            ? `${dispatch.worktreeLease.branchName} merged & cleaned (0 residue)`
-            : dispatch.worktreeLease.branchName
-        }`,
-        wakesRecipient: true,
-      });
-
-      if (
-        this.assistantConfig &&
-        (input.memoryRuleExtracted || input.summary)
-      ) {
-        this.assistantConfig.appendMemoryEntry(
-          dispatch.assistantId,
-          dispatch.assistantId,
+      try {
+        const mergeRes = await this.nodeBridge.request(
+          dispatch.nodeId,
+          "worktree.merge",
           {
-            id: `mem-${randomUUID().slice(0, 8)}`,
-            runId: run.runId,
-            summary: input.summary,
-            ruleExtracted: input.memoryRuleExtracted,
-            commitSha: input.commitSha,
-            createdAt: now,
+            repoRoot,
+            worktreePath: dispatch.worktreeLease.worktreePath,
+            branchName: dispatch.worktreeLease.branchName,
+            baseRef: dispatch.worktreeLease.baseRef || run.baseBranch,
+            strategy: "ff-only",
+            commitMessage: `merge(${task.taskId}): ${task.title}`,
           },
         );
-        await this.persistAssistantsData?.();
+        merged = Boolean(mergeRes.merged);
+        mergeCommitSha = mergeRes.mergeCommitSha;
+        conflictFiles = mergeRes.conflictFiles ?? [];
+      } catch (err) {
+        merged = false;
+        mergeErrorDetail = err instanceof Error ? err.message : String(err);
       }
+
+      if (!merged) {
+        receipt.merged = false;
+        const conflictSummary =
+          conflictFiles.length > 0
+            ? conflictFiles.join(", ")
+            : (mergeErrorDetail ?? "merge conflict");
+        receipt.openBlockers = [
+          ...receipt.openBlockers,
+          `Auto-merge conflict: ${conflictSummary}`,
+        ];
+
+        task.status = "needs_you";
+        dispatch.status = "exited";
+        dispatch.liveness = "confirmed_exited";
+        dispatch.lastOutputSnippet = `Auto-merge conflict (${conflictSummary}); worktree preserved`;
+        dispatch.updatedAt = Date.now();
+
+        const conflictMail = this.recordMail({
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          from: `dispatch:${dispatch.dispatchId}`,
+          to: "coordinator",
+          type: "escalation",
+          subject: `Auto-merge conflict: ${task.title}`,
+          body: `Branch ${dispatch.worktreeLease.branchName} -> ${run.baseBranch} could not be merged automatically.\nConflicting files: ${conflictSummary}\nWorktree preserved at: ${dispatch.worktreeLease.worktreePath}`,
+          wakesRecipient: true,
+        });
+
+        const conflictNy: NeedsYouItem = {
+          itemId: `ny-${randomUUID().slice(0, 8)}`,
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          mailId: conflictMail.mailId,
+          reason: "merge_conflict",
+          title: `Auto-merge conflict: ${task.title}`,
+          question: `Gate passed at ${input.commitSha}, but merging ${dispatch.worktreeLease.branchName} into ${run.baseBranch} hit conflicts in [${conflictSummary}]. Worktree is preserved at ${dispatch.worktreeLease.worktreePath} for manual resolution.`,
+          retryAllowed: true,
+          status: "open",
+          createdAt: Date.now(),
+        };
+        this.needsYou.set(conflictNy.itemId, conflictNy);
+
+        this.recomputeDagAndRunStatus(run.runId);
+        await this.persistRun(run.runId);
+        const snapshot = this.getPersistedRunSnapshot(run.runId)!;
+        this.broadcastUpdate(
+          "orchestration.wakeup",
+          {
+            runId: run.runId,
+            dispatchId: dispatch.dispatchId,
+            mail: conflictMail,
+            needsYou: conflictNy,
+            snapshot,
+          },
+          run.tenantId,
+        );
+        this.broadcastUpdate(
+          "orchestration.updated",
+          {
+            runId: run.runId,
+            reason: "merge_conflict",
+            taskId: task.taskId,
+            conflictFiles,
+            snapshot,
+          },
+          run.tenantId,
+        );
+        return snapshot;
+      }
+
+      receipt.merged = true;
+      receipt.mergeCommitSha = mergeCommitSha || input.commitSha;
+    }
+
+    // 3. Finalize Settlement & Zero-Residue Worktree Cleanup
+    task.status = "settled";
+    dispatch.status = "closed";
+    dispatch.liveness = "confirmed_exited";
+    dispatch.holdMailId = undefined;
+    dispatch.holdExpiresAt = undefined;
+    dispatch.updatedAt = now;
+
+    if (!dispatch.keepOpen && dispatch.worktreeLease.mode !== "current") {
+      await this.tryCleanupNodeWorktree(dispatch, "merged_cleaned", false);
+      if (dispatch.worktreeLease.status === "active") {
+        dispatch.worktreeLease.status = "merged_cleaned";
+        dispatch.worktreeLease.cleanedAt = now;
+      }
+    }
+
+    dispatch.lastOutputSnippet = receipt.merged
+      ? `Settled & merged (${receipt.mergeCommitSha}) · ${input.gateCommand} passed`
+      : `Settled (${input.commitSha}) · ${input.gateCommand} passed`;
+
+    for (const item of this.needsYou.values()) {
+      if (
+        (item.dispatchId === dispatch.dispatchId ||
+          item.taskId === task.taskId) &&
+        item.status === "open"
+      ) {
+        item.status = "resolved";
+        item.resolution = `Settled at ${receipt.mergeCommitSha ?? input.commitSha}`;
+        item.resolvedAt = now;
+      }
+    }
+
+    const wakeupMail = this.recordMail({
+      runId: run.runId,
+      taskId: task.taskId,
+      dispatchId: dispatch.dispatchId,
+      from: `dispatch:${dispatch.dispatchId}`,
+      to: "coordinator",
+      type: "worker_done",
+      subject: `Settled: ${task.title} (${receipt.mergeCommitSha ?? input.commitSha})`,
+      body: `${input.summary}\nGate: ${input.gateCommand} (PASS)${
+        receipt.merged ? `\nAuto-Merge SHA: ${receipt.mergeCommitSha}` : ""
+      }\nWorktree: ${
+        dispatch.worktreeLease.status === "merged_cleaned"
+          ? `${dispatch.worktreeLease.branchName} merged & cleaned (0 residue)`
+          : dispatch.worktreeLease.branchName
+      }`,
+      wakesRecipient: true,
+    });
+
+    if (
+      this.assistantConfig &&
+      (input.memoryRuleExtracted || input.summary)
+    ) {
+      this.assistantConfig.appendMemoryEntry(
+        dispatch.assistantId,
+        dispatch.assistantId,
+        {
+          id: `mem-${randomUUID().slice(0, 8)}`,
+          runId: run.runId,
+          summary: input.summary,
+          ruleExtracted: input.memoryRuleExtracted,
+          commitSha: receipt.mergeCommitSha ?? input.commitSha,
+          createdAt: now,
+        },
+      );
+      await this.persistAssistantsData?.();
     }
 
     this.recomputeDagAndRunStatus(run.runId);
     await this.persistRun(run.runId);
-    const snapshot = this.getPersistedRunSnapshot(run.runId)!;
+    let snapshot = this.getPersistedRunSnapshot(run.runId)!;
     this.broadcastUpdate(
       "orchestration.wakeup",
       {
         runId: run.runId,
         dispatchId: dispatch.dispatchId,
         mail: wakeupMail,
-        ...(wakeupNeedsYou ? { needsYou: wakeupNeedsYou } : {}),
         snapshot,
       },
       run.tenantId,
     );
+    this.broadcastUpdate(
+      "orchestration.updated",
+      {
+        runId: run.runId,
+        reason: "task_settled",
+        taskId: task.taskId,
+        snapshot,
+      },
+      run.tenantId,
+    );
+
+    const hasNewlyUnlockedAutoTasks = snapshot.tasks.some(
+      (t) =>
+        t.status === "ready" && Boolean(t.autoSchedule ?? run.autoSchedule),
+    );
+    if (hasNewlyUnlockedAutoTasks) {
+      await this.scheduler.tick({
+        runId: run.runId,
+        trigger: "dag_unlocked",
+      });
+      snapshot = this.getPersistedRunSnapshot(run.runId)!;
+    }
+
     return snapshot;
   }
 
@@ -1368,6 +2341,10 @@ export class OrchestrationRuntimeEngine {
     const task = this.tasks.get(dispatch.taskId);
     const run = this.runs.get(dispatch.runId);
     if (!task) throw new Error(`Task not found: ${dispatch.taskId}`);
+
+    if (dispatch.nodeId) {
+      this.nodeBridge?.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
+    }
 
     const now = Date.now();
     const isLost = input.stopReason === "lost";
@@ -1493,6 +2470,8 @@ export class OrchestrationRuntimeEngine {
       assistantId: prev.assistantId,
       agentDialect: prev.agentDialect,
       effort: prev.effort,
+      priority: prev.priority,
+      mountedAssetIds: prev.mountedAssetIds,
       worktreeMode: prev.worktreeLease.mode,
       hostPlacement: prev.worktreeLease.hostPlacement,
       keepOpen: prev.keepOpen,
@@ -1567,7 +2546,7 @@ export class OrchestrationRuntimeEngine {
 
   private seedShowcaseRun(): void {
     const baseTs = Date.now() - 8 * 60 * 1000;
-    const runId = "run-orca-core-01";
+    const runId = "run-aifc-core-01";
     this.runs.set(runId, {
       runId,
       tenantId: DEFAULT_TENANT_ID,
@@ -1578,12 +2557,16 @@ export class OrchestrationRuntimeEngine {
       baseBranch: "origin/main",
       status: "needs_you",
       runtimeMode: "simulated",
+      reworkCount: 0,
+      maxReworkAttempts: 2,
+      autoMerge: false,
+      autoSchedule: false,
       createdAt: baseTs,
       updatedAt: baseTs + 6 * 60 * 1000,
     });
 
     const t1: OrchestrationTask = {
-      taskId: "task-orca-1",
+      taskId: "task-aifc-1",
       runId,
       title: "锁定 packages/protocol 编排状态机与信箱帧契约",
       dependsOn: [],
@@ -1591,6 +2574,12 @@ export class OrchestrationRuntimeEngine {
       worktreeMode: "current",
       status: "settled",
       activeDispatchId: "disp-proto-01",
+      reworkCount: 0,
+      maxReworkAttempts: 2,
+      autoMerge: false,
+      autoSchedule: false,
+      requeueCount: 0,
+      priority: "normal",
       spec: {
         target: "packages/protocol/src/orchestration.ts",
         constraints: ["保持既有 RpcFrame 100% 向后兼容"],
@@ -1620,14 +2609,20 @@ export class OrchestrationRuntimeEngine {
     };
 
     const t2: OrchestrationTask = {
-      taskId: "task-orca-2",
+      taskId: "task-aifc-2",
       runId,
       title: "独立子工作树实现网关编排引擎与 sync-cli MEMORY.md 蒸馏",
-      dependsOn: ["task-orca-1"],
+      dependsOn: ["task-aifc-1"],
       preferredDialect: "claude-code",
       worktreeMode: "new-child",
       status: "needs_you",
       activeDispatchId: "disp-gw-02",
+      reworkCount: 0,
+      maxReworkAttempts: 2,
+      autoMerge: false,
+      autoSchedule: false,
+      requeueCount: 0,
+      priority: "normal",
       spec: {
         target:
           "backend/gateway/src/collaboration/orchestrator.ts & client/sync-cli",
@@ -1645,17 +2640,23 @@ export class OrchestrationRuntimeEngine {
     };
 
     const t3: OrchestrationTask = {
-      taskId: "task-orca-3",
+      taskId: "task-aifc-3",
       runId,
       title: "后台非抢占 CDP 渲染校验与门户实时信箱联调签核",
-      dependsOn: ["task-orca-2"],
+      dependsOn: ["task-aifc-2"],
       preferredDialect: "deepseek-harness",
       worktreeMode: "new-top-level",
       status: "pending",
+      reworkCount: 0,
+      maxReworkAttempts: 2,
+      autoMerge: false,
+      autoSchedule: false,
+      requeueCount: 0,
+      priority: "idle",
       spec: {
         target: "Aifuturecity Workspace 编排控制台与 :3001 网关在线实测",
         constraints: [
-          "ORCA_BACKGROUND_LAUNCH=1 隐藏渲染器截图，严禁抢占桌面焦点",
+          "AIFC_BACKGROUND_LAUNCH=1 隐藏渲染器截图，严禁抢占桌面焦点",
           "门禁未通过严禁标记 settled",
         ],
         editablePaths: [
@@ -1688,7 +2689,7 @@ export class OrchestrationRuntimeEngine {
         worktreePath: "/workspace/ai-future-city",
         baseRef: "origin/main",
         hostPlacement: "local",
-        hostLabel: "local-orca-daemon",
+        hostLabel: "local-aifc-daemon",
         status: "merged_cleaned",
         createdAt: baseTs + 10_000,
         cleanedAt: baseTs + 120_000,
@@ -1715,11 +2716,11 @@ export class OrchestrationRuntimeEngine {
       worktreeLease: {
         leaseId: "lease-gw-02",
         mode: "new-child",
-        branchName: "wt/orca-core-01-gateway-engine",
+        branchName: "wt/aifc-core-01-gateway-engine",
         worktreePath: "/tmp/ai-future-city-wt/disp-gw-02",
         baseRef: "origin/main",
         hostPlacement: "local",
-        hostLabel: "local-orca-daemon",
+        hostLabel: "local-aifc-daemon",
         status: "active",
         createdAt: baseTs + 130_000,
       },
