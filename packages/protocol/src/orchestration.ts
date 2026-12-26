@@ -29,7 +29,24 @@ export type HostPlacementTarget = "local" | "paired-server" | "ephemeral-vm";
 export type WorktreeLeaseStatus =
   | "active"
   | "merged_cleaned"
+  | "cleaned_unmerged"
   | "abandoned_cleaned";
+
+export const WORKTREE_LEASE_STATUSES: readonly WorktreeLeaseStatus[] = [
+  "active",
+  "merged_cleaned",
+  "cleaned_unmerged",
+  "abandoned_cleaned",
+] as const;
+
+export function isWorktreeLeaseStatus(
+  value: unknown,
+): value is WorktreeLeaseStatus {
+  return (
+    typeof value === "string" &&
+    (WORKTREE_LEASE_STATUSES as readonly string[]).includes(value)
+  );
+}
 
 export type WorktreeLease = {
   leaseId: string;
@@ -73,6 +90,7 @@ export type VerificationReceipt = {
   merged?: boolean;
   mergeCommitSha?: string;
   reworkAttempt?: number;
+  distilledExperienceId?: string;
   verifiedAt: number;
 };
 
@@ -97,6 +115,12 @@ export type OrchestrationTask = {
   autoSchedule?: boolean;
   /** Per-task enterprise MCP & Skill asset IDs mounted ephemerally into `.aifc-runtime/`. */
   mountedAssetIds?: MountedAssetIds;
+  /** IDs of historical anti-pitfall experiences recalled and injected prior to dispatch. */
+  injectedExperienceIds?: string[];
+  /** ID of the structured experience entry auto-distilled when this task settled. */
+  distilledExperienceId?: string;
+  /** Opt out of automatic pre-dispatch historical experience recall and mount for this task. */
+  disableExperienceInjection?: boolean;
   /** Cumulative re-queue count caused by user-return preemption or node disconnect. */
   requeueCount?: number;
   /** Scheduling priority (`"idle"` yields immediately upon workstation user activity). */
@@ -127,6 +151,12 @@ export type WorkerDispatch = {
   effort: AgentEffortLevel;
   priority?: DispatchPriority;
   mountedAssetIds?: MountedAssetIds;
+  /** IDs of historical anti-pitfall experiences recalled and mounted for this dispatch. */
+  injectedExperienceIds?: string[];
+  /** ID of the structured experience entry auto-distilled upon dispatch completion. */
+  distilledExperienceId?: string;
+  /** Whether automatic pre-dispatch experience injection was disabled for this dispatch. */
+  disableExperienceInjection?: boolean;
   reworkAttempt?: number;
   worktreeLease: WorktreeLease;
   status: WorkerDispatchStatus;
@@ -216,6 +246,7 @@ export type OrchestrationRun = {
   autoMerge?: boolean;
   autoSchedule?: boolean;
   mountedAssetIds?: MountedAssetIds;
+  disableExperienceInjection?: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -238,6 +269,7 @@ export type OrchestrationPlanRequest = {
   autoMerge?: boolean;
   autoSchedule?: boolean;
   mountedAssetIds?: MountedAssetIds;
+  disableExperienceInjection?: boolean;
 };
 
 export type OrchestrationPlanResponse = {

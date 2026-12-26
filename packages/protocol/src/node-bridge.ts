@@ -1,4 +1,5 @@
 import type { MountedDispatchAssets } from "./assets.js";
+import type { MountedExperienceItem } from "./experience.js";
 import type {
   AgentDialectId,
   AgentEffortLevel,
@@ -293,6 +294,11 @@ export interface DispatchExecuteParams {
   effort?: AgentEffortLevel;
   priority?: DispatchPriority;
   mountedAssets?: MountedDispatchAssets;
+  /**
+   * Per-dispatch historical anti-pitfall experiences materialized ephemerally
+   * under `<worktreePath>/.aifc-runtime/EXPERIENCE.md` (`AIFC_EXPERIENCE_PATH`).
+   */
+  mountedExperiences?: MountedExperienceItem[];
   sandboxPolicy: SandboxPolicy;
 }
 

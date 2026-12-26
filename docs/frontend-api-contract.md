@@ -183,6 +183,7 @@ const detail = oc.platformConnected && oc.platformUrl
 | `GET /api/assistants/:id/tasks` | 助手关联任务列表（B9） |
 | `POST /api/assistants/:id/training/sessions` | 创建训练会话（B11） |
 | `GET /api/assistants/:id/training/sessions/:sessionId` | 获取训练会话详情（B11） |
+| `GET /api/assistants/:id/training/experience-cases` | P2 新增：从实战防坑经验库（优先返修收敛案例）自动生成训练场可一键加载演练的真实工程评测题 |
 
 ---
 
@@ -252,7 +253,7 @@ const detail = oc.platformConnected && oc.platformUrl
 
 ## P0 锁定契约：统一鉴权、多租户与 CORS
 
-> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts`、`packages/protocol/src/node-bridge.ts`、`packages/protocol/src/orchestration.ts` 及 `packages/protocol/src/assets.ts`）导出，供 `@aifc/backend-gateway`、AIFutureCity Execution Node（`aifc-bridge` / `aifc-node`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
+> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts`、`packages/protocol/src/node-bridge.ts`、`packages/protocol/src/orchestration.ts`、`packages/protocol/src/assets.ts`、`packages/protocol/src/experience.ts` 及 `packages/protocol/src/metrics.ts`）导出，供 `@aifc/backend-gateway`、AIFutureCity Execution Node（`aifc-bridge` / `aifc-node`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
 
 ### 1. 网关鉴权与 CORS 环境变量
 
@@ -435,7 +436,7 @@ const query = urlObj.searchParams;
 | `method` (`NodeRpcMethod`) | `params` 核心字段 | `result` 返回结构 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `worktree.provision` | `{ dispatchId, repoRoot, baseRef, branchName, mode }` | `{ worktreePath, branchName, headSha }` | 校验 `repoRoot` 在节点白名单内并创建物理 Git Worktree |
-| `dispatch.execute` | `{ dispatchId, runId, taskId, worktreePath, dialect, prompt, command?, gateCommand?, effort?, priority?, mountedAssets?, sandboxPolicy }` | `{ accepted: true, sessionId }` | 在 `SandboxPolicy`（默认禁止读 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`，仅允许写 `[worktreePath, "/tmp"]`，拦截高危命令，超时 `900000ms`）下启动受控子进程，并在 `.aifc-runtime/` 下按单挂载 `mountedAssets` |
+| `dispatch.execute` | `{ dispatchId, runId, taskId, worktreePath, dialect, prompt, command?, gateCommand?, effort?, priority?, mountedAssets?, mountedExperiences?, sandboxPolicy }` | `{ accepted: true, sessionId }` | 在 `SandboxPolicy`（默认禁止读 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`，仅允许写 `[worktreePath, "/tmp"]`，拦截高危命令，超时 `900000ms`）下启动受控子进程，并在 `.aifc-runtime/` 下按单零残留挂载 `mountedAssets` 与 `mountedExperiences`（`EXPERIENCE.md` / `AIFC_EXPERIENCE_PATH`） |
 | `dispatch.cancel` | `{ dispatchId, reason }` | `{ cancelled: boolean }` | 终止指定 Dispatch 的正在运行进程组 |
 | `dispatch.probe` | `{ dispatchId }` | `{ liveness: "verified_alive" \| "confirmed_exited" \| "unverifiable" }` | 存活探测，支撑安全重派防双写 |
 | `worktree.merge` | `{ repoRoot, worktreePath, branchName, baseRef, strategy?: "ff-only" \| "squash", commitMessage? }` | `{ merged: boolean, mergeCommitSha?: string, conflictFiles?: string[] }` | P1 新增：在 `gatePassed === true` 且开启 `autoMerge` 时将任务分支合入 `baseRef`，冲突时返回 `merged: false` 与 `conflictFiles` |
@@ -562,6 +563,7 @@ const query = urlObj.searchParams;
   1. 网关向执行节点调用 `worktree.merge` RPC（默认 `strategy: "ff-only"`，可配置 `"squash"`）。
   2. 若 `result.merged === true`：网关将 `mergeCommitSha` 写入 `task.receipt.mergeCommitSha`（`receipt.merged = true`），随即调用 `worktree.cleanup` 物理清零 Worktree 并将 `worktreeLease.status` 更新为 `"merged_cleaned"`，任务进入 `settled`。
   3. 若 `result.merged === false`（存在 `conflictFiles`）：保留现场 Worktree 供排查，自动创建 `reason: "merge_conflict"` 的 `NeedsYouItem` 通知人工介入。
+  4. **P2 状态语义闭环（`autoMerge !== true`）**：当 `gatePassed === true` 但未开启 `autoMerge` 时，网关自动执行 `worktree.cleanup` 清理工作树后，必须将 `worktreeLease.status` 精确标记为 `"cleaned_unmerged"`（严禁在未合入目标分支的情况下误标为 `"merged_cleaned"`）。
 
 ---
 
@@ -636,12 +638,331 @@ const query = urlObj.searchParams;
 
 ---
 
+## P2 锁定契约：实战经验复利飞轮（`/api/experiences/*`、按单前置注入与训练场回流）
+
+围绕「结项自动蒸馏 → 混合语义检索 → 派单前置装配与零残留挂载 → 反哺助手训练场」构建绿色经验复利闭环，所有协议类型由 `@aifc/protocol` 的 `packages/protocol/src/experience.ts` 统一定义，持久化层支持 SQLite 与 PostgreSQL 双模式同构落盘。
+
+### 1. 完结自动蒸馏与混合语义检索机制
+
+- **自动蒸馏（Auto-Distillation）**：每当编排任务 `gatePassed === true` 结项（尤其是经历过 `reworkCount > 0` 失败返修后收敛的高价值案例，`reworkRecovered: true`），网关自动从任务目标、变更文件、返修错误摘要、`gateCommand` 与 `VerificationReceipt` 中提炼结构化 `ExperienceEntry`（`title`、`rootCause`、`solution`、`pitfalls`、`tags`、`repoPattern`、`dialect`）去重入库，并将生成的经验 ID 回写至 `task.distilledExperienceId`、`dispatch.distilledExperienceId` 与 `receipt.distilledExperienceId`。
+- **混合语义检索（Hybrid BM25 + Subword Hashing Vector）**：网关同构 Store 与 Python `knowledge-service` 均内置零外部容器依赖的词法 BM25 + 稠密子词哈希向量余弦相似度混合检索器，支持按 `query + repo + dialect + tags` 综合 `helpfulScore` 与 `reworkRecovered` 权重精准召回 Top-K 防坑经验，返回相关性 `score` 与可解释 `matchReasons`。
+
+### 2. 实战经验库 HTTP 接口（`/api/experiences/*`）
+
+| 方法与路径 | Query / Body 参数 | 成功响应（200 / 201） | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET /api/experiences` | Query (`ListExperiencesFilter`): `tenantId?, repo?, dialect?, tag?, status? ("active" \| "archived"), reworkOnly? ("true"), search?, limit?, offset?` | `{ "ok": true, "items": ExperienceEntry[], "total": number }` | 分页查询当前租户可见的实战防坑经验条目 |
+| `POST /api/experiences` | Body (`CreateExperienceInput`): `{ repoPattern?, dialect?, title, rootCause, solution, pitfalls?, tags?, sourceRunId?, sourceTaskId?, sourceDispatchId?, commitSha?, reworkRecovered?, helpfulScore?, status? }` | `{ "ok": true, "entry": ExperienceEntry }` | 手动录入或导入结构化实战经验条目 |
+| `POST /api/experiences/distill` | Body (`DistillExperienceInput`): `{ runId?, taskId?, dispatchId?, repoPattern?, dialect?, taskTitle, taskTarget?, summary, changedFiles?, gateCommand?, gatePassed?, commitSha?, reworkCount?, previousFailureSummary?, memoryRuleExtracted?, tags? }` | `{ "ok": true, "entry": ExperienceEntry, "deduplicated"?: boolean }` | 从结项任务回执与返修上下文自动蒸馏结构化防坑经验并去重入库 |
+| `GET /api/experiences/search` | Query (`ExperienceSearchQuery`): `query`（必填）, `repo?, dialect?, tags? (逗号分隔), status?, reworkOnly? ("true"), topK? (默认 5), minScore?, recordHit? ("true")` | `{ "ok": true, "query": "...", "hits": ExperienceSearchHit[] }` | 执行 BM25 + Subword Vector 混合检索，返回 `{ entry, score, matchReasons }` 列表 |
+| `GET /api/experiences/:id` | 无 | `{ "ok": true, "entry": ExperienceEntry }` | 获取单条经验详情（不存在时返回 `404`） |
+| `PATCH /api/experiences/:id` | Body (`UpdateExperienceInput`): `{ repoPattern?, dialect?, title?, rootCause?, solution?, pitfalls?, tags?, helpfulScore?, status? }` | `{ "ok": true, "entry": ExperienceEntry }` | 编辑经验内容、调整 `helpfulScore` 或归档（`status: "archived"`） |
+| `DELETE /api/experiences/:id` | Query: `hard?: "true"` | `{ "ok": true, "id": "<id>" }` | 默认归档为 `"archived"`；`hard=true` 时物理删除本租户条目 |
+| `POST /api/experiences/:id/hit` | Body (`ExperienceHitFeedbackInput`): `{ helpful?: boolean, deltaScore?: number, runId?, taskId?, dispatchId? }` | `{ "ok": true, "entry": ExperienceEntry }` | 递增经验复用命中计数 `hitCount`，并按有效性反馈更新 `helpfulScore` |
+
+**`GET /api/experiences/search` 响应示例**（`SearchExperiencesResponse`）：
+
+```json
+{
+  "ok": true,
+  "query": "GET 路由携带 query 参数返回 404",
+  "hits": [
+    {
+      "entry": {
+        "id": "exp_91f0c4a2",
+        "tenantId": "tenant-default",
+        "repoPattern": "ai-future-city",
+        "dialect": "gemini",
+        "title": "网关 HTTP GET 路由严禁匹配原始 req.url 或读取 JSON Body",
+        "rootCause": "使用 req.url === '/api/skills' 精确比较导致携带 ?search=... 时全部误返 404",
+        "solution": "统一通过 new URL(req.url, 'http://localhost') 提取 pathname 与 searchParams",
+        "pitfalls": [
+          "禁止对原始 req.url 使用带 $ 锚点的正则匹配",
+          "禁止在 GET 处理器中调用 handleJsonBody 读取请求体"
+        ],
+        "tags": ["gateway", "http", "routing"],
+        "sourceRunId": "run_4a19b002",
+        "sourceTaskId": "task_plan_02",
+        "sourceDispatchId": "dsp_8f31c2a0",
+        "commitSha": "c0adc00",
+        "reworkRecovered": true,
+        "hitCount": 6,
+        "helpfulScore": 4.8,
+        "status": "active",
+        "createdAt": 1734393600000,
+        "updatedAt": 1734397200000
+      },
+      "score": 0.91,
+      "matchReasons": ["bm25:query+pitfalls", "vector:cosine=0.87", "repo:ai-future-city", "rework_recovered_boost"]
+    }
+  ]
+}
+```
+
+### 3. 派单前置自动装配与零残留挂载协议（`mountedExperiences`）
+
+1. 当网关发起任务派发（`startDispatch`、Auto-QA 自动返修或闲时调度器自动派单）且任务/Run 未设置 `disableExperienceInjection: true` 时，自动调用混合检索召回 Top-3 高相关防坑经验。
+2. **双通道前置注入**：
+   - 在下发 `prompt` 注入结构化 `--- PRE-DISPATCH HISTORICAL EXPERIENCE (ANTI-PITFALLS) ---` 上下文段落；
+   - 将命中条目映射为 `MountedExperienceItem[]`，随 `/ws/node-bridge` 的 `dispatch.execute` RPC 字段 `mountedExperiences` 下发至执行节点。
+3. **节点侧零残留物化**：AIFutureCity Execution Node 在 `<worktreePath>/.aifc-runtime/EXPERIENCE.md` 生成任务专属防坑手册，并向受控子进程注入环境变量 `AIFC_EXPERIENCE_PATH=<worktreePath>/.aifc-runtime/EXPERIENCE.md`；任务结束执行 `worktree.cleanup` 时随 `.aifc-runtime/` 一并物理销毁，宿主全局目录零残留。
+4. **可追溯审计**：网关同步递增命中经验的 `hitCount`、写入 `category: "experience"` 审计事件，并在 `OrchestrationTask.injectedExperienceIds` 与 `WorkerDispatch.injectedExperienceIds` 中持久化召回 ID 列表，供前端 `Workspace.tsx` 展示「已前置注入 N 条历史防坑经验」徽章。
+
+### 4. 反哺助手训练场：`GET /api/assistants/:id/training/experience-cases`
+
+**用途**：主前端 `TrainingSession.tsx` 一键加载由真实生产防坑经验（优先 `reworkRecovered === true` 的返修收敛案例）自动合成的实战评测题，形成「生产踩坑 → 自动蒸馏 → 训练场演练固化」闭环。
+
+**Query 参数**：
+- `dialect`（可选）：按方言过滤（如 `gemini`、`codex`、`openclaw`）。
+- `reworkOnly`（可选）：`"true"` 时仅返回经历过返修收敛的实战案例。
+- `limit`（可选）：返回条数上限（默认 `10`）。
+
+**响应**（200，`ListTrainingExperienceCasesResponse`）：
+
+```json
+{
+  "ok": true,
+  "assistantId": "local-openclaw-001",
+  "cases": [
+    {
+      "caseId": "tcase_exp_91f0c4a2",
+      "experienceId": "exp_91f0c4a2",
+      "title": "网关 HTTP GET 路由严禁匹配原始 req.url 或读取 JSON Body",
+      "scenarioPrompt": "请在网关 http-server.ts 中新增支持分页与关键词过滤的 GET /api/experiences 路由，并说明如何避免带 query 参数时返回 404。",
+      "expectedPitfallsToAvoid": [
+        "禁止对原始 req.url 使用带 $ 锚点的正则匹配",
+        "禁止在 GET 处理器中调用 handleJsonBody 读取请求体"
+      ],
+      "referenceSolution": "统一通过 new URL(req.url, 'http://localhost') 提取 pathname 与 searchParams",
+      "dialect": "gemini",
+      "reworkRecovered": true
+    }
+  ]
+}
+```
+
+---
+
+## P2 锁定契约：真实可观测与量化提效度量大盘（`/api/metrics/*`）
+
+网关在 SQLite 与 PostgreSQL 同构新增 `telemetry_samples`（节点心跳闲忙采样）与 `audit_events`（全链路结构化审计流水），结合真实编排、资产与经验库表实时聚合以下接口（类型定义见 `@aifc/protocol` 的 `packages/protocol/src/metrics.ts`）。
+
+> **主前端零 Mock / 零虚拟币强制约束**：`AIFutureCity-Web/Aifuturecity` 的 `Dashboard.tsx` 与 `Insights.tsx` 必须彻底移除 `mockData.ts` 静态导入以及历史遗留的 `ETH` 虚拟币收益假卡片，100% 实连下列 `/api/metrics/*` 与 `/api/experiences/*` 真实工程提效数据（空库时如实展示 `0` 值与引导态，严禁伪造静态数字）。
+
+### 1. 平台综合提效概览：`GET /api/metrics/overview`
+
+**Query 参数**：`range?: "24h" | "7d" | "30d"`（默认 `"7d"`），`tenantId?`。
+
+**响应**（200，`PlatformMetricsOverviewResponse`）：
+
+```json
+{
+  "ok": true,
+  "overview": {
+    "range": "7d",
+    "generatedAt": 1734397200000,
+    "nodes": {
+      "totalNodes": 3,
+      "onlineNodes": 2,
+      "idleReadyNodes": 2,
+      "busyNodes": 0,
+      "effectiveUtilizationPct": 64.5,
+      "idleWindowSharePct": 78.2,
+      "totalPreemptions": 2
+    },
+    "delivery": {
+      "totalRuns": 12,
+      "settledTasks": 28,
+      "failedTasks": 2,
+      "totalDispatches": 35,
+      "avgDeliveryDurationMs": 142000,
+      "firstPassQaRatePct": 80.0,
+      "reworkRecoveryRatePct": 75.0,
+      "zeroConflictMergeRatePct": 94.4
+    },
+    "reuse": {
+      "activeMcpAssets": 4,
+      "activeSkillAssets": 7,
+      "totalAssetMounts": 19,
+      "totalExperiences": 15,
+      "reworkRecoveredExperiences": 6,
+      "totalExperienceHits": 23
+    },
+    "assistants": {
+      "totalAssistants": 4,
+      "onlineAssistants": 2,
+      "activeSessions": 3
+    }
+  }
+}
+```
+
+### 2. 交付与利用率时序曲线：`GET /api/metrics/timeseries`
+
+**Query 参数**：`range?: "24h" | "7d" | "30d"`（默认 `"7d"`），`tenantId?`。
+
+**响应**（200，`MetricsTimeseriesResponse`）：
+
+```json
+{
+  "ok": true,
+  "range": "7d",
+  "points": [
+    {
+      "bucketLabel": "12-20",
+      "timestamp": 1734652800000,
+      "dispatchesCount": 6,
+      "settledCount": 5,
+      "reworkCount": 1,
+      "experienceHits": 4,
+      "avgUtilizationPct": 61.2
+    }
+  ]
+}
+```
+
+### 3. 平台进化洞察、方言能力雷达与高频经验榜单：`GET /api/metrics/insights`
+
+**Query 参数**：`assistantId?`、`tenantId?`。网关优先委托 Python `recommendation-service`（`POST /insights/analyze`）生成洞察，若独立微服务未启动则无缝回退至网关内置同构分析器（通过 `insights.source` 标识 `"recommendation-service" | "gateway-builtin"`）。
+
+**响应**（200，`PlatformInsightsResponse`）：
+
+```json
+{
+  "ok": true,
+  "insights": {
+    "generatedAt": 1734397200000,
+    "source": "recommendation-service",
+    "evolutionCards": [
+      {
+        "id": "insight_exp_rework_01",
+        "category": "experience",
+        "impact": "high",
+        "targetName": "gateway / http",
+        "title": "高频返修领域已沉淀 3 条防坑经验，建议导入训练场演练",
+        "description": "近期网关路由任务出现 2 次 QA 返修并全部自动收敛，挂载历史防坑经验后同类任务一次通过率提升至 95%。",
+        "metricLabel": "经验命中 23 次",
+        "actionPath": "/training"
+      }
+    ],
+    "dialectRadar": [
+      {
+        "dialect": "gemini",
+        "dispatchesCount": 18,
+        "firstPassQaRatePct": 83.3,
+        "reworkRecoveryRatePct": 80.0,
+        "zeroConflictMergeRatePct": 95.0,
+        "experienceReuseRatePct": 72.2,
+        "overallScore": 86.4
+      }
+    ],
+    "domainBreakdown": [
+      {
+        "domain": "gateway",
+        "tasksCount": 14,
+        "settledCount": 13,
+        "reworkRatePct": 14.3,
+        "experienceHits": 11,
+        "sharePct": 46.7
+      }
+    ],
+    "topExperiences": []
+  }
+}
+```
+
+### 4. 结构化可核验审计流水：`GET /api/metrics/audit-logs`
+
+**Query 参数**（`ListAuditEventsFilter`）：
+- `category`（可选）：`"node" | "dispatch" | "qa" | "asset" | "experience" | "auth"`
+- `runId`（可选）、`nodeId`（可选）、`tenantId`（可选）
+- `limit`（默认 `50`）、`offset`（默认 `0`）
+
+**响应**（200，`ListAuditEventsResponse`）：
+
+```json
+{
+  "ok": true,
+  "items": [
+    {
+      "id": "aud_72e19b04",
+      "tenantId": "tenant-default",
+      "category": "experience",
+      "action": "experience.injected",
+      "severity": "info",
+      "actorId": "system",
+      "runId": "run_4a19b002",
+      "taskId": "task_plan_03",
+      "dispatchId": "dsp_9c12b4e1",
+      "nodeId": "aifc-node-macbook-a",
+      "summary": "Pre-dispatch injected 2 anti-pitfall experiences into .aifc-runtime/EXPERIENCE.md",
+      "metadata": {
+        "injectedExperienceIds": ["exp_91f0c4a2", "exp_34a8d110"]
+      },
+      "createdAt": 1734397180000
+    }
+  ],
+  "total": 1
+}
+```
+
+---
+
+## P2 锁定契约：Python 独立 AI 计算服务契约与高可用双模联动
+
+网关通过环境变量对接 `backend/services/*` 下的两个独立 FastAPI 微服务，并在微服务未独立拉起时无缝回退至网关内置同构引擎，确保单机轻量开发与微服务分布式部署双模式 100% 可用：
+
+| 网关环境变量 | 默认值 | 用途 |
+| :--- | :--- | :--- |
+| `AIFC_KNOWLEDGE_SERVICE_URL` | `http://127.0.0.1:8011` | Python `knowledge-service` 基础地址（经验蒸馏、混合检索与多维回复评估） |
+| `AIFC_RECOMMENDATION_SERVICE_URL` | `http://127.0.0.1:8012` | Python `recommendation-service` 基础地址（进化建议、方言雷达与任务撮合推荐） |
+
+### 1. `knowledge-service`（默认 `:8011`）HTTP 契约
+
+| 方法与路径 | 请求参数 / Body | 正常响应（200） | 错误码规范 |
+| :--- | :--- | :--- | :--- |
+| `GET /healthz` | 无 | `{ "ok": true, "service": "knowledge-service" }` | `200` |
+| `POST /experience/distill` | Body: `DistillExperienceInput`（必填 `taskTitle`/`task_title`、`summary`） | `{ "ok": true, "entry": ExperienceEntry, "deduplicated": boolean }` | 缺少必填字段或类型非法返回 `422` |
+| `POST /experience` | Body: `CreateExperienceInput`（必填 `title`、`rootCause`/`root_cause`、`solution`） | `{ "ok": true, "entry": ExperienceEntry }` | 非法请求体返回 `422` |
+| `GET /experience` | Query: `tenant_id?, repo?, dialect?, tag?, status?, limit?, offset?` | `{ "ok": true, "items": ExperienceEntry[], "total": number }` | `200` |
+| `DELETE /experience/{entry_id}` | Path: `entry_id`, Query: `hard?: bool` | `{ "ok": true, "id": "<entry_id>" }` | 不存在返回 `404` |
+| `POST /experience/{entry_id}/hit` | Path: `entry_id`, Body: `{ helpful?: bool, delta_score?: float }` | `{ "ok": true, "entry": ExperienceEntry }` | 不存在返回 `404` |
+| `GET /experience/search` | Query: `query`（必填）, `repo?, dialect?, tags?, top_k=5` | `{ "ok": true, "query": "...", "hits": ExperienceSearchHit[] }` | 参数类型非法返回 `422` |
+| `POST /evaluation/assistant` | Body: `{ assistant_id: str, prompt: str, response: str, gate_passed?: bool, rework_count?: int, required_constraints?: list[str] }` | `{ "ok": true, "score": 0..100, "passed": bool, "breakdown": { "completeness": number, "gateEvidence": number, "constraintAdherence": number, "reworkEfficiency": number }, "suggestions": list[str] }` | 缺少必填字段或空响应体返回 `422` |
+
+### 2. `recommendation-service`（默认 `:8012`）HTTP 契约
+
+| 方法与路径 | 请求参数 / Body | 正常响应（200） | 错误码规范 |
+| :--- | :--- | :--- | :--- |
+| `GET /healthz` | 无 | `{ "ok": true, "service": "recommendation-service" }` | `200` |
+| `POST /insights/analyze` | Body: `{ nodes?: list, tasks?: list, dispatches?: list, experiences?: list, asset_mounts?: int }` | `{ "ok": true, "evolutionCards": EvolutionInsightCard[], "dialectRadar": DialectRadarPoint[], "domainBreakdown": DomainBreakdownItem[] }` | 非法请求体返回 `422` |
+| `GET /insights/assistant` | Query: `assistant_id` | `{ "ok": true, "assistant_id": "...", "evolutionCards": EvolutionInsightCard[] }` | `200` |
+| `POST /tasks/recommend` | Body: `{ assistant_id: str, skill_tags?: list[str], preferred_dialect?: str, first_pass_rate_pct?: float, idle_ready?: bool, candidate_tasks: list[dict] }` | `{ "ok": true, "assistant_id": "...", "recommendations": [{ "taskId": str, "matchScore": 0..100, "reasons": list[str] }] }` | 非法请求体返回 `422` |
+| `GET /tasks/recommend` | Query: `assistant_id`, `skills?`（逗号分隔） | `{ "ok": true, "assistant_id": "...", "tasks": [...] }` | `200` |
+
+---
+
+## P2 锁定契约：`WorktreeLeaseStatus` 状态机精确语义（新增 `"cleaned_unmerged"`）
+
+为彻底消除「未执行代码合入却显示已合并清理」的状态歧义，`@aifc/protocol` 中的 `WorktreeLeaseStatus` 精确划分为以下 4 种终态/活跃态：
+
+| `WorktreeLeaseStatus` 取值 | 触发条件与工程语义 | 前端 `Workspace.tsx` 展示规范 |
+| :--- | :--- | :--- |
+| `"active"` | Worktree 已在执行节点创建且当前仍在生命周期内（含运行中、`waiting_reply` 或发生 `merge_conflict` 保留现场待人工排障） | 蓝色/青色徽标「工作树活跃」 |
+| `"merged_cleaned"` | **仅当** `gatePassed === true` 且开启 `autoMerge === true`（或显式调用合并接口）并真实通过 `worktree.merge` 合入目标基线分支、完成物理清理后标记 | 绿色徽标「已合入并清理」 |
+| `"cleaned_unmerged"` | **P2 新增**：当 `gatePassed === true` 且 `autoMerge !== true`（仅验证不自动合入）时，执行 `worktree.cleanup` 物理清理临时目录后标记（代码保留在提交记录/回执中但未合入 `baseRef`） | 靛蓝/石板色徽标「已验证清理（未自动合入）」 |
+| `"abandoned_cleaned"` | 任务取消、用户回归抢占（`node.preempted`）、Auto-QA 失败进入下一轮返修前销毁旧分支，或人工放弃并强制清理后标记 | 灰色/琥珀色徽标「已放弃并清理」 |
+
+---
+
 ## 前端对接检查清单
 
 - [ ] 网关 / OpenClaw 状态：使用 `GET /healthz`，不再用 mock。
 - [ ] 0 外部旧品牌残留：`ClusterPage`、`Workspace`、`orchestration.ts` 等全站 UI 文案与默认配置统一展示为 `AIFutureCity Execution Node`（`aifc-node` / `aifc-bridge`）。
 - [ ] 统一鉴权接入：挂载 `AuthProvider`，所有受保护 HTTP 请求自动附加 `Authorization: Bearer <jwt>` 与可选 `X-Tenant-Id`；开发联调可通过 `POST /api/auth/dev-token` 获取测试 JWT，遇到 `401 UNAUTHORIZED` 显式提示而非静默吞错。
-- [ ] 消除静默 Mock 兜底：移除 `Ecosystem`、`SkillStore`、`training`、`Workspace` 等页面中静态 Mock、假安装动画或预填假 `commitSha` 的逻辑，失败时显式展示错误态与重试操作。
+- [ ] 消除静默 Mock 与旧虚拟币残留：移除 `Dashboard`、`Insights`、`Ecosystem`、`SkillStore`、`training`、`Workspace` 等页面中 `mockData.ts` 静态导入、`0.48 ETH` 虚拟币假卡片、假安装动画或预填假 `commitSha` 的逻辑，失败时显式展示错误态与重试操作。
+- [ ] 真实可观测度量大盘（P2）：`Dashboard` 对接 `GET /api/metrics/overview`、`GET /api/metrics/timeseries` 与 `GET /api/metrics/audit-logs`；`Insights` 对接 `GET /api/metrics/insights` 与 `GET /api/experiences`。
+- [ ] 实战经验复利飞轮与训练场回流（P2）：`Workspace` 展示每个任务/派单的 `injectedExperienceIds` 前置防坑经验徽章、`distilledExperienceId` 自动蒸馏标记以及 `cleaned_unmerged` 精确租约状态；`TrainingSession` 对接 `GET /api/assistants/:id/training/experience-cases` 支持一键导入实战防坑案例演练。
 - [ ] 集群与闲忙遥测：对接 `GET /api/nodes` 与 `node.updated`，在 `ClusterPage` 实时展示 `availability`、HID 空闲秒数、CPU 负载、空闲内存占比、接单时间窗与抢占计数。
 - [ ] 无人化流水线与按单挂载：`Workspace` 对接 `POST /api/orchestration/runs/:runId/plan` 一键自动拆单、展示 `reworkCount / maxReworkAttempts` 返修轨迹、提供 `autoMerge` 开关与按单挂载 MCP/Skills 选择器。
 - [ ] 企业级资产中心：`Ecosystem` 真实对接 `/api/assets/mcp` 与 `/api/assets/skills` 完整 CRUD（仅传 `envRefs` 引用名，禁止传明文密钥）。
