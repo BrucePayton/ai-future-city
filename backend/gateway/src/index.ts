@@ -21,6 +21,16 @@ import {
   initSchema,
 } from "./db/client.js";
 import {
+  PgExperienceStore,
+  SqliteExperienceStore,
+  type IExperienceStore,
+} from "./db/experience-store.js";
+import {
+  PgMetricsStore,
+  SqliteMetricsStore,
+  type IMetricsStore,
+} from "./db/metrics-store.js";
+import {
   PgOrchestrationStore,
   SqliteOrchestrationStore,
   type IOrchestrationStore,
@@ -73,6 +83,8 @@ let assistantsSqlite: ReturnType<typeof openAssistantsSqlitePersistence> | null 
   null;
 let orchestrationStore: IOrchestrationStore;
 let assetsStore: IAssetsStore;
+let experienceStore: IExperienceStore;
+let metricsStore: IMetricsStore;
 
 let sessions: import("./sessions/session-store.js").ISessionStore;
 let trainingProgress: import("./training/training-store.js").ITrainingProgressStore;
@@ -86,6 +98,14 @@ if (env.databaseUrl) {
   await orchestrationStore.init();
   assetsStore = new PgAssetsStore(pgPool);
   await assetsStore.init();
+  experienceStore = new PgExperienceStore(pgPool, {
+    knowledgeServiceUrl: env.knowledgeServiceUrl,
+  });
+  await experienceStore.init();
+  metricsStore = new PgMetricsStore(pgPool, {
+    recommendationServiceUrl: env.recommendationServiceUrl,
+  });
+  await metricsStore.init();
 
   const loaded = await loadAssistantsStatePg(pgPool);
   if (loaded) {
@@ -109,6 +129,14 @@ if (env.databaseUrl) {
   await orchestrationStore.init();
   assetsStore = new SqliteAssetsStore(assetsSqlitePath);
   await assetsStore.init();
+  experienceStore = new SqliteExperienceStore(env.experienceSqlitePath, {
+    knowledgeServiceUrl: env.knowledgeServiceUrl,
+  });
+  await experienceStore.init();
+  metricsStore = new SqliteMetricsStore(env.metricsSqlitePath, {
+    recommendationServiceUrl: env.recommendationServiceUrl,
+  });
+  await metricsStore.init();
 
   const loaded = await loadAssistantsState(assistantsDataPath);
   if (loaded) {
@@ -139,6 +167,14 @@ if (env.databaseUrl) {
   await orchestrationStore.init();
   assetsStore = new SqliteAssetsStore(assetsSqlitePath);
   await assetsStore.init();
+  experienceStore = new SqliteExperienceStore(env.experienceSqlitePath, {
+    knowledgeServiceUrl: env.knowledgeServiceUrl,
+  });
+  await experienceStore.init();
+  metricsStore = new SqliteMetricsStore(env.metricsSqlitePath, {
+    recommendationServiceUrl: env.recommendationServiceUrl,
+  });
+  await metricsStore.init();
 
   assistantsSqlite = openAssistantsSqlitePersistence(assistantsSqlitePath, {
     jsonFallbackPath: assistantsDataPath,
@@ -192,6 +228,7 @@ const nodeBridge = new NodeBridgeRegistry({
   validTokens: inboundTokens,
   jwtSecret: env.auth.jwtSecret,
   store: orchestrationStore,
+  metricsStore,
   devices,
 });
 
@@ -219,6 +256,8 @@ const orchestration = new OrchestrationRuntimeEngine({
   persistAssistantsData,
   store: orchestrationStore,
   assetsStore,
+  experienceStore,
+  metricsStore,
   nodeBridge,
   seedDefaultRun: env.seedShowcase,
   autoStartScheduler: true,
@@ -237,6 +276,10 @@ const server = createHttpServer({
   orchestration,
   orchestrationStore,
   assetsStore,
+  experienceStore,
+  metricsStore,
+  knowledgeServiceUrl: env.knowledgeServiceUrl,
+  recommendationServiceUrl: env.recommendationServiceUrl,
   nodeBridge,
   auth: env.auth,
   persistAssistantsData,
@@ -305,6 +348,8 @@ async function shutdown(): Promise<void> {
   await openClaw.disconnect();
   await orchestrationStore.close();
   await assetsStore.close();
+  await experienceStore.close();
+  await metricsStore.close();
   if (pgPool) await pgPool.end();
   assistantsSqlite?.close();
   server.close(() => process.exit(0));

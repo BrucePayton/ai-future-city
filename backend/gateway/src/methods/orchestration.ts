@@ -54,6 +54,7 @@ export function createOrchestrationMethods(deps: {
         autoSchedule?: boolean;
         priority?: DispatchPriority;
         mountedAssetIds?: MountedAssetIds;
+        disableExperienceInjection?: boolean;
         tasks?: Array<{
           key?: string;
           title: string;
@@ -65,6 +66,7 @@ export function createOrchestrationMethods(deps: {
           autoMerge?: boolean;
           autoSchedule?: boolean;
           mountedAssetIds?: MountedAssetIds;
+          disableExperienceInjection?: boolean;
           spec?: Partial<TaskSpec>;
         }>;
       };
@@ -83,6 +85,7 @@ export function createOrchestrationMethods(deps: {
         autoSchedule: p.autoSchedule,
         priority: p.priority,
         mountedAssetIds: p.mountedAssetIds,
+        disableExperienceInjection: p.disableExperienceInjection,
         tasks: p.tasks,
       });
     },
@@ -102,6 +105,7 @@ export function createOrchestrationMethods(deps: {
         autoSchedule?: boolean;
         priority?: DispatchPriority;
         mountedAssetIds?: MountedAssetIds;
+        disableExperienceInjection?: boolean;
       };
       if (!p.runId || typeof p.runId !== "string") {
         throw new Error("Missing runId");
@@ -122,6 +126,7 @@ export function createOrchestrationMethods(deps: {
         autoSchedule: p.autoSchedule,
         priority: p.priority,
         mountedAssetIds: p.mountedAssetIds,
+        disableExperienceInjection: p.disableExperienceInjection,
       });
     },
 
@@ -154,6 +159,7 @@ export function createOrchestrationMethods(deps: {
         effort?: AgentEffortLevel;
         priority?: DispatchPriority;
         mountedAssetIds?: MountedAssetIds;
+        disableExperienceInjection?: boolean;
         worktreeMode?: WorktreeIsolationMode;
         hostPlacement?: HostPlacementTarget;
         keepOpen?: boolean;
@@ -174,6 +180,7 @@ export function createOrchestrationMethods(deps: {
         effort: p.effort,
         priority: p.priority,
         mountedAssetIds: p.mountedAssetIds,
+        disableExperienceInjection: p.disableExperienceInjection,
         worktreeMode: p.worktreeMode,
         hostPlacement: p.hostPlacement,
         keepOpen: p.keepOpen,

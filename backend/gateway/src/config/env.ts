@@ -15,6 +15,10 @@ export type GatewayEnv = {
   /** PostgreSQL connection URL. When set, assistants and orchestration state are stored in PG. Otherwise defaults to SQLite. */
   databaseUrl?: string;
   orchestrationSqlitePath: string;
+  experienceSqlitePath: string;
+  metricsSqlitePath: string;
+  knowledgeServiceUrl?: string;
+  recommendationServiceUrl?: string;
   seedShowcase: boolean;
   nodeEnv: string;
   auth: AuthConfig;
@@ -106,6 +110,14 @@ export function loadGatewayEnv(): GatewayEnv {
     orchestrationSqlitePath:
       process.env.AIFC_ORCHESTRATION_SQLITE_PATH ??
       "data/orchestration.sqlite",
+    experienceSqlitePath:
+      process.env.AIFC_EXPERIENCE_SQLITE_PATH ?? "data/experience.sqlite",
+    metricsSqlitePath:
+      process.env.AIFC_METRICS_SQLITE_PATH ?? "data/metrics.sqlite",
+    knowledgeServiceUrl:
+      process.env.AIFC_KNOWLEDGE_SERVICE_URL?.trim() || undefined,
+    recommendationServiceUrl:
+      process.env.AIFC_RECOMMENDATION_SERVICE_URL?.trim() || undefined,
     seedShowcase,
     nodeEnv: auth.nodeEnv,
     auth,

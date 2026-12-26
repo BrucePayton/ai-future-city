@@ -202,9 +202,10 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
-# Gateway local integration / scratch SQLite tests & runtime SQLite databases
+# Gateway & Python AI services local integration / scratch SQLite tests & runtime SQLite databases
 backend/gateway/.test-run/
 backend/gateway/data/*.sqlite*
+backend/services/**/data/*.sqlite*
 
 # Node / TypeScript
 node_modules/

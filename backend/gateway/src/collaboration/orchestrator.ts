@@ -2,12 +2,16 @@ import { randomUUID } from "node:crypto";
 
 import {
   createDefaultSandboxPolicy,
+  toMountedExperienceItem,
   type AgentDialectId,
   type AgentEffortLevel,
+  type CreateAuditEventInput,
   type DispatchPriority,
   type EscalationStopReason,
+  type ExperienceSearchHit,
   type HostPlacementTarget,
   type MountedAssetIds,
+  type MountedExperienceItem,
   type NeedsYouItem,
   type NeedsYouReason,
   type NodeEventFrame,
@@ -33,6 +37,8 @@ import {
 
 import type { AssistantConfigStore } from "../assistants/assistant-config.js";
 import type { IAssetsStore } from "../db/assets-store.js";
+import type { IExperienceStore } from "../db/experience-store.js";
+import type { IMetricsStore } from "../db/metrics-store.js";
 import type {
   IOrchestrationStore,
   OrchestrationPersistedState,
@@ -124,6 +130,29 @@ function extractLastSnippet(chunk: string): string | undefined {
   return lines[lines.length - 1].slice(0, 200);
 }
 
+function formatHistoricalExperiencePromptBlock(
+  hits: ExperienceSearchHit[],
+): string {
+  const lines: string[] = [
+    "--- PRE-DISPATCH HISTORICAL EXPERIENCE (ANTI-PITFALLS) ---",
+  ];
+  hits.forEach((hit, index) => {
+    const e = hit.entry;
+    lines.push(
+      `[${index + 1}] ${e.title} (id=${e.id}, score=${hit.score.toFixed(3)}${
+        e.reworkRecovered ? ", rework-recovered" : ""
+      })`,
+    );
+    lines.push(`- Root Cause: ${e.rootCause}`);
+    lines.push(`- Solution: ${e.solution}`);
+    if (e.pitfalls.length > 0) {
+      lines.push(`- Pitfalls to Avoid: ${e.pitfalls.join("; ")}`);
+    }
+  });
+  lines.push("--- END HISTORICAL EXPERIENCE ---");
+  return lines.join("\n");
+}
+
 export class OrchestrationRuntimeEngine {
   private readonly runs = new Map<string, PersistedOrchestrationRun>();
   private readonly tasks = new Map<string, OrchestrationTask>();
@@ -131,12 +160,15 @@ export class OrchestrationRuntimeEngine {
   private readonly mailbox = new Map<string, OrchestrationMail[]>();
   private readonly needsYou = new Map<string, NeedsYouItem>();
   private readonly pendingReworkPrompts = new Map<string, string>();
+  private readonly lastTaskFailureSummaries = new Map<string, string>();
 
   private readonly openClaw?: OpenClawGatewayService;
   private readonly assistantConfig?: AssistantConfigStore;
   private readonly persistAssistantsData?: () => void | Promise<void>;
   private readonly store?: IOrchestrationStore;
   private readonly assetsStore?: IAssetsStore;
+  private experienceStore?: IExperienceStore;
+  private metricsStore?: IMetricsStore;
   private readonly llmPlanner?: (
     runId: string,
     req: OrchestrationPlanRequest,
@@ -154,6 +186,8 @@ export class OrchestrationRuntimeEngine {
     persistAssistantsData?: () => void | Promise<void>;
     store?: IOrchestrationStore;
     assetsStore?: IAssetsStore;
+    experienceStore?: IExperienceStore;
+    metricsStore?: IMetricsStore;
     nodeBridge?: NodeBridgeRegistry;
     seedDefaultRun?: boolean;
     autoStartScheduler?: boolean;
@@ -168,6 +202,8 @@ export class OrchestrationRuntimeEngine {
     this.persistAssistantsData = deps?.persistAssistantsData;
     this.store = deps?.store;
     this.assetsStore = deps?.assetsStore;
+    this.experienceStore = deps?.experienceStore;
+    this.metricsStore = deps?.metricsStore;
     this.llmPlanner = deps?.llmPlanner;
     this.seedDefaultRun = deps?.seedDefaultRun !== false;
 
@@ -243,6 +279,23 @@ export class OrchestrationRuntimeEngine {
     this.unbindNodeOffline = nodeBridge.onNodeOffline((nodeId, reason) =>
       this.handleNodeOffline(nodeId, reason),
     );
+  }
+
+  attachExperienceStore(experienceStore: IExperienceStore): void {
+    this.experienceStore = experienceStore;
+  }
+
+  attachMetricsStore(metricsStore: IMetricsStore): void {
+    this.metricsStore = metricsStore;
+  }
+
+  private async emitAudit(input: CreateAuditEventInput): Promise<void> {
+    if (!this.metricsStore) return;
+    try {
+      await this.metricsStore.recordAuditEvent(input);
+    } catch (err) {
+      console.error("[gateway:orchestrator] Failed to record audit event:", err);
+    }
   }
 
   dispose(): void {
@@ -414,6 +467,7 @@ export class OrchestrationRuntimeEngine {
     autoSchedule?: boolean;
     priority?: DispatchPriority;
     mountedAssetIds?: MountedAssetIds;
+    disableExperienceInjection?: boolean;
     tasks?: Array<{
       key?: string;
       title: string;
@@ -425,6 +479,7 @@ export class OrchestrationRuntimeEngine {
       autoMerge?: boolean;
       autoSchedule?: boolean;
       mountedAssetIds?: MountedAssetIds;
+      disableExperienceInjection?: boolean;
       spec?: Partial<TaskSpec>;
     }>;
   }): Promise<PersistedRunSnapshot> {
@@ -453,6 +508,9 @@ export class OrchestrationRuntimeEngine {
       autoSchedule: defaultAutoSchedule,
       ...(input.mountedAssetIds
         ? { mountedAssetIds: input.mountedAssetIds }
+        : {}),
+      ...(input.disableExperienceInjection
+        ? { disableExperienceInjection: true }
         : {}),
       createdAt: now,
       updatedAt: now,
@@ -528,6 +586,8 @@ export class OrchestrationRuntimeEngine {
         .map((k) => keyToTaskId.get(k))
         .filter((v): v is string => Boolean(v));
       const taskMountedAssets = t.mountedAssetIds ?? input.mountedAssetIds;
+      const taskDisableExp =
+        t.disableExperienceInjection ?? input.disableExperienceInjection;
       const task: OrchestrationTask = {
         taskId,
         runId,
@@ -543,6 +603,7 @@ export class OrchestrationRuntimeEngine {
         requeueCount: 0,
         priority: t.priority ?? defaultPriority,
         ...(taskMountedAssets ? { mountedAssetIds: taskMountedAssets } : {}),
+        ...(taskDisableExp ? { disableExperienceInjection: true } : {}),
         spec: {
           target: t.spec?.target || input.goal,
           constraints: t.spec?.constraints ?? [
@@ -619,6 +680,8 @@ export class OrchestrationRuntimeEngine {
       run?.baseBranch ||
       "main";
     const mountedAssetIds = input.mountedAssetIds ?? run?.mountedAssetIds;
+    const disableExperienceInjection =
+      input.disableExperienceInjection ?? run?.disableExperienceInjection;
     const defaultGateCommand =
       (typeof input.defaultGateCommand === "string" &&
         input.defaultGateCommand.trim()) ||
@@ -642,6 +705,9 @@ export class OrchestrationRuntimeEngine {
         autoMerge,
         autoSchedule,
         ...(mountedAssetIds ? { mountedAssetIds } : {}),
+        ...(disableExperienceInjection
+          ? { disableExperienceInjection: true }
+          : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -666,6 +732,9 @@ export class OrchestrationRuntimeEngine {
       run.autoSchedule = autoSchedule;
       if (mountedAssetIds) {
         run.mountedAssetIds = mountedAssetIds;
+      }
+      if (disableExperienceInjection !== undefined) {
+        run.disableExperienceInjection = disableExperienceInjection;
       }
       run.updatedAt = now;
     }
@@ -710,6 +779,9 @@ export class OrchestrationRuntimeEngine {
         requeueCount: 0,
         priority,
         ...(mountedAssetIds ? { mountedAssetIds } : {}),
+        ...(disableExperienceInjection
+          ? { disableExperienceInjection: true }
+          : {}),
       };
 
       plannedTasks = [
@@ -839,6 +911,7 @@ export class OrchestrationRuntimeEngine {
     effort?: AgentEffortLevel;
     priority?: DispatchPriority;
     mountedAssetIds?: MountedAssetIds;
+    disableExperienceInjection?: boolean;
     worktreeMode?: WorktreeIsolationMode;
     hostPlacement?: HostPlacementTarget;
     keepOpen?: boolean;
@@ -944,6 +1017,54 @@ export class OrchestrationRuntimeEngine {
     const effectiveReworkAttempt =
       input.reworkAttempt ??
       ((task.reworkCount ?? 0) > 0 ? task.reworkCount : undefined);
+    const effectiveDisableExp = Boolean(
+      input.disableExperienceInjection ??
+        task.disableExperienceInjection ??
+        run.disableExperienceInjection,
+    );
+    if (input.disableExperienceInjection !== undefined) {
+      task.disableExperienceInjection = input.disableExperienceInjection;
+    }
+
+    // Pre-dispatch Experience Recall & Context Assembly (BM25 + Subword Vector Hybrid Search)
+    let recalledHits: ExperienceSearchHit[] = [];
+    let mountedExperiences: MountedExperienceItem[] | undefined;
+    let injectedExperienceIds: string[] | undefined;
+    let experiencePromptBlock: string | undefined;
+
+    if (!effectiveDisableExp && this.experienceStore) {
+      const repoForSearch =
+        (input.repoRoot && input.repoRoot.trim()) || run.repository;
+      try {
+        recalledHits = await this.experienceStore.search({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          query: `${task.title} ${task.spec.target}`,
+          repo: repoForSearch,
+          dialect: agentDialect,
+          topK: 3,
+          recordHit: true,
+        });
+        if (recalledHits.length > 0) {
+          mountedExperiences = recalledHits.map((h) =>
+            toMountedExperienceItem(h.entry, h.score),
+          );
+          injectedExperienceIds = recalledHits.map((h) => h.entry.id);
+          experiencePromptBlock =
+            formatHistoricalExperiencePromptBlock(recalledHits);
+          task.injectedExperienceIds = [
+            ...new Set([
+              ...(task.injectedExperienceIds ?? []),
+              ...injectedExperienceIds,
+            ]),
+          ];
+        }
+      } catch (err) {
+        console.warn(
+          "[gateway:orchestrator] Pre-dispatch experience search failed:",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
 
     // Path A: Real execution over `/ws/node-bridge`
     if (targetNodeId && this.nodeBridge) {
@@ -1013,6 +1134,8 @@ export class OrchestrationRuntimeEngine {
         ...(effectiveMountedAssetIds
           ? { mountedAssetIds: effectiveMountedAssetIds }
           : {}),
+        ...(injectedExperienceIds ? { injectedExperienceIds } : {}),
+        ...(effectiveDisableExp ? { disableExperienceInjection: true } : {}),
         ...(effectiveReworkAttempt !== undefined
           ? { reworkAttempt: effectiveReworkAttempt }
           : {}),
@@ -1044,6 +1167,9 @@ export class OrchestrationRuntimeEngine {
       if (extraPromptContext) {
         promptLines.push("", extraPromptContext);
       }
+      if (experiencePromptBlock) {
+        promptLines.push("", experiencePromptBlock);
+      }
       const prompt = promptLines.join("\n");
 
       const gateCommand =
@@ -1073,7 +1199,7 @@ export class OrchestrationRuntimeEngine {
             : `Dispatch ${task.title} -> ${targetNodeId}`,
         body: `Node: ${targetNodeId}\nPriority: ${effectivePriority}\nWorktree: ${lease.worktreePath}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
           extraPromptContext ? `\n\n${extraPromptContext}` : ""
-        }`,
+        }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
         wakesRecipient: true,
       });
 
@@ -1106,6 +1232,7 @@ export class OrchestrationRuntimeEngine {
             effort: dispatch.effort,
             priority: effectivePriority,
             ...(mountedAssets ? { mountedAssets } : {}),
+            ...(mountedExperiences ? { mountedExperiences } : {}),
             sandboxPolicy,
           },
         );
@@ -1135,6 +1262,71 @@ export class OrchestrationRuntimeEngine {
           detail: `dispatch.execute failed on ${targetNodeId}: ${err instanceof Error ? err.message : String(err)}`,
         });
         throw err;
+      }
+
+      await this.emitAudit({
+        tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+        category: "dispatch",
+        action: "dispatch.started",
+        severity: "info",
+        actorId: "orchestrator",
+        runId: run.runId,
+        taskId: task.taskId,
+        dispatchId,
+        nodeId: targetNodeId,
+        summary: `Dispatched task "${task.title}" (${agentDialect}) to node ${targetNodeId}`,
+        metadata: {
+          dialect: agentDialect,
+          priority: effectivePriority,
+          worktreeMode: mode,
+          reworkAttempt: effectiveReworkAttempt ?? 0,
+        },
+      });
+
+      if (mountedAssets) {
+        const mountedCount =
+          mountedAssets.mcpServers.length + mountedAssets.skills.length;
+        if (mountedCount > 0) {
+          await this.emitAudit({
+            tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+            category: "asset",
+            action: "asset.mounted",
+            severity: "info",
+            actorId: "orchestrator",
+            runId: run.runId,
+            taskId: task.taskId,
+            dispatchId,
+            nodeId: targetNodeId,
+            summary: `Mounted ${mountedAssets.mcpServers.length} MCP server(s) and ${mountedAssets.skills.length} Skill(s) into .aifc-runtime/`,
+            metadata: {
+              mountedCount,
+              mcpIds: mountedAssets.mcpServers.map((m) => m.id),
+              skillIds: mountedAssets.skills.map((s) => s.id),
+            },
+          });
+        }
+      }
+
+      if (injectedExperienceIds && injectedExperienceIds.length > 0) {
+        await this.emitAudit({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          category: "experience",
+          action: "experience.injected",
+          severity: "info",
+          actorId: "orchestrator",
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId,
+          nodeId: targetNodeId,
+          summary: `Pre-dispatch injected ${injectedExperienceIds.length} anti-pitfall experience(s) into .aifc-runtime/EXPERIENCE.md`,
+          metadata: {
+            injectedExperienceIds,
+            scores: recalledHits.map((h) => ({
+              id: h.entry.id,
+              score: h.score,
+            })),
+          },
+        });
       }
 
       this.broadcastUpdate(
@@ -1190,6 +1382,8 @@ export class OrchestrationRuntimeEngine {
       ...(effectiveMountedAssetIds
         ? { mountedAssetIds: effectiveMountedAssetIds }
         : {}),
+      ...(injectedExperienceIds ? { injectedExperienceIds } : {}),
+      ...(effectiveDisableExp ? { disableExperienceInjection: true } : {}),
       ...(effectiveReworkAttempt !== undefined
         ? { reworkAttempt: effectiveReworkAttempt }
         : {}),
@@ -1213,7 +1407,7 @@ export class OrchestrationRuntimeEngine {
           taskId: task.taskId,
           prompt: `[Task ${task.taskId} | Dispatch ${dispatchId}]\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}${
             extraPromptContext ? `\n\n${extraPromptContext}` : ""
-          }`,
+          }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
         });
       } catch (err) {
         runtimeMode = "simulated";
@@ -1245,12 +1439,75 @@ export class OrchestrationRuntimeEngine {
           : `Dispatch ${task.title}`,
       body: `Mode: ${runtimeMode}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
         extraPromptContext ? `\n\n${extraPromptContext}` : ""
-      }`,
+      }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
       wakesRecipient: true,
     });
 
     this.recomputeDagAndRunStatus(run.runId);
     await this.persistRun(run.runId);
+
+    await this.emitAudit({
+      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+      category: "dispatch",
+      action: "dispatch.started",
+      severity: "info",
+      actorId: "orchestrator",
+      runId: run.runId,
+      taskId: task.taskId,
+      dispatchId,
+      summary: `Dispatched task "${task.title}" (${agentDialect}, mode=${runtimeMode})`,
+      metadata: {
+        dialect: agentDialect,
+        runtimeMode,
+        priority: effectivePriority,
+        reworkAttempt: effectiveReworkAttempt ?? 0,
+      },
+    });
+
+    if (effectiveMountedAssetIds) {
+      const mountedCount =
+        (effectiveMountedAssetIds.mcpIds?.length ?? 0) +
+        (effectiveMountedAssetIds.skillIds?.length ?? 0);
+      if (mountedCount > 0) {
+        await this.emitAudit({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          category: "asset",
+          action: "asset.mounted",
+          severity: "info",
+          actorId: "orchestrator",
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId,
+          summary: `Recorded ${mountedCount} mounted enterprise asset reference(s) for dispatch ${dispatchId}`,
+          metadata: {
+            mountedCount,
+            mcpIds: effectiveMountedAssetIds.mcpIds ?? [],
+            skillIds: effectiveMountedAssetIds.skillIds ?? [],
+          },
+        });
+      }
+    }
+
+    if (injectedExperienceIds && injectedExperienceIds.length > 0) {
+      await this.emitAudit({
+        tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+        category: "experience",
+        action: "experience.injected",
+        severity: "info",
+        actorId: "orchestrator",
+        runId: run.runId,
+        taskId: task.taskId,
+        dispatchId,
+        summary: `Pre-dispatch injected ${injectedExperienceIds.length} anti-pitfall experience(s) into prompt context`,
+        metadata: {
+          injectedExperienceIds,
+          scores: recalledHits.map((h) => ({
+            id: h.entry.id,
+            score: h.score,
+          })),
+        },
+      });
+    }
     this.broadcastUpdate(
       "orchestration.updated",
       {
@@ -1462,6 +1719,25 @@ export class OrchestrationRuntimeEngine {
     this.recomputeDagAndRunStatus(run.runId);
     await this.persistRun(run.runId);
 
+    await this.emitAudit({
+      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+      category: "node",
+      action: "node.preempted",
+      severity: "warn",
+      actorId: effectiveNodeId,
+      runId: run.runId,
+      taskId: task.taskId,
+      dispatchId: dispatch.dispatchId,
+      nodeId: effectiveNodeId,
+      summary: `Node ${effectiveNodeId} yielded background task "${task.title}" (${data.reason}, hidIdleSec=${data.hidIdleSec}s); re-queued (#${nextRequeue})`,
+      metadata: {
+        reason: data.reason,
+        hidIdleSec: data.hidIdleSec,
+        requeueCount: nextRequeue,
+      },
+      createdAt: now,
+    });
+
     realtimeEvents.broadcastTo(
       "orchestration.preempted" as RealtimeEventType,
       {
@@ -1537,8 +1813,13 @@ export class OrchestrationRuntimeEngine {
     const run = this.runs.get(dispatch.runId);
     if (!run) throw new Error(`Run not found: ${dispatch.runId}`);
 
+    const task = this.tasks.get(dispatch.taskId);
     const targetLeaseStatus: WorktreeLeaseStatus =
-      dispatch.status === "closed" ? "merged_cleaned" : "abandoned_cleaned";
+      dispatch.status === "closed"
+        ? task?.receipt?.merged === true
+          ? "merged_cleaned"
+          : "cleaned_unmerged"
+        : "abandoned_cleaned";
     const cleaned = await this.tryCleanupNodeWorktree(
       dispatch,
       targetLeaseStatus,
@@ -1859,6 +2140,28 @@ export class OrchestrationRuntimeEngine {
         : []),
     ].join("\n");
 
+    this.lastTaskFailureSummaries.set(task.taskId, reworkContext);
+
+    await this.emitAudit({
+      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+      category: "qa",
+      action: "qa.rework_triggered",
+      severity: "warn",
+      actorId: "auto-qa",
+      runId: run.runId,
+      taskId: task.taskId,
+      dispatchId: failedDispatch.dispatchId,
+      nodeId: failedDispatch.nodeId,
+      summary: `Auto-QA triggered rework #${nextRework}/${maxRework} for "${task.title}": ${params.summary}`,
+      metadata: {
+        reworkCount: nextRework,
+        maxReworkAttempts: maxRework,
+        gateCommand: params.gateCommand,
+        exitCode: params.exitCode,
+      },
+      createdAt: now,
+    });
+
     this.recordMail({
       runId: run.runId,
       taskId: task.taskId,
@@ -1937,6 +2240,10 @@ export class OrchestrationRuntimeEngine {
           failedDispatch.mountedAssetIds ??
           task.mountedAssetIds ??
           run.mountedAssetIds,
+        disableExperienceInjection:
+          failedDispatch.disableExperienceInjection ??
+          task.disableExperienceInjection ??
+          run.disableExperienceInjection,
         worktreeMode: failedDispatch.worktreeLease.mode,
         hostPlacement: failedDispatch.worktreeLease.hostPlacement,
         keepOpen: failedDispatch.keepOpen,
@@ -2082,6 +2389,25 @@ export class OrchestrationRuntimeEngine {
       };
       this.needsYou.set(ny.itemId, ny);
 
+      await this.emitAudit({
+        tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+        category: "qa",
+        action: "qa.gate_failed",
+        severity: "error",
+        actorId: "auto-qa",
+        runId: run.runId,
+        taskId: task.taskId,
+        dispatchId: dispatch.dispatchId,
+        nodeId: dispatch.nodeId,
+        summary: `QA gate failed after ${currentRework}/${maxRework} rework attempts: ${input.summary}`,
+        metadata: {
+          gateCommand: input.gateCommand,
+          exitCode: input.exitCode ?? 1,
+          reworkCount: currentRework,
+        },
+        createdAt: now,
+      });
+
       this.recomputeDagAndRunStatus(run.runId);
       await this.persistRun(run.runId);
       const snapshot = this.getPersistedRunSnapshot(run.runId)!;
@@ -2188,6 +2514,20 @@ export class OrchestrationRuntimeEngine {
         };
         this.needsYou.set(conflictNy.itemId, conflictNy);
 
+        await this.emitAudit({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          category: "dispatch",
+          action: "worktree.merge_conflict",
+          severity: "warn",
+          actorId: "orchestrator",
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          nodeId: dispatch.nodeId,
+          summary: `Auto-merge conflict on ${dispatch.worktreeLease.branchName} -> ${run.baseBranch}: ${conflictSummary}`,
+          metadata: { conflictFiles },
+        });
+
         this.recomputeDagAndRunStatus(run.runId);
         await this.persistRun(run.runId);
         const snapshot = this.getPersistedRunSnapshot(run.runId)!;
@@ -2218,9 +2558,27 @@ export class OrchestrationRuntimeEngine {
 
       receipt.merged = true;
       receipt.mergeCommitSha = mergeCommitSha || input.commitSha;
+
+      await this.emitAudit({
+        tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+        category: "dispatch",
+        action: "worktree.merged",
+        severity: "info",
+        actorId: "orchestrator",
+        runId: run.runId,
+        taskId: task.taskId,
+        dispatchId: dispatch.dispatchId,
+        nodeId: dispatch.nodeId,
+        summary: `Auto-merged ${dispatch.worktreeLease.branchName} into ${run.baseBranch} (${receipt.mergeCommitSha})`,
+        metadata: {
+          mergeCommitSha: receipt.mergeCommitSha,
+          branchName: dispatch.worktreeLease.branchName,
+          baseRef: run.baseBranch,
+        },
+      });
     }
 
-    // 3. Finalize Settlement & Zero-Residue Worktree Cleanup
+    // 3. Finalize Settlement & Zero-Residue Worktree Cleanup (`merged_cleaned` vs `cleaned_unmerged`)
     task.status = "settled";
     dispatch.status = "closed";
     dispatch.liveness = "confirmed_exited";
@@ -2228,11 +2586,111 @@ export class OrchestrationRuntimeEngine {
     dispatch.holdExpiresAt = undefined;
     dispatch.updatedAt = now;
 
+    const settledLeaseStatus: WorktreeLeaseStatus =
+      receipt.merged === true ? "merged_cleaned" : "cleaned_unmerged";
+
     if (!dispatch.keepOpen && dispatch.worktreeLease.mode !== "current") {
-      await this.tryCleanupNodeWorktree(dispatch, "merged_cleaned", false);
+      await this.tryCleanupNodeWorktree(dispatch, settledLeaseStatus, false);
       if (dispatch.worktreeLease.status === "active") {
-        dispatch.worktreeLease.status = "merged_cleaned";
+        dispatch.worktreeLease.status = settledLeaseStatus;
         dispatch.worktreeLease.cleanedAt = now;
+      }
+    }
+
+    await this.emitAudit({
+      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+      category: "qa",
+      action: "qa.gate_passed",
+      severity: "info",
+      actorId: "auto-qa",
+      runId: run.runId,
+      taskId: task.taskId,
+      dispatchId: dispatch.dispatchId,
+      nodeId: dispatch.nodeId,
+      summary: `Task "${task.title}" passed verification gate (${input.gateCommand}) after ${currentRework} rework(s)`,
+      metadata: {
+        commitSha: receipt.mergeCommitSha ?? input.commitSha,
+        gateCommand: input.gateCommand,
+        reworkCount: currentRework,
+        leaseStatus: dispatch.worktreeLease.status,
+      },
+      createdAt: now,
+    });
+
+    // 4. Auto-Distill Structured Anti-Pitfall Experience into Compounding Flywheel
+    let distilledEntry:
+      | {
+          entry: import("@aifc/protocol").ExperienceEntry;
+          deduplicated: boolean;
+        }
+      | undefined;
+    if (this.experienceStore) {
+      let previousFailureSummary = this.lastTaskFailureSummaries.get(
+        task.taskId,
+      );
+      if (!previousFailureSummary && currentRework > 0) {
+        const priorEscalation = [...(this.mailbox.get(run.runId) ?? [])]
+          .reverse()
+          .find(
+            (m) =>
+              m.taskId === task.taskId &&
+              m.type === "escalation" &&
+              m.stopReason === "gate_failed",
+          );
+        previousFailureSummary = priorEscalation?.body;
+      }
+      this.lastTaskFailureSummaries.delete(task.taskId);
+
+      try {
+        distilledEntry = await this.experienceStore.distill({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          repoPattern: dispatch.repoRoot || run.repository,
+          dialect: dispatch.agentDialect,
+          taskTitle: task.title,
+          taskTarget: task.spec.target,
+          summary: input.summary,
+          changedFiles: input.changedFiles ?? [],
+          gateCommand: input.gateCommand,
+          gatePassed: true,
+          commitSha: receipt.mergeCommitSha ?? input.commitSha,
+          reworkCount: currentRework,
+          previousFailureSummary,
+          memoryRuleExtracted: input.memoryRuleExtracted,
+        });
+        receipt.distilledExperienceId = distilledEntry.entry.id;
+        task.distilledExperienceId = distilledEntry.entry.id;
+        dispatch.distilledExperienceId = distilledEntry.entry.id;
+
+        await this.emitAudit({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          category: "experience",
+          action: "experience.distilled",
+          severity: "info",
+          actorId: "orchestrator",
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          nodeId: dispatch.nodeId,
+          summary: `Auto-distilled ${
+            distilledEntry.entry.reworkRecovered
+              ? "rework-recovered "
+              : ""
+          }experience "${distilledEntry.entry.title}" (${distilledEntry.entry.id})`,
+          metadata: {
+            experienceId: distilledEntry.entry.id,
+            reworkRecovered: distilledEntry.entry.reworkRecovered,
+            deduplicated: distilledEntry.deduplicated,
+          },
+          createdAt: now,
+        });
+      } catch (err) {
+        console.warn(
+          "[gateway:orchestrator] Auto-distillation failed:",
+          err instanceof Error ? err.message : String(err),
+        );
       }
     }
 
@@ -2265,7 +2723,9 @@ export class OrchestrationRuntimeEngine {
       }\nWorktree: ${
         dispatch.worktreeLease.status === "merged_cleaned"
           ? `${dispatch.worktreeLease.branchName} merged & cleaned (0 residue)`
-          : dispatch.worktreeLease.branchName
+          : dispatch.worktreeLease.status === "cleaned_unmerged"
+            ? `${dispatch.worktreeLease.branchName} verified & cleaned (unmerged, 0 residue)`
+            : dispatch.worktreeLease.branchName
       }`,
       wakesRecipient: true,
     });
@@ -2292,6 +2752,19 @@ export class OrchestrationRuntimeEngine {
     this.recomputeDagAndRunStatus(run.runId);
     await this.persistRun(run.runId);
     let snapshot = this.getPersistedRunSnapshot(run.runId)!;
+    if (distilledEntry) {
+      realtimeEvents.broadcastTo(
+        "experience.distilled",
+        {
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          entry: distilledEntry.entry,
+          deduplicated: distilledEntry.deduplicated,
+        },
+        run.tenantId,
+      );
+    }
     this.broadcastUpdate(
       "orchestration.wakeup",
       {
@@ -2472,6 +2945,7 @@ export class OrchestrationRuntimeEngine {
       effort: prev.effort,
       priority: prev.priority,
       mountedAssetIds: prev.mountedAssetIds,
+      disableExperienceInjection: prev.disableExperienceInjection,
       worktreeMode: prev.worktreeLease.mode,
       hostPlacement: prev.worktreeLease.hostPlacement,
       keepOpen: prev.keepOpen,

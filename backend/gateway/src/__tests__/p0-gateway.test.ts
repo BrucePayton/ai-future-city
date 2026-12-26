@@ -875,7 +875,7 @@ describe("P0 Stage 3 Gateway Verification", () => {
     assert.equal(restored.dispatches[0].liveness, "confirmed_exited");
     assert.equal(
       restored.dispatches[0].worktreeLease.status,
-      "merged_cleaned",
+      "cleaned_unmerged",
     );
     assert.ok(restored.mailbox.some((m) => m.type === "worker_done"));
   });

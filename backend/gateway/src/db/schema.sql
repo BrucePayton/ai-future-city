@@ -432,6 +432,7 @@ CREATE TABLE IF NOT EXISTS orchestration_runs (
   auto_merge BOOLEAN NOT NULL DEFAULT FALSE,
   auto_schedule BOOLEAN NOT NULL DEFAULT FALSE,
   mounted_asset_ids_json JSONB,
+  disable_experience_injection BOOLEAN NOT NULL DEFAULT FALSE,
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
@@ -457,6 +458,9 @@ CREATE TABLE IF NOT EXISTS orchestration_tasks (
   requeue_count INT NOT NULL DEFAULT 0,
   priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('idle', 'normal', 'urgent')),
   mounted_asset_ids_json JSONB,
+  injected_experience_ids_json JSONB,
+  distilled_experience_id TEXT,
+  disable_experience_injection BOOLEAN NOT NULL DEFAULT FALSE,
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
@@ -565,6 +569,103 @@ CREATE TABLE IF NOT EXISTS skill_assets (
 
 CREATE INDEX IF NOT EXISTS idx_skill_assets_tenant_status ON skill_assets(tenant_id, status);
 CREATE INDEX IF NOT EXISTS idx_skill_assets_visibility_status ON skill_assets(visibility, status);
+
+-- 29.1) Assistants Devices & Workspace Sessions (同构助手在线态与活跃会话表)
+CREATE TABLE IF NOT EXISTS assistants_devices (
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'pc',
+  status TEXT NOT NULL DEFAULT 'offline',
+  last_seen_at BIGINT NOT NULL DEFAULT 0,
+  name TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_sessions (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_sessions_tenant_status ON workspace_sessions(tenant_id, status);
+
+-- 30) Experience Entries (P2 实战防坑经验库与混合检索底座)
+CREATE TABLE IF NOT EXISTS experience_entries (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  repo_pattern TEXT NOT NULL DEFAULT '*',
+  dialect TEXT NOT NULL DEFAULT '*',
+  title TEXT NOT NULL,
+  root_cause TEXT NOT NULL,
+  solution TEXT NOT NULL,
+  pitfalls_json JSONB NOT NULL DEFAULT '[]',
+  tags_json JSONB NOT NULL DEFAULT '[]',
+  source_run_id TEXT,
+  source_task_id TEXT,
+  source_dispatch_id TEXT,
+  commit_sha TEXT,
+  rework_recovered BOOLEAN NOT NULL DEFAULT FALSE,
+  hit_count INT NOT NULL DEFAULT 0,
+  helpful_score DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+  fingerprint TEXT NOT NULL,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_experience_entries_tenant_status
+  ON experience_entries(tenant_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_experience_entries_tenant_fingerprint
+  ON experience_entries(tenant_id, fingerprint);
+
+-- 31) Telemetry Samples (P2 多终端心跳闲忙采样时间序列表)
+CREATE TABLE IF NOT EXISTS telemetry_samples (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  node_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  availability TEXT NOT NULL,
+  active_slots INT NOT NULL DEFAULT 0,
+  max_slots INT NOT NULL DEFAULT 1,
+  hid_idle_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+  cpu_load_1m DOUBLE PRECISION NOT NULL DEFAULT 0,
+  memory_free_pct DOUBLE PRECISION NOT NULL DEFAULT 50,
+  user_active BOOLEAN NOT NULL DEFAULT FALSE,
+  in_allowed_window BOOLEAN NOT NULL DEFAULT TRUE,
+  preempt_count INT NOT NULL DEFAULT 0,
+  sampled_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_samples_tenant_sampled
+  ON telemetry_samples(tenant_id, sampled_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_samples_node_sampled
+  ON telemetry_samples(node_id, sampled_at DESC);
+
+-- 32) Audit Events (P2 全链路结构化可核验审计流水表)
+CREATE TABLE IF NOT EXISTS audit_events (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+  category TEXT NOT NULL CHECK (category IN ('node', 'dispatch', 'qa', 'asset', 'experience', 'auth')),
+  action TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'warn', 'error')),
+  actor_id TEXT,
+  run_id TEXT,
+  task_id TEXT,
+  dispatch_id TEXT,
+  node_id TEXT,
+  summary TEXT NOT NULL,
+  metadata_json JSONB,
+  created_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_tenant_created
+  ON audit_events(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_tenant_category
+  ON audit_events(tenant_id, category, created_at DESC);
 
 -- Default tenant for development
 INSERT INTO tenants (id, name, slug, type, plan, status)

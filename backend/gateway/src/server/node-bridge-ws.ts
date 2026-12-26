@@ -35,6 +35,7 @@ import {
 } from "@aifc/protocol";
 import { WebSocketServer, type WebSocket } from "ws";
 
+import type { IMetricsStore } from "../db/metrics-store.js";
 import type { IOrchestrationStore } from "../db/orchestration-store.js";
 import type { DeviceManager } from "../devices/device-manager.js";
 import { realtimeEvents } from "../services/realtime-events.js";
@@ -124,6 +125,7 @@ export interface NodeBridgeRegistryOptions {
   validTokens?: Set<string>;
   jwtSecret?: string;
   store?: IOrchestrationStore;
+  metricsStore?: IMetricsStore;
   devices?: DeviceManager;
   heartbeatTimeoutMs?: number;
   sweepIntervalMs?: number;
@@ -182,6 +184,7 @@ export class NodeBridgeRegistry {
   private readonly validTokens: Set<string>;
   private readonly jwtSecret?: string;
   private readonly store?: IOrchestrationStore;
+  private metricsStore?: IMetricsStore;
   private readonly devices?: DeviceManager;
   private readonly heartbeatTimeoutMs: number;
   private readonly sweepIntervalMs: number;
@@ -191,6 +194,7 @@ export class NodeBridgeRegistry {
     this.validTokens = options?.validTokens ?? new Set<string>();
     this.jwtSecret = options?.jwtSecret;
     this.store = options?.store;
+    this.metricsStore = options?.metricsStore;
     this.devices = options?.devices;
     this.heartbeatTimeoutMs =
       options?.heartbeatTimeoutMs ?? NODE_HEARTBEAT_TIMEOUT_MS;
@@ -204,6 +208,10 @@ export class NodeBridgeRegistry {
 
   get size(): number {
     return this.listOnlineNodes().length;
+  }
+
+  attachMetricsStore(metricsStore: IMetricsStore): void {
+    this.metricsStore = metricsStore;
   }
 
   startSweepTimer(): void {
@@ -252,6 +260,7 @@ export class NodeBridgeRegistry {
       }
       const summary = this.toNodeSummary(conn, true);
       void this.persistNode(summary);
+      this.recordTelemetry(summary);
       realtimeEvents.broadcastTo("node.updated", { node: summary }, conn.tenantId);
     }
   }
@@ -269,6 +278,7 @@ export class NodeBridgeRegistry {
       }
       const summary = this.toNodeSummary(conn, true);
       void this.persistNode(summary);
+      this.recordTelemetry(summary);
       realtimeEvents.broadcastTo("node.updated", { node: summary }, conn.tenantId);
     }
   }
@@ -443,6 +453,21 @@ export class NodeBridgeRegistry {
 
     const summary = this.toNodeSummary(conn, true);
     void this.persistNode(summary);
+    this.recordTelemetry(summary, now);
+    this.recordNodeAudit({
+      tenantId,
+      nodeId,
+      action: "node.registered",
+      severity: "info",
+      summary: `Execution node ${nodeId} (${hostType}@${conn.hostname}) registered with ${maxSlots} slot(s)`,
+      metadata: {
+        hostType,
+        hostname: conn.hostname,
+        availability: summary.availability,
+        maxSlots,
+      },
+      createdAt: now,
+    });
     this.syncDeviceStatus(conn, "online");
     realtimeEvents.broadcastTo("node.updated", { node: summary }, tenantId);
 
@@ -517,6 +542,16 @@ export class NodeBridgeRegistry {
 
     const summary = this.toNodeSummary(conn, true);
     void this.persistNode(summary);
+    this.recordTelemetry(summary, now);
+    this.recordNodeAudit({
+      tenantId,
+      nodeId: params.nodeId,
+      action: "node.registered",
+      severity: "info",
+      summary: `OpenClaw inbound node ${params.nodeId} connected`,
+      metadata: { hostType: "openclaw" },
+      createdAt: now,
+    });
     realtimeEvents.broadcastTo("node.updated", { node: summary }, tenantId);
     return summary;
   }
@@ -555,6 +590,7 @@ export class NodeBridgeRegistry {
 
     const summary = this.toNodeSummary(conn, true);
     void this.persistNode(summary);
+    this.recordTelemetry(summary, conn.lastHeartbeatAt);
     realtimeEvents.broadcastTo(
       "node.updated",
       { node: summary },
@@ -850,6 +886,7 @@ export class NodeBridgeRegistry {
 
     const summary = this.toNodeSummary(conn, true);
     void this.persistNode(summary);
+    this.recordTelemetry(summary);
     realtimeEvents.broadcastTo("node.updated", { node: summary }, conn.tenantId);
   }
 
@@ -898,6 +935,16 @@ export class NodeBridgeRegistry {
       };
       this.knownOfflineNodes.set(nodeId, offlineSummary);
       void this.markNodeOfflineInStore(nodeId, now, current.tenantId);
+      this.recordTelemetry(offlineSummary, now);
+      this.recordNodeAudit({
+        tenantId: current.tenantId,
+        nodeId,
+        action: "node.offline",
+        severity: reason === "heartbeat_timeout" ? "warn" : "info",
+        summary: `Execution node ${nodeId} went offline (${reason})`,
+        metadata: { reason },
+        createdAt: now,
+      });
       this.syncDeviceStatus(current, "offline");
       realtimeEvents.broadcastTo(
         "node.updated",
@@ -947,6 +994,57 @@ export class NodeBridgeRegistry {
     } catch (err) {
       console.error("[gateway:node-bridge] Failed to persist node:", err);
     }
+  }
+
+  private recordTelemetry(summary: NodeSummary, sampledAt = Date.now()): void {
+    if (!this.metricsStore) return;
+    void this.metricsStore
+      .recordTelemetrySample({
+        tenantId: summary.tenantId,
+        nodeId: summary.nodeId,
+        status: summary.status,
+        availability: summary.availability,
+        activeSlots: summary.activeSlots,
+        maxSlots: summary.maxSlots,
+        telemetry: summary.telemetry,
+        sampledAt,
+      })
+      .catch((err) => {
+        console.error(
+          "[gateway:node-bridge] Failed to record telemetry sample:",
+          err,
+        );
+      });
+  }
+
+  private recordNodeAudit(params: {
+    tenantId: string;
+    nodeId: string;
+    action: string;
+    severity: "info" | "warn" | "error";
+    summary: string;
+    metadata?: Record<string, unknown>;
+    createdAt?: number;
+  }): void {
+    if (!this.metricsStore) return;
+    void this.metricsStore
+      .recordAuditEvent({
+        tenantId: params.tenantId,
+        category: "node",
+        action: params.action,
+        severity: params.severity,
+        actorId: params.nodeId,
+        nodeId: params.nodeId,
+        summary: params.summary,
+        metadata: params.metadata,
+        createdAt: params.createdAt,
+      })
+      .catch((err) => {
+        console.error(
+          "[gateway:node-bridge] Failed to record node audit event:",
+          err,
+        );
+      });
   }
 
   private async markNodeOfflineInStore(

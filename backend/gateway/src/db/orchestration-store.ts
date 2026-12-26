@@ -180,6 +180,9 @@ type DispatchExtraMetadata = {
   sessionId?: string;
   priority?: DispatchPriority;
   mountedAssetIds?: MountedAssetIds;
+  injectedExperienceIds?: string[];
+  distilledExperienceId?: string;
+  disableExperienceInjection?: boolean;
   reworkAttempt?: number;
 };
 
@@ -250,6 +253,9 @@ function mapRunRow(row: Record<string, unknown>): PersistedOrchestrationRun {
     autoMerge: toBoolean(row.auto_merge, false),
     autoSchedule: toBoolean(row.auto_schedule, false),
     ...(mountedAssetIds ? { mountedAssetIds } : {}),
+    ...(toBoolean(row.disable_experience_injection, false)
+      ? { disableExperienceInjection: true }
+      : {}),
     createdAt: toNumber(row.created_at),
     updatedAt: toNumber(row.updated_at),
   };
@@ -262,6 +268,10 @@ function mapTaskRow(row: Record<string, unknown>): OrchestrationTask {
   );
   const mountedAssetIds = parseJsonValue<MountedAssetIds | null>(
     row.mounted_asset_ids_json,
+    null,
+  );
+  const injectedExperienceIds = parseJsonValue<string[] | null>(
+    row.injected_experience_ids_json,
     null,
   );
   return {
@@ -288,6 +298,15 @@ function mapTaskRow(row: Record<string, unknown>): OrchestrationTask {
     requeueCount: toNumber(row.requeue_count, 0),
     priority: normalizePriority(row.priority),
     ...(mountedAssetIds ? { mountedAssetIds } : {}),
+    ...(injectedExperienceIds && Array.isArray(injectedExperienceIds)
+      ? { injectedExperienceIds }
+      : {}),
+    ...(row.distilled_experience_id
+      ? { distilledExperienceId: String(row.distilled_experience_id) }
+      : {}),
+    ...(toBoolean(row.disable_experience_injection, false)
+      ? { disableExperienceInjection: true }
+      : {}),
     createdAt: toNumber(row.created_at),
     updatedAt: toNumber(row.updated_at),
   };
@@ -306,6 +325,15 @@ function mapDispatchRow(row: Record<string, unknown>): PersistedWorkerDispatch {
     effort: String(row.effort || "high") as AgentEffortLevel,
     ...(meta.priority ? { priority: meta.priority } : {}),
     ...(meta.mountedAssetIds ? { mountedAssetIds: meta.mountedAssetIds } : {}),
+    ...(meta.injectedExperienceIds
+      ? { injectedExperienceIds: meta.injectedExperienceIds }
+      : {}),
+    ...(meta.distilledExperienceId
+      ? { distilledExperienceId: meta.distilledExperienceId }
+      : {}),
+    ...(meta.disableExperienceInjection
+      ? { disableExperienceInjection: true }
+      : {}),
     ...(meta.reworkAttempt !== undefined
       ? { reworkAttempt: meta.reworkAttempt }
       : {}),
@@ -421,6 +449,7 @@ CREATE TABLE IF NOT EXISTS orchestration_runs (
   auto_merge INTEGER NOT NULL DEFAULT 0,
   auto_schedule INTEGER NOT NULL DEFAULT 0,
   mounted_asset_ids_json TEXT,
+  disable_experience_injection INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -446,6 +475,9 @@ CREATE TABLE IF NOT EXISTS orchestration_tasks (
   requeue_count INTEGER NOT NULL DEFAULT 0,
   priority TEXT NOT NULL DEFAULT 'normal',
   mounted_asset_ids_json TEXT,
+  injected_experience_ids_json TEXT,
+  distilled_experience_id TEXT,
+  disable_experience_injection INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -573,6 +605,12 @@ function migrateSqliteP1Columns(db: DatabaseSync): void {
     "mounted_asset_ids_json",
     "TEXT",
   );
+  ensureSqliteColumn(
+    db,
+    "orchestration_runs",
+    "disable_experience_injection",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
 
   ensureSqliteColumn(
     db,
@@ -615,6 +653,24 @@ function migrateSqliteP1Columns(db: DatabaseSync): void {
     "orchestration_tasks",
     "mounted_asset_ids_json",
     "TEXT",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "injected_experience_ids_json",
+    "TEXT",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "distilled_experience_id",
+    "TEXT",
+  );
+  ensureSqliteColumn(
+    db,
+    "orchestration_tasks",
+    "disable_experience_injection",
+    "INTEGER NOT NULL DEFAULT 0",
   );
 }
 
@@ -678,8 +734,9 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
           `INSERT INTO orchestration_runs (
              run_id, tenant_id, workspace_id, title, goal, repo_root, base_ref,
              status, runtime_mode, rework_count, max_rework_attempts, auto_merge,
-             auto_schedule, mounted_asset_ids_json, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             auto_schedule, mounted_asset_ids_json, disable_experience_injection,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(run_id) DO UPDATE SET
              tenant_id = excluded.tenant_id,
              workspace_id = excluded.workspace_id,
@@ -694,6 +751,7 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
              auto_merge = excluded.auto_merge,
              auto_schedule = excluded.auto_schedule,
              mounted_asset_ids_json = excluded.mounted_asset_ids_json,
+             disable_experience_injection = excluded.disable_experience_injection,
              updated_at = excluded.updated_at`,
         )
         .run(
@@ -711,6 +769,7 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
           run.autoMerge ? 1 : 0,
           run.autoSchedule ? 1 : 0,
           run.mountedAssetIds ? JSON.stringify(run.mountedAssetIds) : null,
+          run.disableExperienceInjection ? 1 : 0,
           run.createdAt,
           run.updatedAt,
         );
@@ -735,8 +794,10 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
            task_id, run_id, title, depends_on_json, spec_json, preferred_dialect,
            worktree_mode, status, active_dispatch_id, receipt_json,
            rework_count, max_rework_attempts, auto_merge, auto_schedule,
-           requeue_count, priority, mounted_asset_ids_json, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           requeue_count, priority, mounted_asset_ids_json,
+           injected_experience_ids_json, distilled_experience_id,
+           disable_experience_injection, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO UPDATE SET
            title = excluded.title,
            depends_on_json = excluded.depends_on_json,
@@ -753,6 +814,9 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
            requeue_count = excluded.requeue_count,
            priority = excluded.priority,
            mounted_asset_ids_json = excluded.mounted_asset_ids_json,
+           injected_experience_ids_json = excluded.injected_experience_ids_json,
+           distilled_experience_id = excluded.distilled_experience_id,
+           disable_experience_injection = excluded.disable_experience_injection,
            updated_at = excluded.updated_at`,
       );
       for (const t of tasks) {
@@ -774,6 +838,9 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
           t.requeueCount ?? 0,
           t.priority ?? "normal",
           t.mountedAssetIds ? JSON.stringify(t.mountedAssetIds) : null,
+          t.injectedExperienceIds ? JSON.stringify(t.injectedExperienceIds) : null,
+          t.distilledExperienceId ?? null,
+          t.disableExperienceInjection ? 1 : 0,
           t.createdAt,
           t.updatedAt,
         );
@@ -866,6 +933,15 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
       ...(d.sessionId ? { sessionId: d.sessionId } : {}),
       ...(d.priority ? { priority: d.priority } : {}),
       ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
+      ...(d.injectedExperienceIds
+        ? { injectedExperienceIds: d.injectedExperienceIds }
+        : {}),
+      ...(d.distilledExperienceId
+        ? { distilledExperienceId: d.distilledExperienceId }
+        : {}),
+      ...(d.disableExperienceInjection
+        ? { disableExperienceInjection: true }
+        : {}),
       ...(d.reworkAttempt !== undefined
         ? { reworkAttempt: d.reworkAttempt }
         : {}),
@@ -1070,6 +1146,7 @@ ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS max_rework_attempts INT 
 ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS auto_merge BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS auto_schedule BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS mounted_asset_ids_json JSONB;
+ALTER TABLE orchestration_runs ADD COLUMN IF NOT EXISTS disable_experience_injection BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_runs_tenant_updated
   ON orchestration_runs(tenant_id, updated_at DESC);
@@ -1103,6 +1180,9 @@ ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS auto_schedule BOOLEAN N
 ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS requeue_count INT NOT NULL DEFAULT 0;
 ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'normal';
 ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS mounted_asset_ids_json JSONB;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS injected_experience_ids_json JSONB;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS distilled_experience_id TEXT;
+ALTER TABLE orchestration_tasks ADD COLUMN IF NOT EXISTS disable_experience_injection BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_tasks_run_status
   ON orchestration_tasks(run_id, status);
@@ -1219,8 +1299,9 @@ export class PgOrchestrationStore implements IOrchestrationStore {
         `INSERT INTO orchestration_runs (
            run_id, tenant_id, workspace_id, title, goal, repo_root, base_ref,
            status, runtime_mode, rework_count, max_rework_attempts, auto_merge,
-           auto_schedule, mounted_asset_ids_json, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)
+           auto_schedule, mounted_asset_ids_json, disable_experience_injection,
+           created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17)
          ON CONFLICT (run_id) DO UPDATE SET
            tenant_id = EXCLUDED.tenant_id,
            workspace_id = EXCLUDED.workspace_id,
@@ -1235,6 +1316,7 @@ export class PgOrchestrationStore implements IOrchestrationStore {
            auto_merge = EXCLUDED.auto_merge,
            auto_schedule = EXCLUDED.auto_schedule,
            mounted_asset_ids_json = EXCLUDED.mounted_asset_ids_json,
+           disable_experience_injection = EXCLUDED.disable_experience_injection,
            updated_at = EXCLUDED.updated_at`,
         [
           run.runId,
@@ -1251,6 +1333,7 @@ export class PgOrchestrationStore implements IOrchestrationStore {
           Boolean(run.autoMerge),
           Boolean(run.autoSchedule),
           run.mountedAssetIds ? JSON.stringify(run.mountedAssetIds) : null,
+          Boolean(run.disableExperienceInjection),
           run.createdAt,
           run.updatedAt,
         ],
@@ -1274,8 +1357,10 @@ export class PgOrchestrationStore implements IOrchestrationStore {
              task_id, run_id, title, depends_on_json, spec_json, preferred_dialect,
              worktree_mode, status, active_dispatch_id, receipt_json,
              rework_count, max_rework_attempts, auto_merge, auto_schedule,
-             requeue_count, priority, mounted_asset_ids_json, created_at, updated_at
-           ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17::jsonb, $18, $19)
+             requeue_count, priority, mounted_asset_ids_json,
+             injected_experience_ids_json, distilled_experience_id,
+             disable_experience_injection, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17::jsonb, $18::jsonb, $19, $20, $21, $22)
            ON CONFLICT (task_id) DO UPDATE SET
              title = EXCLUDED.title,
              depends_on_json = EXCLUDED.depends_on_json,
@@ -1292,6 +1377,9 @@ export class PgOrchestrationStore implements IOrchestrationStore {
              requeue_count = EXCLUDED.requeue_count,
              priority = EXCLUDED.priority,
              mounted_asset_ids_json = EXCLUDED.mounted_asset_ids_json,
+             injected_experience_ids_json = EXCLUDED.injected_experience_ids_json,
+             distilled_experience_id = EXCLUDED.distilled_experience_id,
+             disable_experience_injection = EXCLUDED.disable_experience_injection,
              updated_at = EXCLUDED.updated_at`,
           [
             t.taskId,
@@ -1311,6 +1399,11 @@ export class PgOrchestrationStore implements IOrchestrationStore {
             t.requeueCount ?? 0,
             t.priority ?? "normal",
             t.mountedAssetIds ? JSON.stringify(t.mountedAssetIds) : null,
+            t.injectedExperienceIds
+              ? JSON.stringify(t.injectedExperienceIds)
+              : null,
+            t.distilledExperienceId ?? null,
+            Boolean(t.disableExperienceInjection),
             t.createdAt,
             t.updatedAt,
           ],
@@ -1324,6 +1417,15 @@ export class PgOrchestrationStore implements IOrchestrationStore {
           ...(d.sessionId ? { sessionId: d.sessionId } : {}),
           ...(d.priority ? { priority: d.priority } : {}),
           ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
+          ...(d.injectedExperienceIds
+            ? { injectedExperienceIds: d.injectedExperienceIds }
+            : {}),
+          ...(d.distilledExperienceId
+            ? { distilledExperienceId: d.distilledExperienceId }
+            : {}),
+          ...(d.disableExperienceInjection
+            ? { disableExperienceInjection: true }
+            : {}),
           ...(d.reworkAttempt !== undefined
             ? { reworkAttempt: d.reworkAttempt }
             : {}),
@@ -1449,6 +1551,15 @@ export class PgOrchestrationStore implements IOrchestrationStore {
       ...(d.sessionId ? { sessionId: d.sessionId } : {}),
       ...(d.priority ? { priority: d.priority } : {}),
       ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
+      ...(d.injectedExperienceIds
+        ? { injectedExperienceIds: d.injectedExperienceIds }
+        : {}),
+      ...(d.distilledExperienceId
+        ? { distilledExperienceId: d.distilledExperienceId }
+        : {}),
+      ...(d.disableExperienceInjection
+        ? { disableExperienceInjection: true }
+        : {}),
       ...(d.reworkAttempt !== undefined
         ? { reworkAttempt: d.reworkAttempt }
         : {}),

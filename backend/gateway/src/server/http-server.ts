@@ -3,14 +3,29 @@ import http from "node:http";
 import {
   isAssetStatus,
   isAssetVisibility,
+  isAuditEventCategory,
+  isExperienceStatus,
+  isMetricsTimeRange,
   isNodeAvailability,
+  type CreateExperienceInput,
   type CreateMcpAssetInput,
   type CreateSkillAssetInput,
+  type DistillExperienceInput,
+  type DistillExperienceResponse,
+  type ExperienceHitFeedbackInput,
+  type ListAuditEventsResponse,
+  type ListExperiencesResponse,
   type ListMcpAssetsResponse,
   type ListNodesResponse,
   type ListSkillAssetsResponse,
+  type ListTrainingExperienceCasesResponse,
+  type MetricsTimeseriesResponse,
   type NodeAvailability,
   type NodeStatus,
+  type PlatformInsightsResponse,
+  type PlatformMetricsOverviewResponse,
+  type SearchExperiencesResponse,
+  type UpdateExperienceInput,
   type UpdateMcpAssetInput,
   type UpdateSkillAssetInput,
 } from "@aifc/protocol";
@@ -37,6 +52,17 @@ import {
   type IAssetsStore,
 } from "../db/assets-store.js";
 import type { PgPool } from "../db/client.js";
+import {
+  ExperienceStoreValidationError,
+  PgExperienceStore,
+  SqliteExperienceStore,
+  type IExperienceStore,
+} from "../db/experience-store.js";
+import {
+  PgMetricsStore,
+  SqliteMetricsStore,
+  type IMetricsStore,
+} from "../db/metrics-store.js";
 import type { IOrchestrationStore } from "../db/orchestration-store.js";
 import type {
   DeviceManager,
@@ -98,6 +124,8 @@ const ASSISTANT_TRAINING_SESSIONS_RE =
   /^\/api\/assistants\/([^/]+)\/training\/sessions$/;
 const ASSISTANT_TRAINING_SESSION_RE =
   /^\/api\/assistants\/([^/]+)\/training\/sessions\/([^/]+)$/;
+const ASSISTANT_TRAINING_EXPERIENCE_CASES_RE =
+  /^\/api\/assistants\/([^/]+)\/training\/experience-cases$/;
 
 // Independent pathname regexes (eliminating dead `$`-anchor sub-route branches)
 const SKILL_BY_ID_RE = /^\/api\/skills\/([^/]+)$/;
@@ -136,6 +164,9 @@ const SUBTASK_BY_ID_RE = /^\/api\/subtasks\/([^/]+)$/;
 const ASSET_MCP_BY_ID_RE = /^\/api\/assets\/mcp\/([^/]+)$/;
 const ASSET_SKILL_BY_ID_RE = /^\/api\/assets\/skills\/([^/]+)$/;
 
+const EXPERIENCE_HIT_RE = /^\/api\/experiences\/([^/]+)\/hit$/;
+const EXPERIENCE_BY_ID_RE = /^\/api\/experiences\/([^/]+)$/;
+
 function parseOptionalInt(
   raw: string | null,
   defaultVal: number,
@@ -159,6 +190,10 @@ export function createHttpServer(deps: {
   orchestration?: OrchestrationRuntimeEngine;
   orchestrationStore?: IOrchestrationStore;
   assetsStore?: IAssetsStore;
+  experienceStore?: IExperienceStore;
+  metricsStore?: IMetricsStore;
+  knowledgeServiceUrl?: string;
+  recommendationServiceUrl?: string;
   nodeBridge?: NodeBridgeRegistry;
   auth?: Partial<AuthConfig>;
   pool?: PgPool;
@@ -169,6 +204,43 @@ export function createHttpServer(deps: {
   const assetsStore: IAssetsStore =
     deps.assetsStore ??
     (deps.pool ? new PgAssetsStore(deps.pool) : new SqliteAssetsStore(":memory:"));
+  const experienceStore: IExperienceStore =
+    deps.experienceStore ??
+    (deps.pool
+      ? new PgExperienceStore(deps.pool, {
+          knowledgeServiceUrl: deps.knowledgeServiceUrl,
+        })
+      : new SqliteExperienceStore(":memory:", {
+          knowledgeServiceUrl: deps.knowledgeServiceUrl,
+        }));
+  const metricsStore: IMetricsStore =
+    deps.metricsStore ??
+    (deps.pool
+      ? new PgMetricsStore(deps.pool, {
+          recommendationServiceUrl: deps.recommendationServiceUrl,
+        })
+      : new SqliteMetricsStore(":memory:", {
+          recommendationServiceUrl: deps.recommendationServiceUrl,
+        }));
+
+  metricsStore.attachProviders({
+    orchestrationStore: deps.orchestrationStore,
+    assetsStore,
+    experienceStore,
+    nodeBridge: deps.nodeBridge,
+    devices: deps.devices,
+    openClaw: deps.openClaw,
+    hiddenIds: deps.hiddenIds,
+    delistedIds: deps.delistedIds,
+    sessions: deps.sessions,
+    ...(deps.recommendationServiceUrl
+      ? { recommendationServiceUrl: deps.recommendationServiceUrl }
+      : {}),
+  });
+
+  if (deps.nodeBridge) {
+    deps.nodeBridge.attachMetricsStore(metricsStore);
+  }
 
   const orchestrationEngine =
     deps.orchestration ??
@@ -178,8 +250,12 @@ export function createHttpServer(deps: {
       persistAssistantsData: deps.persistAssistantsData,
       store: deps.orchestrationStore,
       assetsStore,
+      experienceStore,
+      metricsStore,
       nodeBridge: deps.nodeBridge,
     });
+  orchestrationEngine.attachExperienceStore(experienceStore);
+  orchestrationEngine.attachMetricsStore(metricsStore);
   const orchestrationHandlers = createOrchestrationMethods({
     orchestration: orchestrationEngine,
   });
@@ -503,6 +579,37 @@ export function createHttpServer(deps: {
         sessionMatch[1],
         sessionMatch[2],
         deps,
+      );
+      return;
+    }
+
+    // P2: GET /api/assistants/:id/training/experience-cases
+    const trainingExpCasesMatch = pathname.match(
+      ASSISTANT_TRAINING_EXPERIENCE_CASES_RE,
+    );
+    if (trainingExpCasesMatch && req.method === "GET") {
+      const assistantId = decodeURIComponent(trainingExpCasesMatch[1]);
+      const dialectParam = query.get("dialect") ?? undefined;
+      const limitParam = parseOptionalInt(query.get("limit"), 20, 1);
+      const tenantParam =
+        query.get("tenantId") ??
+        (authCtx.authenticated ? authCtx.tenantId : DEFAULT_TENANT_ID);
+
+      void respondJson(
+        res,
+        200,
+        async (): Promise<ListTrainingExperienceCasesResponse> => {
+          const cases = await experienceStore.buildTrainingCases({
+            tenantId: tenantParam,
+            dialect: dialectParam,
+            limit: limitParam,
+          });
+          return {
+            ok: true,
+            assistantId,
+            cases,
+          };
+        },
       );
       return;
     }
@@ -2269,6 +2376,388 @@ export function createHttpServer(deps: {
         const assistantId = query.get("assistantId") ?? undefined;
         void respondJson(res, 200, async () =>
           orchestrationHandlers["orchestration.memory.get"]({ assistantId }),
+        );
+        return;
+      }
+    }
+
+    // ========================================
+    // P2 Experience Compounding Flywheel API (`/api/experiences/*`)
+    // ========================================
+    if (pathname.startsWith("/api/experiences")) {
+      const respondExperienceResult = async (
+        statusCode: number,
+        fn: () => Promise<unknown>,
+      ): Promise<void> => {
+        try {
+          const payload = await fn();
+          res.writeHead(statusCode, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payload));
+        } catch (err) {
+          if (err instanceof ExperienceStoreValidationError) {
+            writeError(res, err.statusCode, err.message, err.code);
+            return;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          writeError(res, 400, msg, "INVALID_EXPERIENCE_REQUEST");
+        }
+      };
+
+      if (pathname === "/api/experiences") {
+        if (req.method === "GET") {
+          const rawStatus = query.get("status");
+          const limitRaw = query.get("limit");
+          const offsetRaw = query.get("offset");
+          const reworkOnlyRaw = query.get("reworkOnly");
+          const reworkOnly =
+            reworkOnlyRaw === "true" || reworkOnlyRaw === "1"
+              ? true
+              : undefined;
+
+          void respondExperienceResult(
+            200,
+            async (): Promise<ListExperiencesResponse> => {
+              const { items, total } = await experienceStore.listExperiences({
+                requesterTenantId: authCtx.tenantId,
+                tenantId: query.get("tenantId") ?? undefined,
+                repo: query.get("repo") ?? undefined,
+                dialect: query.get("dialect") ?? undefined,
+                tag: query.get("tag") ?? undefined,
+                status: isExperienceStatus(rawStatus) ? rawStatus : undefined,
+                reworkOnly,
+                search: query.get("search") ?? undefined,
+                limit:
+                  limitRaw !== null && limitRaw.trim() !== ""
+                    ? parseOptionalInt(limitRaw, 50, 1)
+                    : undefined,
+                offset: parseOptionalInt(offsetRaw, 0, 0),
+              });
+              return { ok: true, items, total };
+            },
+          );
+          return;
+        }
+
+        if (req.method === "POST") {
+          void respondExperienceResult(201, async () => {
+            const raw = await readRequestBody(req);
+            const body = (
+              raw ? JSON.parse(raw) : {}
+            ) as CreateExperienceInput;
+            const effectiveTenantId = authCtx.authenticated
+              ? authCtx.tenantId
+              : typeof body.tenantId === "string" && body.tenantId.trim()
+                ? body.tenantId.trim()
+                : authCtx.tenantId;
+            const entry = await experienceStore.createExperience({
+              ...body,
+              tenantId: effectiveTenantId,
+            });
+            await metricsStore.recordAuditEvent({
+              tenantId: effectiveTenantId,
+              category: "experience",
+              action: "experience.created",
+              severity: "info",
+              actorId: authCtx.userId ?? "api",
+              summary: `Created experience "${entry.title}" (${entry.id})`,
+              metadata: {
+                experienceId: entry.id,
+                repoPattern: entry.repoPattern,
+                dialect: entry.dialect,
+              },
+            });
+            return { ok: true, entry };
+          });
+          return;
+        }
+      }
+
+      if (req.method === "GET" && pathname === "/api/experiences/search") {
+        const searchQueryText = query.get("query") ?? "";
+        const rawStatus = query.get("status");
+        const tagsRaw = query.get("tags");
+        const tags = tagsRaw
+          ? tagsRaw
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : undefined;
+        const topK = parseOptionalInt(query.get("topK"), 5, 1);
+        const minScoreRaw = query.get("minScore");
+        const minScore =
+          minScoreRaw !== null && minScoreRaw.trim() !== ""
+            ? Number.parseFloat(minScoreRaw)
+            : undefined;
+        const reworkOnly =
+          query.get("reworkOnly") === "true" || query.get("reworkOnly") === "1";
+        const recordHit =
+          query.get("recordHit") === "true" || query.get("recordHit") === "1";
+
+        void respondExperienceResult(
+          200,
+          async (): Promise<SearchExperiencesResponse> => {
+            const hits = await experienceStore.search({
+              tenantId: query.get("tenantId") ?? authCtx.tenantId,
+              query: searchQueryText,
+              repo: query.get("repo") ?? undefined,
+              dialect: query.get("dialect") ?? undefined,
+              tags,
+              status: isExperienceStatus(rawStatus) ? rawStatus : "active",
+              reworkOnly,
+              topK,
+              ...(minScore !== undefined && Number.isFinite(minScore)
+                ? { minScore }
+                : {}),
+              recordHit,
+            });
+            if (recordHit && hits.length > 0) {
+              await metricsStore.recordAuditEvent({
+                tenantId: authCtx.tenantId,
+                category: "experience",
+                action: "experience.hit",
+                severity: "info",
+                actorId: authCtx.userId ?? "search",
+                summary: `Search recalled and recorded hit on ${hits.length} experience(s) for query "${searchQueryText.slice(0, 64)}"`,
+                metadata: {
+                  injectedExperienceIds: hits.map((h) => h.entry.id),
+                },
+              });
+            }
+            return { ok: true, query: searchQueryText.trim(), hits };
+          },
+        );
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/api/experiences/distill") {
+        void respondExperienceResult(
+          200,
+          async (): Promise<DistillExperienceResponse> => {
+            const raw = await readRequestBody(req);
+            const body = (
+              raw ? JSON.parse(raw) : {}
+            ) as DistillExperienceInput;
+            const effectiveTenantId = authCtx.authenticated
+              ? authCtx.tenantId
+              : typeof body.tenantId === "string" && body.tenantId.trim()
+                ? body.tenantId.trim()
+                : authCtx.tenantId;
+            const result = await experienceStore.distill({
+              ...body,
+              tenantId: effectiveTenantId,
+            });
+            await metricsStore.recordAuditEvent({
+              tenantId: effectiveTenantId,
+              category: "experience",
+              action: "experience.distilled",
+              severity: "info",
+              actorId: authCtx.userId ?? "api",
+              runId: body.runId,
+              taskId: body.taskId,
+              dispatchId: body.dispatchId,
+              summary: `Distilled experience "${result.entry.title}" (${result.entry.id}, deduplicated=${result.deduplicated})`,
+              metadata: {
+                experienceId: result.entry.id,
+                deduplicated: result.deduplicated,
+                reworkRecovered: result.entry.reworkRecovered,
+              },
+            });
+            return {
+              ok: true,
+              entry: result.entry,
+              deduplicated: result.deduplicated,
+            };
+          },
+        );
+        return;
+      }
+
+      const expHitMatch = pathname.match(EXPERIENCE_HIT_RE);
+      if (expHitMatch && req.method === "POST") {
+        const expId = decodeURIComponent(expHitMatch[1]);
+        void respondExperienceResult(200, async () => {
+          const raw = await readRequestBody(req);
+          const body = (
+            raw ? JSON.parse(raw) : {}
+          ) as ExperienceHitFeedbackInput;
+          const entry = await experienceStore.recordHit(
+            expId,
+            body,
+            authCtx.tenantId,
+          );
+          await metricsStore.recordAuditEvent({
+            tenantId: authCtx.tenantId,
+            category: "experience",
+            action: "experience.hit",
+            severity: "info",
+            actorId: authCtx.userId ?? "api",
+            runId: body.runId,
+            taskId: body.taskId,
+            dispatchId: body.dispatchId,
+            summary: `Recorded hit #${entry.hitCount} on experience "${entry.title}" (${entry.id})`,
+            metadata: {
+              injectedExperienceIds: [entry.id],
+              helpful: body.helpful,
+              hitCount: entry.hitCount,
+              helpfulScore: entry.helpfulScore,
+            },
+          });
+          return { ok: true, entry };
+        });
+        return;
+      }
+
+      const expByIdMatch = pathname.match(EXPERIENCE_BY_ID_RE);
+      if (expByIdMatch) {
+        const expId = decodeURIComponent(expByIdMatch[1]);
+        if (req.method === "GET") {
+          void respondExperienceResult(200, async () => {
+            const entry = await experienceStore.getExperience(
+              expId,
+              authCtx.tenantId,
+            );
+            if (!entry) {
+              throw new ExperienceStoreValidationError(
+                `Experience entry not found: ${expId}`,
+                "EXPERIENCE_NOT_FOUND",
+                404,
+              );
+            }
+            return { ok: true, entry };
+          });
+          return;
+        }
+        if (req.method === "PATCH") {
+          void respondExperienceResult(200, async () => {
+            const raw = await readRequestBody(req);
+            const body = (raw ? JSON.parse(raw) : {}) as UpdateExperienceInput;
+            const entry = await experienceStore.updateExperience(
+              expId,
+              body,
+              authCtx.tenantId,
+            );
+            return { ok: true, entry };
+          });
+          return;
+        }
+        if (req.method === "DELETE") {
+          const hard = query.get("hard") === "true";
+          void respondExperienceResult(200, async () => {
+            const result = await experienceStore.deleteExperience(expId, {
+              requesterTenantId: authCtx.tenantId,
+              hard,
+            });
+            return { ok: true, ...result };
+          });
+          return;
+        }
+      }
+    }
+
+    // ========================================
+    // P2 Real Observability & Engineering Efficiency Metrics API (`/api/metrics/*`)
+    // ========================================
+    if (pathname.startsWith("/api/metrics")) {
+      const targetTenant = query.get("tenantId") ?? authCtx.tenantId;
+
+      if (req.method === "GET" && pathname === "/api/metrics/overview") {
+        const rawRange = query.get("range");
+        if (rawRange !== null && !isMetricsTimeRange(rawRange)) {
+          writeError(
+            res,
+            400,
+            `Invalid range "${rawRange}": expected "24h" | "7d" | "30d"`,
+            "INVALID_METRICS_RANGE",
+          );
+          return;
+        }
+        const range = rawRange ?? "7d";
+        void respondJson(
+          res,
+          200,
+          async (): Promise<PlatformMetricsOverviewResponse> => {
+            const overview = await metricsStore.getOverview(
+              targetTenant,
+              range,
+            );
+            return { ok: true, overview };
+          },
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/metrics/timeseries") {
+        const rawRange = query.get("range");
+        if (rawRange !== null && !isMetricsTimeRange(rawRange)) {
+          writeError(
+            res,
+            400,
+            `Invalid range "${rawRange}": expected "24h" | "7d" | "30d"`,
+            "INVALID_METRICS_RANGE",
+          );
+          return;
+        }
+        const range = rawRange ?? "7d";
+        void respondJson(
+          res,
+          200,
+          async (): Promise<MetricsTimeseriesResponse> => {
+            const points = await metricsStore.getTimeseries(
+              targetTenant,
+              range,
+            );
+            return { ok: true, range, points };
+          },
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/metrics/insights") {
+        const assistantId = query.get("assistantId") ?? undefined;
+        void respondJson(
+          res,
+          200,
+          async (): Promise<PlatformInsightsResponse> => {
+            const insights = await metricsStore.getInsights(
+              targetTenant,
+              assistantId,
+            );
+            return { ok: true, insights };
+          },
+        );
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/api/metrics/audit-logs") {
+        const rawCategory = query.get("category");
+        if (rawCategory !== null && !isAuditEventCategory(rawCategory)) {
+          writeError(
+            res,
+            400,
+            `Invalid audit category "${rawCategory}"`,
+            "INVALID_AUDIT_CATEGORY",
+          );
+          return;
+        }
+        const limit = parseOptionalInt(query.get("limit"), 50, 1);
+        const offset = parseOptionalInt(query.get("offset"), 0, 0);
+        void respondJson(
+          res,
+          200,
+          async (): Promise<ListAuditEventsResponse> => {
+            const { items, total } = await metricsStore.listAuditLogs(
+              targetTenant,
+              {
+                tenantId: targetTenant,
+                category: rawCategory ?? undefined,
+                runId: query.get("runId") ?? undefined,
+                nodeId: query.get("nodeId") ?? undefined,
+                limit,
+                offset,
+              },
+            );
+            return { ok: true, items, total };
+          },
         );
         return;
       }
