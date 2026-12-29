@@ -135,7 +135,7 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
         : undefined;
     let result: NodeEventFrame;
     try {
-      const mounted = mountAssets(worktreePath, p.mountedAssets, p.mountedExperiences);
+      const mounted = mountAssets(worktreePath, p.mountedAssets, p.mountedExperiences, p.mountedBotHome);
       try {
         const run = (script?: string) =>
           runGuarded(
