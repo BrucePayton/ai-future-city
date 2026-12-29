@@ -14,6 +14,7 @@ import {
 } from "@aifc/protocol";
 import { capabilities, startBridge, bridgeUrl } from "./bridge-client.js";
 import { loadCredentials, nodeHome, saveCredentials } from "./credentials.js";
+import { runTeam, teamUsage } from "./team-cli.js";
 
 const usage = [
   "Usage:",
@@ -26,6 +27,7 @@ const usage = [
   "  aifc-node bot sync [--slug <slug>]",
   "  aifc-node bot list [--project <projectId>]",
   "  All bot commands accept [--token <jwt>] [--server <http-url>] [--home <dir>]",
+  teamUsage,
   "  aifc-node doctor [--home <dir>]",
   "  aifc-node service print-launchd|print-systemd [--home <dir>]",
 ].join("\n");
@@ -93,8 +95,19 @@ function gateway(url: string, token?: string, tenantId?: string): Gateway {
       );
     if (!response.ok || data?.ok !== true) {
       const auth = [401, 403].includes(response.status) || path === "/api/auth/dev-token";
+      const code = data?.code ?? data?.error?.code ?? data?.error;
+      const safeCode =
+        typeof code === "string" &&
+        /^[A-Z][A-Z0-9_]{1,79}$/.test(code) &&
+        (!token || !code.includes(token))
+          ? " " + code
+          : "";
       throw Error(
-        path + " failed (HTTP " + response.status + ")" + (auth ? ". Supply --token <jwt>" : ""),
+        "Gateway request failed (HTTP " +
+          response.status +
+          ")" +
+          safeCode +
+          (auth ? ". Supply --token <jwt>" : ""),
       );
     }
     return data;
@@ -110,6 +123,7 @@ function gateway(url: string, token?: string, tenantId?: string): Gateway {
 }
 
 async function main() {
+  if (process.argv[2] === "team") return runTeam(process.argv.slice(3), gateway);
   const {
     values: v,
     positionals: [cmd, sub],

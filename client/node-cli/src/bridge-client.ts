@@ -135,8 +135,41 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
         : undefined;
     let result: NodeEventFrame;
     try {
-      const mounted = mountAssets(worktreePath, p.mountedAssets, p.mountedExperiences, p.mountedBotHome);
+      const mounted = mountAssets(
+        worktreePath,
+        p.mountedAssets,
+        p.mountedExperiences,
+        p.mountedBotHome,
+        p.capabilityManifest,
+      );
       try {
+        const ctx = p.teamRuntimeContext;
+        if (ctx) {
+          const url = new URL(ctx.gatewayHttpUrl);
+          if (
+            !["http:", "https:"].includes(url.protocol) ||
+            url.username ||
+            url.password ||
+            url.search ||
+            url.hash ||
+            ctx.runId !== runId ||
+            ctx.taskId !== taskId ||
+            ctx.dispatchId !== dispatchId ||
+            !Number.isSafeInteger(ctx.nestedDepth) ||
+            ctx.nestedDepth < 0
+          )
+            throw Error("Invalid team runtime context");
+        }
+        // Undefined values suppress stale task variables inherited from the node process.
+        Object.assign(mounted.env, {
+          AIFC_GATEWAY_HTTP_URL: ctx?.gatewayHttpUrl,
+          AIFC_RUN_ID: ctx?.runId,
+          AIFC_TASK_ID: ctx?.taskId,
+          AIFC_DISPATCH_ID: ctx?.dispatchId,
+          AIFC_NESTED_DEPTH: ctx?.nestedDepth.toString(),
+        });
+        if (process.env.AIFC_AUTH_TOKEN === o.token)
+          Object.assign(mounted.env, { AIFC_AUTH_TOKEN: undefined });
         const run = (script?: string) =>
           runGuarded(
             resolveDriverCommand(dialect, prompt, script),
