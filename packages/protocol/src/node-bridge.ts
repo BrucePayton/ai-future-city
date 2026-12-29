@@ -4,6 +4,12 @@ import type { MountedDispatchAssets } from "./assets.js";
 import type { DetectedAgentInfo } from "./project-space.js";
 import type { MountedExperienceItem } from "./experience.js";
 import type {
+  OutboundNetworkPolicy,
+  ResourceLimitPolicy,
+  ResumeWipPatchDescriptor,
+  ScopedGitAuthGrant,
+} from "./enterprise.js";
+import type {
   AgentDialectId,
   AgentEffortLevel,
   DispatchPriority,
@@ -85,12 +91,14 @@ export function normalizeNodeHostType(raw: unknown): NodeHostType {
 
 export type SandboxBackend =
   | "seatbelt"
+  | "bubblewrap"
   | "docker"
   | "ephemeral-vm"
   | "process-guarded";
 
 export const SANDBOX_BACKENDS: readonly SandboxBackend[] = [
   "seatbelt",
+  "bubblewrap",
   "docker",
   "ephemeral-vm",
   "process-guarded",
@@ -106,6 +114,8 @@ export interface SandboxPolicy {
   blockedCommandPatterns: string[];
   /** Hard execution timeout in milliseconds; defaults to `900_000` (15 minutes). */
   maxExecutionMs: number;
+  outboundPolicy?: OutboundNetworkPolicy;
+  resourceLimits?: ResourceLimitPolicy;
 }
 
 export function createDefaultSandboxPolicy(
@@ -119,6 +129,8 @@ export function createDefaultSandboxPolicy(
     blockedCommandPatterns:
       overrides?.blockedCommandPatterns ?? [...DEFAULT_BLOCKED_COMMAND_PATTERNS],
     maxExecutionMs: overrides?.maxExecutionMs ?? DEFAULT_SANDBOX_MAX_EXECUTION_MS,
+    ...(overrides?.outboundPolicy && { outboundPolicy: overrides.outboundPolicy }),
+    ...(overrides?.resourceLimits && { resourceLimits: overrides.resourceLimits }),
   };
 }
 
@@ -281,6 +293,7 @@ export const NODE_RPC_METHODS: readonly NodeRpcMethod[] = [
 ] as const;
 
 export type WorktreeProvisionParams = {
+  gitAuth?: ScopedGitAuthGrant;
   dispatchId: string;
   projectId?: string;
   baseRef: string;
@@ -333,6 +346,7 @@ export interface DispatchExecuteParams {
    */
   mountedExperiences?: MountedExperienceItem[];
   sandboxPolicy: SandboxPolicy;
+  resumeWipPatch?: ResumeWipPatchDescriptor;
 }
 
 export interface DispatchExecuteResult {
@@ -375,6 +389,7 @@ export interface WorktreeMergeResult {
 }
 
 export interface WorktreePublishBranchParams {
+  gitAuth?: ScopedGitAuthGrant;
   projectId?: string;
   repoRoot?: string;
   repoUrl?: string;
@@ -493,10 +508,15 @@ export interface DispatchCompletedEventData {
   summary: string;
   exitCode: number;
   memoryRuleExtracted?: string;
+  tokensUsed?: number;
+  wipAppliedArtifactId?: string;
 }
 
 export type DispatchFailureReason =
   | "sandbox_blocked"
+  | "budget_exceeded"
+  | "memory_limit_exceeded"
+  | "network_blocked"
   | "worktree_error"
   | "process_exited"
   | "timeout"
@@ -523,6 +543,10 @@ export type NodePreemptReason =
   | (string & {});
 
 export interface NodePreemptedEventData {
+  wipPatch?: string;
+  baseCommitSha?: string;
+  uncommittedFiles?: string[];
+  wipArtifactId?: string;
   nodeId: string;
   dispatchId: string;
   runId: string;

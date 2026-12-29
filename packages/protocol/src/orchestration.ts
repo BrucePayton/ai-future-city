@@ -131,6 +131,8 @@ export type StartDispatchInput = BotAssignment & {
 };
 
 export type OrchestrationTask = BotAssignment & {
+  pendingWipArtifactId?: string;
+  lastWipNodeId?: string;
   taskId: string;
   runId: string;
   title: string;

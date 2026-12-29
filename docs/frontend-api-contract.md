@@ -1238,3 +1238,85 @@ aifc-node team crystallize-skill --experience-id <id> [--name <name>] [--version
 ```
 
 父派单、发送派单、工具派单和 Run 缺省取 teamRuntimeContext。缺少上下文时须显式提供必需 ID 并使用已配置网关。评审命令的 task-id 指被审任务，当前派单作为 reviewerDispatchId。沿用租户鉴权，成功向标准输出写响应 JSON，退出 0。失败向标准错误写脱敏错误及业务码，退出非零。不得记录凭证或将记忆正文写入诊断日志。
+
+## Round 3 (Enterprise Security, Hosted Cloud Workspace MCP, WIP Patch Preemption Handoff & Production Observability)
+
+Stage 1 锁定共享类型和接口语义。以下为后续实现与联调的验收依据，接口上线状态另行确认。类型从 `@aifc/protocol` 导入。新增的项目、任务与节点字段均可省略，旧客户端可继续沿用原流程。
+
+### 1. 企业认证与权限（P3B-1）
+
+| 接口 | 调用与响应 |
+| --- | --- |
+| `GET /api/auth/providers` | 登录前读取 `ListAuthProvidersResponse`。按 `mode`（`enforce` 或 `compat`）、`nodeEnv` 和各项 `enabled` 展示入口。提供方为 `oidc`、`feishu`、`dev_token`，只返回公开配置。 |
+| `POST /api/auth/sso/exchange` | 提交 `SsoExchangeRequest`，选择 `oidc` 或 `feishu`，按流程提供 `code` 与 `redirectUri` 或 `idToken`。成功返回 `SsoExchangeResponse`，含 `token`、`expiresAt`、`user`。网关核验身份与租户，客户端的 `requestedRole` 仅为申请。 |
+| `GET /api/auth/me` | 返回 `AuthMeResponse`。以 `authenticated` 判断认证状态，`user` 含用户与租户 ID、原始 `role`、`normalizedRole`、`permissions`、显示名和可选邮箱、身份提供方。 |
+| `POST /api/auth/dev-token` | 沿用开发态签发协议。`NODE_ENV=production` 时禁用并返回 HTTP 403，前端隐藏该入口。 |
+
+受保护请求沿用 `Authorization: Bearer <jwt>`。网关先验证身份、租户和项目访问范围，再校验权限。强制认证下缺少有效身份返回 `401 UNAUTHORIZED`，角色权限不足返回 `403 FORBIDDEN_ROLE`。前端按 `permissions` 控制按钮，服务端独立校验。项目的 `ownerUserId` 标识负责人。
+
+| 规范角色 | 兼容的旧值 | 权限 |
+| --- | --- | --- |
+| `org_admin` | `admin`、`superadmin` | 全部 15 项，含 `org:manage`、`node:revoke` |
+| `project_owner` | `owner`、`lead` | 除 `org:manage`、`node:revoke` 外的 13 项，即开发者权限加 `project:write`、`project:delete`、`node:pair`、`asset:write` |
+| `developer` | `member`、`user` 及其他未知值 | `project:read`、`run:dispatch`、`run:approve`、`workspace:hosted`、`artifact:write`、`artifact:read`、`bot:write`、`bot:read`、`metrics:read` |
+| `node_contributor` | `node`、`contributor` | `project:read`、`node:pair`、`bot:read`、`bot:write`、`artifact:read` |
+
+### 2. 私有仓库短期凭证（P3B-2）
+
+`POST /api/projects/:id/git-credentials/mint` 为已授权项目签发 `MintScopedGitAuthResponse`，含 `projectId` 和 `grant`（`username`、`token`、`expiresAt`、可选 `provider`）。网关从项目 `gitTokenEnvRef` 解析凭证，长期密钥留在网关。授权仅限目标仓库与有效期。
+
+网关可在 `worktree.provision` 或 `worktree.publish_branch` 中附带 `gitAuth`。node-cli 仅为本次 Git 子进程设置临时 `GIT_ASKPASS`，成功、失败或取消后均清理。过期须重新签发。禁止把凭证写入仓库 URL、Git 配置、日志或制品。
+
+### 3. 项目制品黑板与抢占恢复（P3B-4）
+
+| 接口 | 权限 | 契约 |
+| --- | --- | --- |
+| `GET /api/projects/:id/artifacts` | `artifact:read` | 列出当前项目制品，按 `artifactId` 定位详情。 |
+| `POST /api/projects/:id/artifacts` | `artifact:write` | 提交 `CreateProjectArtifactInput`，必填 `kind`、`name`、`content`。服务端生成 `ProjectArtifact` 的归属、ID、`sha256`、`sizeBytes` 和创建时间。 |
+| `GET /api/projects/:id/artifacts/:artifactId` | `artifact:read` | 读取 `ProjectArtifact`，包含正文及可选的运行、任务、来源节点、派单与版本信息。 |
+| `DELETE /api/projects/:id/artifacts/:artifactId` | `artifact:write` | 删除指定项目制品，成功后刷新列表。 |
+
+制品类型为 `wip_patch`、`design_doc`、`test_report`、`bundle`、`note`。抢占交接按以下顺序进行。
+
+1. 节点在清理工作树前通过 `node.preempted.wipPatch` 提交未提交改动，可附 `baseCommitSha`、`uncommittedFiles`。已有制品可传 `wipArtifactId`。缺少补丁和制品 ID 时沿用原抢占流程。
+2. 网关保存 `wip_patch` 或验证已有制品的归属与类型，记录来源派单和节点，在任务写入 `pendingWipArtifactId`、`lastWipNodeId`。
+3. 再派单时网关将正文映射到 `dispatch.execute` 的 `resumeWipPatch.patch`，携带 `artifactId` 及可用的基线、文件清单和 `fromNodeId`。接收节点先校验基线并应用补丁，再执行任务。
+4. 成功后在 `dispatch.completed` 回报 `wipAppliedArtifactId`。仅当回执匹配当前待恢复 ID 时清除待恢复标记。冲突时保留制品和待恢复记录，避免覆盖新改动或误报成功。
+
+### 4. Mode B 云端工作区与 Workspace MCP（P3B-5）
+
+`ProjectSpace.workspaceMode` 支持 `hybrid`、`endpoint_mirror`、`hosted_mcp`。托管操作要求 `workspace:hosted`。
+
+- `GET /api/projects/:id/hosted-workspaces` 列出 `HostedWorkspace`，含分支、基线、`headSha`、创建人、到期时间和状态（`active`、`closed`、`failed`）。列表不含令牌。
+- `POST /api/projects/:id/hosted-workspaces` 接收 `CreateHostedWorkspaceInput`，可传 `runId`、`taskId`、`branchName`、`baseRef`、`ttlMinutes`。返回 `CreateHostedWorkspaceResponse`，含 `workspace`、`mcpToken`、`mcpEndpointPath`、`expiresAt`。
+- `DELETE /api/projects/:id/hosted-workspaces/:workspaceId` 关闭工作区并终止访问。仅未过期且处于 `active` 的工作区接受工具调用。
+
+客户端向返回的 `mcpEndpointPath`（`POST /api/mcp/workspaces/:workspaceId`）发送 JSON-RPC 2.0，使用 `Authorization: Bearer <mcpToken>`，令牌仅限该工作区。每次请求使用独立的 `id`，响应回显同一 `id`，返回 `result` 或 `error`（`code`、`message`、可选 `data`）。
+
+| 方法 | 行为 |
+| --- | --- |
+| `initialize` | 交换协议版本、客户端与服务端信息、能力声明。 |
+| `tools/list` | 从 `result.tools` 读取 `WorkspaceMcpToolDefinition[]`，每项含 `name`、`description`、`inputSchema`。 |
+| `tools/call` | 传 `params.name` 和符合对应 schema 的 `params.arguments`。文件操作限制在工作区内。 |
+
+工具集为 `fs_list`、`fs_read`、`fs_write`、`code_search`、`run_gate`、`git_status`、`git_diff`、`git_commit`、`git_publish_branch`。查询工作树状态示例：
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"git_status","arguments":{}}}
+```
+
+### 5. 沙箱、资源用量与预算熔断（P3B-3）
+
+节点可声明 `bubblewrap` 后端。项目 `outboundAllowedDomains` 映射到 `SandboxPolicy.outboundPolicy.allowedDomains`，启用 `enforceAllowlist` 时阻止未获准的域名。`resourceLimits` 可设 `nice`、`maxMemoryMb`、`maxCpuPct`、`dailyTokenBudget`、`taskTokenBudget`。节点在完成事件上报 `tokensUsed`，失败原因可为 `budget_exceeded`、`memory_limit_exceeded` 或 `network_blocked`。
+
+`GET /api/metrics/resource-usage` 要求 `metrics:read`，提供当前租户的 `ResourceUsageSnapshot`，按 `tenantId`、`dateKey` 展示 `tokensUsed`、`executionMs`、`preemptions`、可选日预算和 `circuitOpen`。达到适用日预算时熔断，新派单返回 `429 DAILY_BUDGET_EXCEEDED`。前端展示用量与预算，停止自动重试，刷新快照确认熔断解除后再派单。
+
+### 6. 外部触发器（P4-4）
+
+- `POST /api/connectors/webhook/:projectId` 按项目 `webhookSecretEnvRef` 引用的服务端密钥校验来源。请求为 `ExternalWebhookTriggerInput`，必填 `goal`，可带 `title`、`botSlug`、`baseRef`、`autoPlan`、`autoDispatch`、`externalRef`。成功返回 `ExternalTriggerRunReceipt`，含 `runId`、`projectId`、`plannedTaskCount` 和可选 `assignedBotSlug`。
+- `POST /api/connectors/feishu/events` 处理回调验证与事件订阅。核验来源后将触发事件映射到已绑定租户和项目，按事件标识去重，避免重复创建运行。
+- `POST /api/connectors/feishu/card-action` 将卡片操作归一为 `FeishuCardActionPayload`（必填 `itemId`、`resolution`，可选 `retry`、`operatorId`）。核验操作者身份与审批权限后处理目标事项。外部派单同样受项目范围和日预算约束。
+
+### 7. Prometheus 生产观测
+
+`GET /metrics` 供 Prometheus 抓取，返回文本格式指标。监控派单结果、执行耗时、抢占次数、令牌用量和预算熔断状态。限制抓取端访问范围，标签不得包含凭证、仓库 URL、补丁正文或用户输入。前端用量展示使用第 5 节的 JSON 接口。

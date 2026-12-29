@@ -1,5 +1,6 @@
 import type { NodeCapabilities, NodeHostType } from "./node-bridge.js";
 import type { AgentDialectId } from "./orchestration.js";
+import type { ProjectWorkspaceMode } from "./enterprise.js";
 
 export type GitProviderKind = "none" | "github" | "gitlab" | "gitea";
 
@@ -19,6 +20,12 @@ export function isProjectSpaceStatus(value: unknown): value is ProjectSpaceStatu
 }
 
 export interface ProjectSpace {
+  workspaceMode?: ProjectWorkspaceMode;
+  /** Gateway environment variable name only. */
+  webhookSecretEnvRef?: string;
+  outboundAllowedDomains?: string[];
+  dailyTokenBudget?: number;
+  ownerUserId?: string;
   requireQaReview?: boolean;
   projectId: string;
   tenantId: string;
