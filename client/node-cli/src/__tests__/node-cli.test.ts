@@ -207,6 +207,24 @@ test("bare file mirror, safe feature publish, cleanup and refresh", async (t) =>
   const work = await trees.provision(params);
   assert.ok(existsSync(join(home, "mirrors", "project.git")));
   commit(work.worktreePath, "feature");
+  // QA rework provisions a child worktree directly from an unpublished active lease branch on the same mirror.
+  const rework = await trees.provision({
+    ...params,
+    dispatchId: "d-rework",
+    branchName: "feature-rework",
+    baseRef: work.branchName,
+  });
+  assert.equal(readFileSync(join(rework.worktreePath, "test.txt"), "utf8"), "feature");
+  await assert.rejects(
+    trees.provision({
+      ...params,
+      projectId: "other",
+      dispatchId: "d-cross",
+      branchName: "feature-cross",
+      baseRef: work.branchName,
+    }),
+  );
+  await trees.cleanup({ ...rework, repoRoot: "" });
   const pub = {
     ...work,
     projectId: "project",

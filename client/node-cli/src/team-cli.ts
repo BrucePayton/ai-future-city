@@ -66,6 +66,7 @@ function parse(args: string[]) {
         namespace: str,
         version: str,
         "bind-bot": { ...str, multiple: true },
+        "auto-bind-bots": { ...str, multiple: true },
       },
     }).values;
   } catch {
@@ -216,16 +217,18 @@ export async function runTeam(
         dryRun: v["dry-run"],
       } satisfies BotMemoryTidyUpInput);
     }
-    case "crystallize-skill":
+    case "crystallize-skill": {
+      const bindBots = [...(v["bind-bot"] ?? []), ...(v["auto-bind-bots"] ?? [])];
       return post(
         "/api/experiences/" + segment(v["experience-id"], "experience-id") + "/crystallize-skill",
         {
           name: v.name,
           namespace: v.namespace,
           version: v.version,
-          autoBindBotIds: v["bind-bot"],
+          autoBindBotIds: bindBots.length ? bindBots : undefined,
         } satisfies CrystallizeSkillInput,
       );
+    }
     default:
       throw Error(teamUsage);
   }
