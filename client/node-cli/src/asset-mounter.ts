@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { atomicWrite } from "./bot-home.js";
 import type {
+  EffectiveCapabilityManifest,
   MountedBotHomeDescriptor,
   MountedDispatchAssets,
   MountedExperienceItem,
@@ -12,6 +13,7 @@ export function mountAssets(
   assets?: MountedDispatchAssets,
   items: MountedExperienceItem[] = [],
   bot?: MountedBotHomeDescriptor,
+  manifest?: EffectiveCapabilityManifest,
 ) {
   const root = join(path, ".aifc-runtime");
   mkdirSync(root, { mode: 0o700 });
@@ -51,7 +53,12 @@ export function mountAssets(
         )
         .join("\n\n"),
     );
-    const botEnv: NodeJS.ProcessEnv = {};
+    const env: NodeJS.ProcessEnv = { AIFC_CAPABILITIES_MANIFEST_PATH: undefined };
+    if (manifest) {
+      const file = join(root, "CAPABILITIES.json");
+      writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+      env.AIFC_CAPABILITIES_MANIFEST_PATH = file;
+    }
     if (bot) {
       const dir = join(root, "bot");
       mkdirSync(dir, { mode: 0o700 });
@@ -59,7 +66,7 @@ export function mountAssets(
         memory = join(dir, "MEMORY.md");
       atomicWrite(soul, bot.soulMd);
       atomicWrite(memory, bot.memoryMd);
-      Object.assign(botEnv, {
+      Object.assign(env, {
         AIFC_BOT_ID: bot.botId,
         AIFC_BOT_SLUG: bot.slug,
         AIFC_BOT_ROLE: bot.role,
@@ -70,7 +77,7 @@ export function mountAssets(
     return {
       cleanup,
       env: {
-        ...botEnv,
+        ...env,
         AIFC_MCP_CONFIG_PATH: config,
         AIFC_SKILLS_DIR: skills,
         AIFC_EXPERIENCE_PATH: experience,

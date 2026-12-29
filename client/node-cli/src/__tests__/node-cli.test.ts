@@ -314,8 +314,31 @@ test(
     assert.ok(isNodeHeartbeatFrame(await read()));
     request("worktree.provision", params);
     const { result: work } = await read();
+    const capabilityManifest = {
+      items: ["platform_baseline", "project_space", "expert_bot", "task_override"].map(
+        (layer, i) => ({
+          layer,
+          id: String(i),
+          name: layer,
+          version: "1",
+          kind: i ? "skill" : "mcp",
+          requiresApproval: i === 0,
+        }),
+      ),
+      mcpIds: ["0"],
+      skillIds: ["1", "2", "3"],
+      resolvedAt: 123,
+    };
     const input = {
       ...work,
+      capabilityManifest,
+      teamRuntimeContext: {
+        gatewayHttpUrl: "http://localhost:3001",
+        runId: "r",
+        taskId: "t",
+        dispatchId: "d",
+        nestedDepth: 2,
+      },
       dispatchId: "d",
       runId: "r",
       taskId: "t",
@@ -334,6 +357,11 @@ test(
     request("dispatch.execute", {
       ...input,
       command: [
+        'test "$AIFC_GATEWAY_HTTP_URL" = "http://localhost:3001"',
+        'test "$AIFC_RUN_ID:$AIFC_TASK_ID:$AIFC_DISPATCH_ID:$AIFC_NESTED_DEPTH" = r:t:d:2',
+        'test -z "$AIFC_NODE_TOKEN$AIFC_NODE_TOKENS"',
+        'test "$AIFC_CAPABILITIES_MANIFEST_PATH" = "$PWD/.aifc-runtime/CAPABILITIES.json"',
+        'cat "$AIFC_CAPABILITIES_MANIFEST_PATH"',
         'test "$AIFC_BOT_ID:$AIFC_BOT_SLUG:$AIFC_BOT_ROLE" = b1:review:qa_reviewer',
         'test "$AIFC_BOT_SOUL_PATH" = "$PWD/.aifc-runtime/bot/SOUL.md"',
         'test "$AIFC_BOT_MEMORY_PATH" = "$PWD/.aifc-runtime/bot/MEMORY.md"',
@@ -350,6 +378,7 @@ test(
       logs += msg.data.chunk;
       msg = await read();
     }
+    assert.ok(logs.includes(JSON.stringify(capabilityManifest, null, 2)));
     assert.match(logs, /Use solution/);
     assert.match(logs, /Review ordersCheck CSV/);
     assert.equal(msg.event, "dispatch.completed");
@@ -624,4 +653,227 @@ test("bot register, list and disk-checked CAS sync through the CLI", async (t) =
   assert.equal(readFileSync(memory, "utf8"), "local");
   assert.equal(readFileSync(meta, "utf8"), baseline);
   await assert.rejects(cli("sync", "--slug", "../review"), /Invalid bot slug/);
+});
+
+test("team CLI posts scoped requests and reports only safe gateway errors", async (t) => {
+  const home = temp(t);
+  const calls: object[] = [];
+  let hold = false;
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    calls.push({ method: req.method, path: req.url, auth: req.headers.authorization, body });
+    res.setHeader("Content-Type", "application/json");
+    if (req.url === "/api/auth/dev-token") {
+      res.end(JSON.stringify({ ok: true, token: "local-jwt" }));
+      return;
+    }
+    const fail = (status: number, code: string) => {
+      res.statusCode = status;
+      res.end(
+        JSON.stringify({ ok: false, code, error: "private memory " + req.headers.authorization }),
+      );
+    };
+    if (body.parentDispatchId === "deep") return fail(400, "MAX_NESTED_DEPTH_EXCEEDED");
+    if (body.type === "status" && hold) return fail(409, "HOLD_ACTIVE_REPLY_REQUIRED");
+    if (body.type === "question") hold = true;
+    if (body.type === "reply" && body.replyToMailId === "m") hold = false;
+    if (body.toolName === "unavailable") return fail(503, "SERVICE_UNAVAILABLE");
+    res.end(JSON.stringify({ ok: true, accepted: true }));
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => {
+    server.close();
+  });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = "http://127.0.0.1:" + address.port;
+  saveCredentials(
+    {
+      nodeId: "node",
+      tenantId: "tenant",
+      pairedAt: 1,
+      nodeToken: "node-private",
+      ...{ dispatchId: "saved-dispatch", runId: "saved-run" },
+      gatewayHttpUrl: url,
+      gatewayWsUrl: "ws://localhost/ws/node-bridge",
+    },
+    home,
+  );
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    AIFC_NODE_HOME: home,
+    AIFC_GATEWAY_HTTP_URL: url,
+    AIFC_AUTH_TOKEN: "user-jwt",
+    AIFC_RUN_ID: "r/1",
+    AIFC_TASK_ID: "worker",
+    AIFC_DISPATCH_ID: "d",
+  };
+  const cli = (...args: string[]) =>
+    promisify(execFile)(
+      process.execPath,
+      [fileURLToPath(new URL("../cli.js", import.meta.url)), "team", ...args],
+      { env },
+    );
+  async function success(args: string[], path: string, body: object, token = "user-jwt") {
+    const { stdout, stderr } = await cli(...args);
+    assert.equal(stderr, "");
+    assert.equal(stdout, '{"ok":true,"accepted":true}\n');
+    assert.deepEqual(calls.pop(), { method: "POST", path, body, auth: "Bearer " + token });
+  }
+  async function failure(args: string[], message: RegExp) {
+    await assert.rejects(
+      cli(...args),
+      (err: Error & { code: number; stdout: string; stderr: string }) => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.match(err.stderr, message);
+        assert.doesNotMatch(err.stderr, /private|jwt|Bearer/);
+        return true;
+      },
+    );
+  }
+  const spawn = "/api/orchestration/subagents/spawn";
+  await success(
+    [
+      "spawn-subagent",
+      "--title",
+      "child",
+      "--target",
+      "check",
+      "--bot",
+      "bot:qa",
+      "--dialect",
+      "codex",
+      "--command",
+      "do work",
+      "--gate",
+      "check",
+      "--token",
+      "flag-jwt",
+    ],
+    spawn,
+    {
+      title: "child",
+      target: "check",
+      assignedBotAddress: "bot:qa",
+      dialect: "codex",
+      command: "do work",
+      gateCommand: "check",
+      parentDispatchId: "d",
+      runId: "r/1",
+      autoDispatch: true,
+    },
+    "flag-jwt",
+  );
+  await success(
+    ["spawn-subagent", "--title", "plan", "--no-auto-dispatch", "--run-id", "new"],
+    spawn,
+    { title: "plan", parentDispatchId: "d", runId: "new", autoDispatch: false },
+  );
+  await failure(
+    ["spawn-subagent", "--title", "deep", "--parent-dispatch", "deep"],
+    /HTTP 400.*MAX_NESTED_DEPTH_EXCEEDED/,
+  );
+  const mail = "/api/orchestration/runs/r%2F1/mail";
+  const send = ["send-mail", "--to", "qa", "--body", "check", "--type"];
+  await success([...send, "question"], mail, {
+    type: "question",
+    to: "qa",
+    body: "check",
+    dispatchId: "d",
+    taskId: "worker",
+  });
+  await failure([...send, "status"], /HTTP 409.*HOLD_ACTIVE_REPLY_REQUIRED/);
+  await success(["reply-mail", "--mail-id", "m", "--body", "done"], mail, {
+    type: "reply",
+    replyToMailId: "m",
+    body: "done",
+    dispatchId: "d",
+  });
+  await success([...send, "status", "--task-id", "t"], mail, {
+    type: "status",
+    to: "qa",
+    body: "check",
+    dispatchId: "d",
+    taskId: "t",
+  });
+  await success(
+    [
+      "review-verdict",
+      "--task-id",
+      "reviewed",
+      "--verdict",
+      "changes_requested",
+      "--summary",
+      "fix",
+      "--issue",
+      "a",
+      "--issue",
+      "b",
+    ],
+    "/api/orchestration/tasks/reviewed/review-verdict",
+    {
+      reviewerDispatchId: "d",
+      verdict: "changes_requested",
+      summary: "fix",
+      blockingIssues: ["a", "b"],
+    },
+  );
+  await success(
+    ["tool-approval", "--tool-name", "write", "--reason", "fix", "--args-summary", "safe"],
+    "/api/orchestration/dispatches/d/tool-approval",
+    { toolName: "write", reason: "fix", argumentsSummary: "safe" },
+  );
+  await failure(
+    ["tool-approval", "--tool-name", "unavailable", "--reason", "test"],
+    /HTTP 503.*SERVICE_UNAVAILABLE/,
+  );
+  await success(
+    ["tidy-up", "--bot-id", "b", "--line-cap", "50", "--dry-run"],
+    "/api/bots/b/tidy-up",
+    { lineCap: 50, dryRun: true },
+  );
+  await success(
+    [
+      "crystallize-skill",
+      "--experience-id",
+      "e",
+      "--name",
+      "s",
+      "--namespace",
+      "ns",
+      "--version",
+      "1",
+      "--bind-bot",
+      "b",
+    ],
+    "/api/experiences/e/crystallize-skill",
+    { name: "s", namespace: "ns", version: "1", autoBindBotIds: ["b"] },
+  );
+  await failure(["spawn", "--title", "one", "--json", '{"title":"two"}'], /Conflicting/);
+  await success(["mail", "--type", "reply", "--body", "yes", "--reply-to-mail-id", "m"], mail, {
+    type: "reply",
+    body: "yes",
+    replyToMailId: "m",
+    dispatchId: "d",
+  });
+  delete env.AIFC_GATEWAY_HTTP_URL;
+  delete env.AIFC_AUTH_TOKEN;
+  delete env.AIFC_DISPATCH_ID;
+  delete env.AIFC_RUN_ID;
+  await success(
+    ["spawn", "--title", "one", "--json", '{"editablePaths":["src"]}'],
+    spawn,
+    { title: "one", parentDispatchId: "saved-dispatch", runId: "saved-run", editablePaths: ["src"] },
+    "local-jwt",
+  );
+  assert.deepEqual(calls.pop(), {
+    method: "POST",
+    path: "/api/auth/dev-token",
+    auth: undefined,
+    body: { tenantId: "tenant" },
+  });
 });
