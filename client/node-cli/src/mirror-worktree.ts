@@ -91,7 +91,15 @@ export class Worktrees {
     } else if (p.repoUrl) root = await this.mirror(p.repoUrl, p.projectId);
     else throw Error("Expected repository");
     await git(root, "check-ref-format", "--branch", branchName);
-    const start = p.repoUrl && !/^[a-f0-9]{40}$/i.test(base) ? "refs/remotes/origin/" + base : p.baseRef;
+    const localLease =
+      Boolean(p.repoUrl) &&
+      [...this.leases.values()].some(
+        (l) => l.root === root && l.projectId === p.projectId && l.branchName === base,
+      );
+    const start =
+      p.repoUrl && !/^[a-f0-9]{40}$/i.test(base)
+        ? (localLease ? "refs/heads/" : "refs/remotes/origin/") + base
+        : p.baseRef;
     const headSha = await git(root, "rev-parse", "--verify", "--end-of-options", start + "^{commit}");
     if (await git(root, "ls-tree", headSha, "--", runtime))
       throw Error("Reserved runtime directory already tracked");
