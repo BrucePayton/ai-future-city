@@ -54,6 +54,25 @@ importers:
         specifier: ^8.19.0
         version: 8.19.0
 
+  client/node-cli:
+    dependencies:
+      '@aifc/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      ws:
+        specifier: ^8.19.0
+        version: 8.21.0
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.0
+        version: 22.19.15
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.1
+      typescript:
+        specifier: ^5.7.2
+        version: 5.9.3
+
   client/openclaw-adapter:
     dependencies:
       ws:
