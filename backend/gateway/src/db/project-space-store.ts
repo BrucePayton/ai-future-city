@@ -1,3 +1,4 @@
+import { validateGitSettings } from "../services/git-pr-service.js";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { readFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -34,6 +35,11 @@ const defaults = {
   contextDocMd: "",
   accessPolicy: "tenant_open",
   allowedNodeIds: [] as string[],
+  gitProvider: "none",
+  gitApiBaseUrl: "",
+  gitRepoPath: "",
+  gitTokenEnvRef: "",
+  autoCreatePr: false,
   allowAutoMerge: false,
   publishPrBranchPrefix: "aifc/",
   status: "active",
@@ -52,7 +58,7 @@ function project(row: Row): ProjectSpace {
       key,
       Array.isArray(defaults[key])
         ? JSON.parse(value)
-        : key === "allowAutoMerge"
+        : typeof defaults[key] === "boolean"
           ? Boolean(value)
           : value,
     ];
@@ -137,6 +143,42 @@ export class ProjectSpaceStore {
     if (!ddl) throw new Error("Project schema missing");
     if (this.db) this.db.exec(ddl);
     else await this.pool!.query(ddl);
+    for (const column of [
+      "git_provider",
+      "git_api_base_url",
+      "git_repo_path",
+      "git_token_env_ref",
+      "auto_create_pr",
+    ]) {
+      const definition = ddl
+        .split(/[,\n]/)
+        .map((v) => v.trim())
+        .find((v) => v.startsWith(column + " "));
+      if (!definition) throw new Error("Missing Git column definition");
+      if (this.db) {
+        if (
+          this.db
+            .prepare("PRAGMA table_info(project_spaces)")
+            .all()
+            .some((r) => r.name === column)
+        )
+          continue;
+        try {
+          this.db.exec("ALTER TABLE project_spaces ADD COLUMN " + definition);
+        } catch (error) {
+          if (
+            !this.db
+              .prepare("PRAGMA table_info(project_spaces)")
+              .all()
+              .some((r) => r.name === column)
+          )
+            throw error;
+        }
+      } else
+        await this.pool!.query(
+          "ALTER TABLE project_spaces ADD COLUMN IF NOT EXISTS " + definition,
+        );
+    }
   }
 
   close() {
@@ -211,6 +253,8 @@ export class ProjectSpaceStore {
       p.publishPrBranchPrefix.includes("..")
     )
       throw new ProjectError(400, "Invalid project settings");
+    if (!validateGitSettings({ ...p, tenantId: tenant }))
+      throw new ProjectError(400, "Invalid or unauthorized Git settings");
     const now = Date.now();
     const values = fields.map((k) =>
       Array.isArray(p[k])

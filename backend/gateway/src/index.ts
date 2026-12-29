@@ -1,3 +1,4 @@
+import { BotStore } from "./db/bot-store.js";
 import { ProjectSpaceStore } from "./db/project-space-store.js";
 import { AssistantConfigStore } from "./assistants/assistant-config.js";
 import {
@@ -227,6 +228,8 @@ const openClawInboundRegistry = new InboundOpenClawRegistry(inboundTokens, {
 
 const projectSpaceStore = new ProjectSpaceStore(pgPool ?? env.orchestrationSqlitePath);
 await projectSpaceStore.init();
+const botStore = new BotStore(pgPool ?? env.orchestrationSqlitePath);
+await botStore.init();
 const nodeBridge = new NodeBridgeRegistry({
   projectSpaceStore,
   validTokens: inboundTokens,
@@ -255,6 +258,7 @@ const persistAssistantsData = pgPool
     : () => saveAssistantsState(snapshotAssistantsState(), assistantsDataPath);
 
 const orchestration = new OrchestrationRuntimeEngine({
+  botStore,
   projectSpaceStore,
   openClaw,
   assistantConfig,
@@ -270,6 +274,7 @@ const orchestration = new OrchestrationRuntimeEngine({
 await orchestration.init();
 
 const server = createHttpServer({
+  botStore,
   projectSpaceStore,
   publicGatewayUrl: env.publicGatewayUrl,
   nodeBridgeWsPath: env.nodeBridgeWsPath,
@@ -355,6 +360,7 @@ async function shutdown(): Promise<void> {
   openClawInboundRegistry.closeAll();
   await openClaw.disconnect();
   await orchestrationStore.close();
+  botStore.close();
   projectSpaceStore.close();
   await assetsStore.close();
   await experienceStore.close();

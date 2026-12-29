@@ -683,6 +683,9 @@ CREATE TABLE IF NOT EXISTS project_spaces (
   repo_url TEXT NOT NULL, default_branch TEXT NOT NULL, default_gate_command TEXT NOT NULL,
   default_mcp_ids_json TEXT NOT NULL, default_skill_ids_json TEXT NOT NULL,
   context_doc_md TEXT NOT NULL, access_policy TEXT NOT NULL, allowed_node_ids_json TEXT NOT NULL,
+  git_provider TEXT NOT NULL DEFAULT 'none', git_api_base_url TEXT NOT NULL DEFAULT '',
+  git_repo_path TEXT NOT NULL DEFAULT '', git_token_env_ref TEXT NOT NULL DEFAULT '',
+  auto_create_pr BOOLEAN NOT NULL DEFAULT FALSE,
   allow_auto_merge BOOLEAN NOT NULL, publish_pr_branch_prefix TEXT NOT NULL,
   status TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   UNIQUE (tenant_id, slug)
@@ -700,3 +703,28 @@ CREATE TABLE IF NOT EXISTS node_credentials (
 );
 CREATE INDEX IF NOT EXISTS idx_node_credentials_tenant ON node_credentials(tenant_id);
 -- END P3A
+
+-- BEGIN R1
+CREATE TABLE IF NOT EXISTS expert_bots (
+  bot_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, slug TEXT NOT NULL,
+  settings_json TEXT NOT NULL, soul_md TEXT NOT NULL, specialty TEXT,
+  soul_revision INTEGER NOT NULL, memory_md TEXT NOT NULL,
+  memory_line_count INTEGER NOT NULL, memory_revision INTEGER NOT NULL,
+  created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+  UNIQUE (tenant_id, slug)
+);
+CREATE TABLE IF NOT EXISTS bot_memory_topics (
+  bot_id TEXT NOT NULL REFERENCES expert_bots(bot_id) ON DELETE CASCADE,
+  topic TEXT NOT NULL, content_md TEXT NOT NULL, revision INTEGER NOT NULL,
+  updated_at BIGINT NOT NULL, PRIMARY KEY(bot_id, topic)
+);
+CREATE TABLE IF NOT EXISTS project_bot_bindings (
+  tenant_id TEXT NOT NULL, project_id TEXT NOT NULL,
+  bot_id TEXT NOT NULL REFERENCES expert_bots(bot_id),
+  team_role TEXT NOT NULL, is_primary_super_agent INTEGER NOT NULL,
+  is_primary_qa_reviewer INTEGER NOT NULL, created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL, PRIMARY KEY(tenant_id,project_id,bot_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_super ON project_bot_bindings(tenant_id,project_id) WHERE is_primary_super_agent=1;
+CREATE UNIQUE INDEX IF NOT EXISTS one_reviewer ON project_bot_bindings(tenant_id,project_id) WHERE is_primary_qa_reviewer=1;
+-- END R1

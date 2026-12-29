@@ -1,3 +1,4 @@
+import { BotStore } from "../db/bot-store.js";
 import { ProjectSpaceStore, ProjectError } from "../db/project-space-store.js";
 import http from "node:http";
 
@@ -180,6 +181,7 @@ function parseOptionalInt(
 }
 
 export function createHttpServer(deps: {
+  botStore?: BotStore;
   projectSpaceStore?: ProjectSpaceStore;
   publicGatewayUrl?: string;
   nodeBridgeWsPath?: string;
@@ -267,6 +269,13 @@ export function createHttpServer(deps: {
     : projects.init();
   if (deps.nodeBridge) deps.nodeBridge.projectSpaceStore = projects;
   orchestrationEngine.projectSpaceStore = projects;
+  const ownedBots = !deps.botStore && !orchestrationEngine.botStore;
+  const bots =
+    deps.botStore ??
+    orchestrationEngine.botStore ??
+    new BotStore(deps.pool ?? ":memory:");
+  const botsReady = ownedBots ? bots.init() : Promise.resolve();
+  orchestrationEngine.botStore = bots;
   const pairAttempts = new Map<string, { count: number; until: number }>();
   orchestrationEngine.attachExperienceStore(experienceStore);
   orchestrationEngine.attachMetricsStore(metricsStore);
@@ -297,7 +306,7 @@ export function createHttpServer(deps: {
     teamTaskHandlers = createTeamTaskService({ pool: deps.pool });
   }
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const urlObj = new URL(req.url ?? "/", "http://localhost");
     const pathname = urlObj.pathname;
     const query = urlObj.searchParams;
@@ -389,7 +398,15 @@ export function createHttpServer(deps: {
     const projectRoute = pathname.match(/^\/api\/projects(?:\/([^/]+))?$/);
     const revokeRoute = pathname.match(/^\/api\/nodes\/([^/]+)\/revoke$/);
     const pairing = pathname === "/api/nodes/pair" && req.method === "POST";
+    const botRoute = pathname.match(
+      /^\/api\/bots(?:\/([^/]+)(?:\/(home|sync))?)?$/,
+    );
+    const teamRoute = pathname.match(
+      /^\/api\/projects\/([^/]+)\/(bots|roster)(?:\/([^/]+))?$/,
+    );
     const projectApi =
+      botRoute ||
+      teamRoute ||
       projectRoute ||
       revokeRoute ||
       pairing ||
@@ -438,6 +455,119 @@ export function createHttpServer(deps: {
         }
         if (!body || typeof body !== "object" || Array.isArray(body))
           throw new ProjectError(400, "Expected JSON object");
+        if (botRoute || teamRoute) {
+          await botsReady;
+          if (!authCtx.authenticated)
+            throw new ProjectError(401, "Authentication required");
+          const method = req.method;
+          if (botRoute) {
+            const [, id, action] = botRoute;
+            if (action === "home" && method === "GET")
+              return { ok: true, bundle: await bots.getBotHome(tenant, id) };
+            if (action === "sync" && method === "POST") {
+              const result = await bots.syncBotHomeCas(tenant, id, body);
+              if (result.conflict) res.statusCode = 409;
+              return result;
+            }
+            if (action) throw new ProjectError(404, "Unknown endpoint");
+            if (method === "GET")
+              return id
+                ? { ok: true, bot: await bots.getBot(tenant, id) }
+                : { ok: true, bots: await bots.listBots(tenant) };
+            if (method === "DELETE" && id) {
+              await bots.deleteBot(tenant, id, () =>
+                orchestrationEngine.hasActiveBot(id),
+              );
+              return { ok: true, botId: id };
+            }
+            if ((!id && method === "POST") || (id && method === "PATCH")) {
+              if (
+                body.primaryNodeId !== undefined ||
+                body.backupNodeIds !== undefined
+              ) {
+                if (
+                  body.backupNodeIds !== undefined &&
+                  !Array.isArray(body.backupNodeIds)
+                )
+                  throw new ProjectError(400, "Invalid backup nodes");
+                const allowed = new Set(
+                  (await projects.credentials(tenant))
+                    .filter((c) => !c.revoked)
+                    .map((c) => c.nodeId),
+                );
+                for (const node of deps.nodeBridge?.listOnlineNodes({
+                  tenantId: tenant,
+                }) ?? [])
+                  if (!node.credentialRevoked) allowed.add(node.nodeId);
+                for (const node of [
+                  ...(body.backupNodeIds ?? []),
+                  ...(body.primaryNodeId === undefined
+                    ? []
+                    : [body.primaryNodeId]),
+                ]) {
+                  if (typeof node !== "string" || !node.trim())
+                    throw new ProjectError(400, "Invalid node");
+                  if (!allowed.has(node))
+                    throw new ProjectError(403, "Node not authorized");
+                }
+              }
+              for (const key of ["mcpIds", "skillIds"]) {
+                if (body[key] === undefined) continue;
+                if (!Array.isArray(body[key]))
+                  throw new ProjectError(400, "Invalid assets");
+                for (const assetId of body[key]) {
+                  if (typeof assetId !== "string" || !assetId.trim())
+                    throw new ProjectError(400, "Invalid asset");
+                  const asset =
+                    key === "mcpIds"
+                      ? await assetsStore.getMcpAsset(assetId)
+                      : await assetsStore.getSkillAsset(assetId);
+                  if (
+                    !asset ||
+                    asset.status !== "active" ||
+                    (asset.tenantId !== tenant && asset.visibility !== "public")
+                  )
+                    throw new ProjectError(403, "Asset not authorized");
+                }
+              }
+              return {
+                ok: true,
+                bot: id
+                  ? await bots.updateBot(tenant, id, body)
+                  : await bots.createBot(tenant, body),
+              };
+            }
+          }
+          if (teamRoute) {
+            const [, project, resource, id] = teamRoute;
+            await projects.getProject(tenant, project);
+            if (!id && method === "GET")
+              return resource === "roster"
+                ? {
+                    ok: true,
+                    roster: await orchestrationEngine.buildProjectRoster(
+                      tenant,
+                      project,
+                    ),
+                  }
+                : {
+                    ok: true,
+                    bindings: await bots.listProjectBindings(tenant, project),
+                  };
+            if (resource === "bots" && !id && method === "POST")
+              return {
+                ok: true,
+                binding: await bots.bindBotToProject(tenant, project, body),
+              };
+            if (resource === "bots" && method === "DELETE") {
+              const botId = id ?? query.get("botId");
+              if (!botId) throw new ProjectError(400, "Missing botId");
+              await bots.unbindBotFromProject(tenant, project, botId);
+              return { ok: true, botId };
+            }
+          }
+          throw new ProjectError(404, "Unknown endpoint");
+        }
         if (projectRoute) {
           const id = projectRoute[1];
           if (req.method === "GET")
@@ -2507,11 +2637,41 @@ export function createHttpServer(deps: {
       if (runDispatchMatch && req.method === "POST") {
         void handleJsonBody(
           req,
-          async (body) =>
-            orchestrationHandlers["orchestration.dispatches.start"]({
-              ...(body && typeof body === "object" ? body : {}),
-              runId: runDispatchMatch[1],
-            }),
+          async (body) => {
+            const runId = runDispatchMatch[1];
+            if (
+              body.assignedBotId !== undefined ||
+              body.assignedBotAddress !== undefined
+            ) {
+              if (typeof body.taskId !== "string")
+                throw new ProjectError(400, "Missing taskId");
+              const dispatch = await orchestrationEngine.startDispatch({
+                runId,
+                taskId: body.taskId,
+                assignedBotId: body.assignedBotId,
+                assignedBotAddress: body.assignedBotAddress,
+                command: body.command,
+                repoRoot: body.repoRoot,
+                gateCommand: body.gateCommand,
+                assistantId: body.assistantId,
+                effort: body.effort,
+                priority: body.priority,
+                mountedAssetIds: body.mountedAssetIds,
+                disableExperienceInjection: body.disableExperienceInjection,
+                worktreeMode: body.worktreeMode,
+                hostPlacement: body.hostPlacement,
+                keepOpen: body.keepOpen,
+              } as Parameters<typeof orchestrationEngine.startDispatch>[0]);
+              return {
+                dispatch,
+                snapshot: orchestrationEngine.getRunSnapshot(runId),
+              };
+            }
+            return orchestrationHandlers["orchestration.dispatches.start"]({
+              ...body,
+              runId,
+            });
+          },
           res,
         );
         return;
@@ -2979,6 +3139,8 @@ export function createHttpServer(deps: {
 
     writeError(res, 404, "Not Found", "NOT_FOUND");
   });
+  if (ownedBots) server.once("close", () => bots.close());
+  return server;
 }
 
 async function respondJson(
@@ -2987,8 +3149,9 @@ async function respondJson(
   buildPayload: () => Promise<unknown>,
 ): Promise<void> {
   try {
+    res.statusCode = statusCode;
     const payload = await buildPayload();
-    res.writeHead(statusCode, { "Content-Type": "application/json" });
+    res.writeHead(res.statusCode, { "Content-Type": "application/json" });
     res.end(JSON.stringify(payload));
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);

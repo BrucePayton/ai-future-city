@@ -11,6 +11,7 @@
 
 import type {
   AgentDialectId,
+  ExpertBot,
   DispatchPriority,
   NodeAvailability,
   NodeSummary,
@@ -32,6 +33,7 @@ export interface SchedulableTaskDescriptor {
 }
 
 export interface PickBestNodeOptions {
+  bot?: Pick<ExpertBot, "primaryNodeId" | "backupNodeIds" | "paused">;
   project?: PlacementProject;
   grantFor?: (nodeId: string) => NodeGrant | undefined;
   /** Target repository path or name; overrides `task.repoRoot` if provided. */
@@ -246,6 +248,16 @@ export function pickBestNode(
   if (eligible.length === 0) {
     return undefined;
   }
+  if (options?.bot) {
+    if (options.bot.paused) return;
+    for (const id of [
+      options.bot.primaryNodeId,
+      ...options.bot.backupNodeIds,
+    ]) {
+      const preferred = eligible.find((n) => n.nodeId === id);
+      if (preferred) return preferred;
+    }
+  }
   eligible.sort(compareCandidateNodes);
   return eligible[0];
 }
@@ -294,6 +306,7 @@ export interface SchedulerTickResult {
 }
 
 export interface SchedulerRuntimeHost {
+  loadBot?(item: SchedulableReadyTaskItem): Promise<ExpertBot | undefined>;
   loadProject?(
     item: SchedulableReadyTaskItem,
   ): Promise<PlacementProject | undefined>;
@@ -304,6 +317,7 @@ export interface SchedulerRuntimeHost {
     runId: string;
     taskId: string;
     nodeId: string;
+    excludeNodeIds?: string[];
   }): Promise<PersistedWorkerDispatch>;
 }
 
@@ -426,12 +440,20 @@ export class IdleAwareScheduler {
       const onlineNodes = this.nodeBridge.listOnlineNodes({
         tenantId: item.tenantId,
       });
-      const best = pickBestNode(item.task, onlineNodes, {
-        project,
-        grantFor: (id) => this.nodeBridge?.getGrant(id),
-        repoRoot: item.repoRoot,
-        excludeNodeIds: options?.excludeNodeIds,
-      });
+      const bot = await this.host.loadBot?.(item).catch(() => undefined);
+      if ((item.task.assignedBotId || item.task.assignedBotAddress) && !bot)
+        continue;
+      const best = pickBestNode(
+        bot ? { ...item.task, preferredDialect: bot.dialect } : item.task,
+        onlineNodes,
+        {
+          bot,
+          project,
+          grantFor: (id) => this.nodeBridge?.getGrant(id),
+          repoRoot: item.repoRoot,
+          excludeNodeIds: options?.excludeNodeIds,
+        },
+      );
       if (!best) {
         continue;
       }
@@ -442,12 +464,13 @@ export class IdleAwareScheduler {
           runId: item.runId,
           taskId: item.task.taskId,
           nodeId: best.nodeId,
+          excludeNodeIds: options?.excludeNodeIds,
         });
         matched.push({
           runId: item.runId,
           taskId: item.task.taskId,
           dispatchId: dispatch.dispatchId,
-          nodeId: best.nodeId,
+          nodeId: dispatch.nodeId ?? best.nodeId,
           score,
         });
       } catch (err) {

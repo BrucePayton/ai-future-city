@@ -1,6 +1,16 @@
+import type { BotStore } from "../db/bot-store.js";
+import { createGitPr } from "../services/git-pr-service.js";
 import { randomUUID } from "node:crypto";
 
 import {
+  type BotRosterEntry,
+  type StartDispatchInput,
+  type ExpertBot,
+  parseBotAddress,
+  formatBotAddress,
+  loadedBotMemoryLines,
+  botMemoryOmittedNote,
+  redactBotMemorySecrets,
   createDefaultSandboxPolicy,
   toMountedExperienceItem,
   type AgentDialectId,
@@ -121,15 +131,37 @@ const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_REWORK_ATTEMPTS = 2;
 const DEFAULT_LIFECYCLE_GATE = "pnpm typecheck && pnpm build";
 
+type Assignment = Pick<
+  OrchestrationTask,
+  "assignedBotId" | "assignedBotAddress" | "routedViaFailover"
+>;
+function assignment(item: Assignment) {
+  const { assignedBotId, assignedBotAddress, routedViaFailover } = item;
+  return assignedBotId
+    ? { assignedBotId, assignedBotAddress, routedViaFailover }
+    : undefined;
+}
+
 function projectAssets(
   project: PlacementProject | undefined,
   ids?: MountedAssetIds,
+  bot?: ExpertBot,
 ) {
   if (!project) return ids;
   return {
-    mcpIds: [...new Set([...project.defaultMcpIds, ...(ids?.mcpIds ?? [])])],
+    mcpIds: [
+      ...new Set([
+        ...project.defaultMcpIds,
+        ...(bot?.mcpIds ?? []),
+        ...(ids?.mcpIds ?? []),
+      ]),
+    ],
     skillIds: [
-      ...new Set([...project.defaultSkillIds, ...(ids?.skillIds ?? [])]),
+      ...new Set([
+        ...project.defaultSkillIds,
+        ...(bot?.skillIds ?? []),
+        ...(ids?.skillIds ?? []),
+      ]),
     ],
   };
 }
@@ -296,7 +328,107 @@ export class OrchestrationRuntimeEngine {
   private unbindNodeEvent?: () => void;
   private unbindNodeOffline?: () => void;
 
+  botStore?: BotStore;
   projectSpaceStore?: ProjectSpaceStore;
+
+  hasActiveBot(id: string) {
+    return [...this.dispatches.values()].some(
+      (d) =>
+        d.assignedBotId === id &&
+        (d.status === "working" ||
+          d.status === "waiting_reply" ||
+          d.status === "lost"),
+    );
+  }
+
+  private async resolveBot(
+    tenant: string | undefined,
+    project: string | undefined,
+    input: Assignment,
+  ): Promise<ExpertBot | undefined> {
+    const { assignedBotId: id, assignedBotAddress: address } = input;
+    if (id === undefined && address === undefined) return;
+    if (!tenant || !project || !this.botStore)
+      throw new ProjectError(400, "Project required for bot");
+    const slug = typeof address === "string" ? parseBotAddress(address) : null;
+    if (
+      (address !== undefined && !slug) ||
+      (id !== undefined && (typeof id !== "string" || !id))
+    )
+      throw new ProjectError(400, "Invalid bot assignment");
+    const bot = id
+      ? await this.botStore.getBot(tenant, id)
+      : await this.botStore.getBotBySlug(tenant, slug!);
+    if (slug && bot.slug !== slug)
+      throw new ProjectError(400, "Bot address mismatch");
+    if (
+      !(await this.botStore.listProjectBindings(tenant, project)).some(
+        (b) => b.botId === bot.botId,
+      )
+    )
+      throw new ProjectError(403, "Bot not bound to project");
+    if (bot.paused) throw new ProjectError(409, "Bot paused");
+    return bot;
+  }
+
+  async buildProjectRoster(
+    tenantId: string,
+    projectId: string,
+  ): Promise<BotRosterEntry[]> {
+    if (!this.botStore || !this.projectSpaceStore)
+      throw new ProjectError(404, "Project unavailable");
+    const project = await this.projectSpaceStore.getProject(
+      tenantId,
+      projectId,
+    );
+    const members = await this.botStore.listRosterMembers(tenantId, projectId);
+    const nodes = this.nodeBridge?.listOnlineNodes({ tenantId }) ?? [];
+    return members.map((bot) => {
+      const target = pickBestNode(
+        { taskId: bot.botId, preferredDialect: bot.dialect },
+        nodes,
+        { project, bot, grantFor: (id) => this.nodeBridge?.getGrant(id) },
+      );
+      const node = target ?? nodes.find((n) => n.nodeId === bot.primaryNodeId);
+      const {
+        botId,
+        slug,
+        name,
+        role,
+        teamRole,
+        dialect,
+        model,
+        paused,
+        specialty,
+        isPrimarySuperAgent,
+        isPrimaryQaReviewer,
+        primaryNodeId,
+        backupNodeIds,
+        memoryLineCount,
+      } = bot;
+      return {
+        botId,
+        slug,
+        name,
+        role,
+        teamRole,
+        dialect,
+        model,
+        paused,
+        specialty,
+        isPrimarySuperAgent,
+        isPrimaryQaReviewer,
+        primaryNodeId,
+        backupNodeIds,
+        memoryLineCount,
+        address: formatBotAddress(slug),
+        activeTargetNodeId: target?.nodeId ?? null,
+        availability: node ? resolveEffectiveAvailability(node) : "offline",
+        mcpCount: bot.mcpIds.length,
+        skillCount: bot.skillIds.length,
+      };
+    });
+  }
 
   private async activeProject(tenant: string | undefined, id?: string) {
     if (id === undefined) return;
@@ -314,6 +446,7 @@ export class OrchestrationRuntimeEngine {
   }
 
   constructor(deps?: {
+    botStore?: BotStore;
     projectSpaceStore?: ProjectSpaceStore;
     openClaw?: OpenClawGatewayService;
     assistantConfig?: AssistantConfigStore;
@@ -331,6 +464,7 @@ export class OrchestrationRuntimeEngine {
       req: OrchestrationPlanRequest,
     ) => Promise<OrchestrationTask[] | null>;
   }) {
+    this.botStore = deps?.botStore;
     this.projectSpaceStore =
       deps?.projectSpaceStore ?? deps?.nodeBridge?.projectSpaceStore;
     this.openClaw = deps?.openClaw;
@@ -345,12 +479,13 @@ export class OrchestrationRuntimeEngine {
 
     this.scheduler = new IdleAwareScheduler({
       host: {
+        loadBot: (item) =>
+          this.resolveBot(item.tenantId, item.projectId, item.task),
         loadProject: (item) =>
           this.activeProject(item.tenantId, item.projectId),
         listSchedulableReadyTasks: (opts) =>
           this.listSchedulableReadyTasks(opts),
-        dispatchScheduledTask: ({ runId, taskId, nodeId }) =>
-          this.startDispatch({ runId, taskId, nodeId }),
+        dispatchScheduledTask: (params) => this.startDispatch(params),
       },
       nodeBridge: deps?.nodeBridge,
       intervalMs: deps?.schedulerIntervalMs,
@@ -512,9 +647,23 @@ export class OrchestrationRuntimeEngine {
       this.mailbox.set(run.runId, []);
     }
     for (const task of state.tasks) {
+      const stored = task.spec as typeof task.spec & {
+        botAssignment?: Assignment;
+      };
+      if (stored.botAssignment) {
+        Object.assign(task, assignment(stored.botAssignment));
+        delete stored.botAssignment;
+      }
       this.tasks.set(task.taskId, task);
     }
     for (const dispatch of state.dispatches) {
+      const stored = dispatch.worktreeLease as typeof dispatch.worktreeLease & {
+        botAssignment?: Assignment;
+      };
+      if (stored.botAssignment) {
+        Object.assign(dispatch, assignment(stored.botAssignment));
+        delete stored.botAssignment;
+      }
       this.dispatches.set(dispatch.dispatchId, dispatch);
     }
     for (const mail of state.mail) {
@@ -659,6 +808,8 @@ export class OrchestrationRuntimeEngine {
     disableExperienceInjection?: boolean;
     tasks?: Array<{
       key?: string;
+      assignedBotId?: string;
+      assignedBotAddress?: string;
       publishBranch?: boolean;
       title: string;
       dependsOnKeys?: string[];
@@ -714,6 +865,11 @@ export class OrchestrationRuntimeEngine {
       createdAt: now,
       updatedAt: now,
     };
+    const bots = await Promise.all(
+      (input.tasks ?? []).map((t) =>
+        this.resolveBot(run.tenantId, run.projectId, t),
+      ),
+    );
     this.runs.set(runId, run);
     this.mailbox.set(runId, []);
 
@@ -795,7 +951,14 @@ export class OrchestrationRuntimeEngine {
         runId,
         title: t.title,
         dependsOn,
-        preferredDialect: t.preferredDialect ?? "openclaw",
+        ...(bots[idx]
+          ? {
+              assignedBotId: bots[idx].botId,
+              assignedBotAddress: formatBotAddress(bots[idx].slug),
+            }
+          : {}),
+        preferredDialect:
+          bots[idx]?.dialect ?? t.preferredDialect ?? "openclaw",
         worktreeMode: t.worktreeMode ?? "new-child",
         status: dependsOn.length === 0 ? "ready" : "pending",
         reworkCount: 0,
@@ -1066,26 +1229,13 @@ export class OrchestrationRuntimeEngine {
     };
   }
 
-  async startDispatch(input: {
-    runId: string;
-    taskId: string;
-    nodeId?: string;
-    command?: string;
-    repoRoot?: string;
-    gateCommand?: string;
-    assistantId?: string;
-    agentDialect?: AgentDialectId;
-    effort?: AgentEffortLevel;
-    priority?: DispatchPriority;
-    mountedAssetIds?: MountedAssetIds;
-    disableExperienceInjection?: boolean;
-    worktreeMode?: WorktreeIsolationMode;
-    hostPlacement?: HostPlacementTarget;
-    keepOpen?: boolean;
-    allowSimulated?: boolean;
-    promptContext?: string;
-    reworkAttempt?: number;
-  }): Promise<PersistedWorkerDispatch> {
+  async startDispatch(
+    input: StartDispatchInput & {
+      excludeNodeIds?: string[];
+      promptContext?: string;
+      reworkAttempt?: number;
+    },
+  ): Promise<PersistedWorkerDispatch> {
     const run = this.runs.get(input.runId);
     if (!run) throw new Error(`Run not found: ${input.runId}`);
     const task = this.tasks.get(input.taskId);
@@ -1101,8 +1251,16 @@ export class OrchestrationRuntimeEngine {
       );
     }
 
+    const bot = await this.resolveBot(
+      run.tenantId,
+      run.projectId,
+      input.assignedBotId !== undefined ||
+        input.assignedBotAddress !== undefined
+        ? input
+        : task,
+    );
     const requestedNodeId =
-      typeof input.nodeId === "string" && input.nodeId.trim()
+      !bot && typeof input.nodeId === "string" && input.nodeId.trim()
         ? input.nodeId.trim()
         : undefined;
 
@@ -1114,7 +1272,8 @@ export class OrchestrationRuntimeEngine {
       }
     }
 
-    const agentDialect = input.agentDialect ?? task.preferredDialect;
+    const agentDialect =
+      bot?.dialect ?? input.agentDialect ?? task.preferredDialect;
     const effectivePriority: DispatchPriority =
       input.priority ?? task.priority ?? "normal";
     const project = await this.activeProject(run.tenantId, run.projectId);
@@ -1122,6 +1281,7 @@ export class OrchestrationRuntimeEngine {
     const effectiveMountedAssetIds = projectAssets(
       project,
       input.mountedAssetIds ?? task.mountedAssetIds ?? run.mountedAssetIds,
+      bot,
     );
     if (input.mountedAssetIds) {
       task.mountedAssetIds = input.mountedAssetIds;
@@ -1133,7 +1293,7 @@ export class OrchestrationRuntimeEngine {
     let targetNodeId = requestedNodeId;
 
     // Auto-select best eligible online node via idle-aware scheduler scoring when nodeId is omitted
-    if (!targetNodeId && this.nodeBridge && !input.allowSimulated) {
+    if (!targetNodeId && this.nodeBridge && (bot || !input.allowSimulated)) {
       const onlineNodes = this.nodeBridge.listOnlineNodes({
         tenantId: run.tenantId,
       });
@@ -1148,7 +1308,13 @@ export class OrchestrationRuntimeEngine {
           worktreeMode: input.worktreeMode ?? task.worktreeMode,
         },
         onlineNodes,
-        { repoRoot: candidateRepo, project, grantFor },
+        {
+          repoRoot: candidateRepo,
+          project,
+          grantFor,
+          bot,
+          excludeNodeIds: input.excludeNodeIds,
+        },
       );
       if (best) {
         targetNodeId = best.nodeId;
@@ -1172,7 +1338,7 @@ export class OrchestrationRuntimeEngine {
 
     const now = Date.now();
     const dispatchId = `disp-${randomUUID().slice(0, 8)}`;
-    if (project && !targetNodeId && !input.allowSimulated)
+    if (project && !targetNodeId && (bot || !input.allowSimulated))
       throw new ProjectError(403, "No authorized node");
     const requestedMode = input.worktreeMode ?? task.worktreeMode;
     const wantsPublish =
@@ -1329,12 +1495,21 @@ export class OrchestrationRuntimeEngine {
         dispatchId,
         runId: run.runId,
         taskId: task.taskId,
+        ...(bot
+          ? {
+              assignedBotId: bot.botId,
+              assignedBotAddress: formatBotAddress(bot.slug),
+              routedViaFailover:
+                targetNodeId !== bot.primaryNodeId &&
+                bot.backupNodeIds.includes(targetNodeId),
+            }
+          : {}),
         assistantId: input.assistantId || targetNodeId,
         nodeId: targetNodeId,
         repoRoot: effectiveRepoRoot,
         runtimeMode: "live",
         agentDialect,
-        effort: input.effort ?? "high",
+        effort: input.effort ?? bot?.effort ?? "high",
         priority: effectivePriority,
         ...(effectiveMountedAssetIds
           ? { mountedAssetIds: effectiveMountedAssetIds }
@@ -1354,6 +1529,10 @@ export class OrchestrationRuntimeEngine {
         updatedAt: now,
       };
 
+      if (bot)
+        Object.assign(task, assignment(dispatch), {
+          preferredDialect: bot.dialect,
+        });
       this.dispatches.set(dispatchId, dispatch);
       task.status = "dispatched";
       task.activeDispatchId = dispatchId;
@@ -1376,6 +1555,24 @@ export class OrchestrationRuntimeEngine {
       }
       if (experiencePromptBlock) {
         promptLines.push("", experiencePromptBlock);
+      }
+      let mountedBotHome;
+      if (bot) {
+        const { botId, slug, name, role, soulMd } = bot;
+        const { lines, omitted } = loadedBotMemoryLines(
+          redactBotMemorySecrets(bot.memoryMd),
+          200,
+        );
+        const memoryMd = lines.join("\n");
+        mountedBotHome = { botId, slug, name, role, soulMd, memoryMd };
+        promptLines.push(
+          "",
+          "SOUL.md",
+          soulMd,
+          "MEMORY.md",
+          memoryMd,
+          botMemoryOmittedNote(omitted),
+        );
       }
       const prompt = promptLines.join("\n");
 
@@ -1435,6 +1632,7 @@ export class OrchestrationRuntimeEngine {
             worktreePath: provisioned.worktreePath,
             dialect: agentDialect,
             prompt,
+            ...(mountedBotHome ? { mountedBotHome } : {}),
             ...(input.command ? { command: input.command } : {}),
             gateCommand,
             effort: dispatch.effort,
@@ -2661,6 +2859,28 @@ export class OrchestrationRuntimeEngine {
       return snapshot;
     }
 
+    if (dispatch.assignedBotId && this.botStore) {
+      try {
+        await this.botStore.appendBotMemoryFact(
+          run.tenantId ?? DEFAULT_TENANT_ID,
+          dispatch.assignedBotId,
+          input.summary,
+          run.runId,
+        );
+      } catch {
+        await this.emitAudit({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          category: "dispatch",
+          action: "bot.memory_failed",
+          severity: "warn",
+          actorId: "orchestrator",
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          summary: "Bot memory write failed",
+        });
+      }
+    }
     // 2. Gate Passed -> Optional Auto-Merge (`worktree.merge` + `worktree.cleanup`)
     const project = run.projectId
       ? await this.projectSpaceStore?.getProject(
@@ -2732,7 +2952,38 @@ export class OrchestrationRuntimeEngine {
           summary: "Feature branch publication failed",
         });
       }
-      if (receipt.publishedBranch) await this.persistRun(run.runId);
+      if (receipt.publishedBranch) {
+        receipt.prState = "draft_only";
+        await this.persistRun(run.runId);
+        if (
+          project?.autoCreatePr &&
+          project.status === "active" &&
+          run.publishBranch
+        ) {
+          const result = await createGitPr(
+            project,
+            receipt.publishedBranch,
+            run.baseBranch || project.defaultBranch,
+            receipt.prTitle ?? task.title,
+            receipt.prBody ?? input.summary,
+          );
+          Object.assign(receipt, result);
+          await this.persistRun(run.runId);
+          await this.emitAudit({
+            tenantId: project.tenantId,
+            category: "dispatch",
+            action: "git.pr_" + result.prState,
+            severity: result.prState === "failed" ? "warn" : "info",
+            actorId: "orchestrator",
+            runId: run.runId,
+            taskId: task.taskId,
+            dispatchId: dispatch.dispatchId,
+            nodeId: dispatch.nodeId,
+            summary: "Git review request: " + result.prState,
+            metadata: { ...result },
+          });
+        }
+      }
     }
     if (
       shouldAutoMerge &&
@@ -3277,6 +3528,14 @@ export class OrchestrationRuntimeEngine {
     await this.store.saveRunSnapshot({
       ...snapshot,
       run: { ...snapshot.run, mountedAssetIds: ids },
+      tasks: snapshot.tasks.map((t) => ({
+        ...t,
+        spec: { ...t.spec, botAssignment: assignment(t) },
+      })),
+      dispatches: snapshot.dispatches.map((d) => ({
+        ...d,
+        worktreeLease: { ...d.worktreeLease, botAssignment: assignment(d) },
+      })),
     });
   }
 
