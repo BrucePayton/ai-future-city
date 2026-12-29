@@ -2,7 +2,16 @@
 import { parseArgs } from "node:util";
 import { hostname } from "node:os";
 import { fileURLToPath } from "node:url";
-import type { NodePairRequest, NodePairResponse } from "@aifc/protocol";
+import { readFileSync } from "node:fs";
+import { localBots, registerBot, syncBotWithGateway, type Gateway } from "./bot-home.js";
+import {
+  isExpertBotRole,
+  type AgentDialectId,
+  type BotRosterEntry,
+  type ExpertBot,
+  type NodePairRequest,
+  type NodePairResponse,
+} from "@aifc/protocol";
 import { capabilities, startBridge, bridgeUrl } from "./bridge-client.js";
 import { loadCredentials, nodeHome, saveCredentials } from "./credentials.js";
 
@@ -12,6 +21,11 @@ const usage = [
   "  aifc-node start [--server <ws-url>] [--token <token>] [--node-id <id>] [--repo <path>]",
   "                  [--idle-threshold-sec <n>] [--active-window HH:MM-HH:MM]",
   "                  [--no-preempt | --preempt-on-user-active] [--home <dir>]",
+  "  aifc-node bot register --slug <slug> --name <name> [--role specialist|super_agent|qa_reviewer|sub_agent_template]",
+  "                         [--dialect <d>] [--soul <file>]",
+  "  aifc-node bot sync [--slug <slug>]",
+  "  aifc-node bot list [--project <projectId>]",
+  "  All bot commands accept [--token <jwt>] [--server <http-url>] [--home <dir>]",
   "  aifc-node doctor [--home <dir>]",
   "  aifc-node service print-launchd|print-systemd [--home <dir>]",
 ].join("\n");
@@ -53,6 +67,48 @@ function service(kind: string, home: string) {
   throw Error(usage);
 }
 
+function gateway(url: string, token?: string, tenantId?: string): Gateway {
+  const server = new URL(url);
+  if (!["http:", "https:"].includes(server.protocol) || server.username || server.password)
+    throw Error("Expected http:// or https:// server");
+  async function request(path: string, body?: object) {
+    const response = await fetch(new URL(path, server), {
+      method: body ? "POST" : "GET",
+      redirect: "error",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token && { Authorization: "Bearer " + token }),
+      },
+      body: body && JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = await response.json().catch(() => null);
+    if (response.status === 409 && path.endsWith("/sync"))
+      throw Error(
+        "CAS conflict (HTTP 409): " +
+          (data?.conflictFields?.join(", ") || "unknown fields") +
+          ". Local edits preserved. Compare with " +
+          path.replace(/sync$/, "home") +
+          " before merging.",
+      );
+    if (!response.ok || data?.ok !== true) {
+      const auth = [401, 403].includes(response.status) || path === "/api/auth/dev-token";
+      throw Error(
+        path + " failed (HTTP " + response.status + ")" + (auth ? ". Supply --token <jwt>" : ""),
+      );
+    }
+    return data;
+  }
+  return async (path, body) => {
+    if (!token) {
+      const dev = await request("/api/auth/dev-token", { tenantId });
+      if (typeof dev.token !== "string" || !dev.token) throw Error("Supply --token <jwt>");
+      token = dev.token;
+    }
+    return request(path, body);
+  };
+}
+
 async function main() {
   const {
     values: v,
@@ -60,6 +116,12 @@ async function main() {
   } = parseArgs({
     allowPositionals: true,
     options: {
+      slug: { type: "string" },
+      name: { type: "string" },
+      role: { type: "string" },
+      dialect: { type: "string" },
+      soul: { type: "string" },
+      project: { type: "string" },
       server: { type: "string" },
       code: { type: "string" },
       "node-id": { type: "string" },
@@ -77,6 +139,76 @@ async function main() {
   const home = nodeHome(v.home ?? v["work-dir"]);
   if (v.help) return console.log(usage);
   if (cmd === "service") return console.log(service(sub, home));
+  if (cmd === "bot") {
+    const saved = loadCredentials(home);
+    const api = gateway(
+      v.server ?? saved?.gatewayHttpUrl ?? "http://localhost:3001",
+      v.token,
+      saved?.tenantId,
+    );
+    if (sub === "register") {
+      if (!saved) throw Error("Join this node before registering a bot");
+      if (!v.slug || !v.name?.trim()) throw Error(usage);
+      const role = v.role ?? "specialist";
+      if (!isExpertBotRole(role)) throw Error("Invalid bot role");
+      const dialect = v.dialect ?? "codex";
+      const dialects: AgentDialectId[] = [
+        "codex",
+        "claude-code",
+        "gemini",
+        "openclaw",
+        "deepseek-harness",
+      ];
+      const selected = dialects.find((id) => id === dialect);
+      if (!selected) throw Error("Invalid bot dialect");
+      const id = await registerBot(
+        home,
+        {
+          slug: v.slug,
+          name: v.name,
+          role,
+          dialect: selected,
+          primaryNodeId: saved.nodeId,
+          soulMd: v.soul ? readFileSync(v.soul, "utf8") : undefined,
+        },
+        api,
+      );
+      return console.log("Registered @bot:" + v.slug, id);
+    }
+    if (sub === "sync") {
+      const errors: string[] = [];
+      for (const slug of v.slug === undefined ? localBots(home) : [v.slug]) {
+        try {
+          await syncBotWithGateway(home, slug, api);
+          console.log("Synced @bot:" + slug);
+        } catch (err) {
+          errors.push(slug + ": " + (err as Error).message);
+        }
+      }
+      if (errors.length) throw Error(errors.join("\n"));
+      return;
+    }
+    if (sub === "list") {
+      const bots = v.project
+        ? (
+            await api<{ roster: BotRosterEntry[] }>(
+              "/api/projects/" + encodeURIComponent(v.project) + "/roster",
+            )
+          ).roster
+        : (await api<{ bots: ExpertBot[] }>("/api/bots")).bots;
+      for (const bot of bots)
+        console.log(
+          "@bot:" + bot.slug,
+          bot.name,
+          "teamRole" in bot ? bot.teamRole : bot.role,
+          bot.dialect,
+          bot.paused ? "paused" : "availability" in bot ? bot.availability : "active",
+          bot.botId,
+        );
+      return;
+    }
+    throw Error(usage);
+  }
   if (cmd === "join") {
     if (!v.server || !v.code || !/^\d{6}$/.test(v.code)) throw Error(usage);
     const server = new URL(v.server);

@@ -21,6 +21,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { createDefaultSandboxPolicy, isNodeHeartbeatFrame, isNodeRegisterFrame } from "@aifc/protocol";
 import { detectInstalledAgents, resolveDriverCommand } from "../drivers/index.js";
 import { runGuarded, checkCommand, checkPath, Blocked, backend } from "../sandbox.js";
+import { saveCredentials } from "../credentials.js";
 import { mountAssets } from "../asset-mounter.js";
 import { Worktrees } from "../mirror-worktree.js";
 import { inWindow, sample } from "../idle-sensor.js";
@@ -321,10 +322,24 @@ test(
       prompt: "check",
       dialect: "codex",
       mountedExperiences: experience,
+      mountedBotHome: {
+        botId: "b1",
+        slug: "review",
+        name: "Review",
+        role: "qa_reviewer",
+        soulMd: "Review orders",
+        memoryMd: "Check CSV",
+      },
     };
     request("dispatch.execute", {
       ...input,
-      command: 'cat "$AIFC_EXPERIENCE_PATH" && echo new > output',
+      command: [
+        'test "$AIFC_BOT_ID:$AIFC_BOT_SLUG:$AIFC_BOT_ROLE" = b1:review:qa_reviewer',
+        'test "$AIFC_BOT_SOUL_PATH" = "$PWD/.aifc-runtime/bot/SOUL.md"',
+        'test "$AIFC_BOT_MEMORY_PATH" = "$PWD/.aifc-runtime/bot/MEMORY.md"',
+        'cat "$AIFC_EXPERIENCE_PATH" "$AIFC_BOT_SOUL_PATH" "$AIFC_BOT_MEMORY_PATH"',
+        "echo new > output",
+      ].join(" && "),
       gateCommand: "exit 17",
     });
     assert.ok((await read()).result.accepted);
@@ -336,6 +351,7 @@ test(
       msg = await read();
     }
     assert.match(logs, /Use solution/);
+    assert.match(logs, /Review ordersCheck CSV/);
     assert.equal(msg.event, "dispatch.completed");
     assert.equal(msg.data.exitCode, 17);
     assert.equal(msg.data.gatePassed, false);
@@ -350,6 +366,7 @@ test(
     request("dispatch.cancel", input);
     assert.ok((await read()).result.cancelled);
     assert.equal((await read()).data.reason, "cancelled");
+    assert.ok(!existsSync(join(work.worktreePath, ".aifc-runtime")));
     assert.equal((await read()).activeSlots, 0);
     request("worktree.cleanup", { ...work, repoRoot: root, force: true });
     assert.ok((await read()).result.cleaned);
@@ -476,3 +493,135 @@ test(
     assert.notEqual(await run([secret]), 0);
   },
 );
+
+test("bot register, list and disk-checked CAS sync through the CLI", async (t) => {
+  const user = temp(t),
+    home = join(user, ".aifuturecity");
+  const dir = join(home, "bots", "review");
+  const soul = join(dir, "SOUL.md"),
+    memory = join(dir, "MEMORY.md");
+  const topic = join(dir, "memory", "csv.md"),
+    meta = join(dir, "BOT.json");
+  const cli = (...args: string[]) =>
+    promisify(execFile)(
+      process.execPath,
+      [fileURLToPath(new URL("../cli.js", import.meta.url)), "bot", ...args],
+      { env: { ...process.env, HOME: user, AIFC_NODE_HOME: "" } },
+    );
+  const bot = {
+    slug: "review",
+    name: "Review",
+    role: "specialist",
+    dialect: "codex",
+    primaryNodeId: "node",
+    soulMd: "initial",
+  };
+  const bundle = {
+    bot: { ...bot, botId: "b1", soulRevision: 1, memoryRevision: 1, memoryMd: "seed" },
+    topics: [] as { botId: string; topic: string; contentMd: string; revision: number }[],
+  };
+  let conflict = false,
+    editDuringPull = false,
+    stale = true;
+  const server = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    const send = (result: object) => res.end(JSON.stringify({ ok: true, ...result }));
+    if (req.url === "/api/auth/dev-token") {
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.method, "POST");
+      return send({ token: "dev" });
+    }
+    if (req.url === "/api/projects/p/roster") {
+      assert.equal(req.headers.authorization, "Bearer explicit");
+      return send({ roster: [{ ...bot, teamRole: "qa_reviewer" }] });
+    }
+    assert.equal(req.headers.authorization, "Bearer dev");
+    if (req.url === "/api/bots") {
+      if (req.method === "GET") return send({ bots: [bundle.bot] });
+      assert.equal(req.method, "POST");
+      assert.deepEqual(JSON.parse(data), bot);
+      return send({ bot: bundle.bot });
+    }
+    if (req.url === "/api/bots/b1/home") {
+      assert.equal(req.method, "GET");
+      if (editDuringPull) writeFileSync(memory, "in flight");
+      return send({ bundle });
+    }
+    assert.equal(req.url, "/api/bots/b1/sync");
+    assert.equal(req.method, "POST");
+    if (conflict) {
+      assert.deepEqual(JSON.parse(data), { memoryMd: "local", expectedMemoryRevision: 2 });
+      res.statusCode = 409;
+      return send({ ok: false, conflict: true, conflictFields: ["memoryMd"], bundle });
+    }
+    assert.deepEqual(JSON.parse(data), {
+      soulMd: "edited",
+      expectedSoulRevision: 1,
+      topics: [{ topic: "csv", contentMd: "notes", expectedRevision: 0 }],
+    });
+    if (stale) return send({ bundle });
+    Object.assign(bundle.bot, { soulMd: "edited", soulRevision: 2 });
+    bundle.topics.push({ botId: "b1", topic: "csv", contentMd: "notes", revision: 1 });
+    send({ bundle });
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => {
+    server.close();
+  });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  saveCredentials(
+    {
+      nodeId: "node",
+      nodeToken: "private",
+      tenantId: "tenant",
+      pairedAt: Date.now(),
+      gatewayHttpUrl: "http://127.0.0.1:" + address.port,
+      gatewayWsUrl: "ws://localhost",
+    },
+    home,
+  );
+  const source = join(user, "source.md");
+  writeFileSync(source, "initial");
+  await cli("register", "--slug", "review", "--name", "Review", "--soul", source);
+  assert.equal(readFileSync(soul, "utf8"), "initial");
+  assert.equal(readFileSync(memory, "utf8"), "seed");
+  assert.equal(JSON.parse(readFileSync(meta, "utf8")).botId, "b1");
+  if (process.platform !== "win32") {
+    for (const file of [meta, soul, memory]) assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+  }
+  assert.match((await cli("list")).stdout, /@bot:review Review specialist/);
+  assert.match(
+    (await cli("list", "--project", "p", "--token", "explicit")).stdout,
+    /@bot:review Review qa_reviewer/,
+  );
+  writeFileSync(soul, "edited");
+  writeFileSync(topic, "notes");
+  await assert.rejects(cli("sync"), /Incomplete sync response/);
+  assert.equal(readFileSync(soul, "utf8"), "edited");
+  assert.equal(readFileSync(topic, "utf8"), "notes");
+  stale = false;
+  await cli("sync", "--home", home);
+  assert.equal(JSON.parse(readFileSync(meta, "utf8")).soulRevision, 2);
+  Object.assign(bundle.bot, { memoryMd: "remote", memoryRevision: 2 });
+  Object.assign(bundle.topics[0], { contentMd: "updated", revision: 2 });
+  await cli("sync", "--slug", "review");
+  assert.equal(readFileSync(memory, "utf8"), "remote");
+  assert.equal(readFileSync(topic, "utf8"), "updated");
+  const baseline = readFileSync(meta, "utf8");
+  assert.equal(JSON.parse(baseline).topicMeta.csv.revision, 2);
+  Object.assign(bundle.bot, { memoryMd: "newer", memoryRevision: 3 });
+  editDuringPull = true;
+  await assert.rejects(cli("sync"), /Local edit during sync/);
+  assert.equal(readFileSync(memory, "utf8"), "in flight");
+  assert.equal(readFileSync(meta, "utf8"), baseline);
+  conflict = true;
+  writeFileSync(memory, "local");
+  await assert.rejects(cli("sync"), /409.*memoryMd/);
+  assert.equal(readFileSync(memory, "utf8"), "local");
+  assert.equal(readFileSync(meta, "utf8"), baseline);
+  await assert.rejects(cli("sync", "--slug", "../review"), /Invalid bot slug/);
+});
