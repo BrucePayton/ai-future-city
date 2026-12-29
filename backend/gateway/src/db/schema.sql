@@ -67,21 +67,6 @@ CREATE INDEX IF NOT EXISTS skills_owner_id ON skills(owner_id);
 CREATE INDEX IF NOT EXISTS skills_category ON skills(category);
 CREATE INDEX IF NOT EXISTS skills_status ON skills(status);
 
--- 5) Reviews (评价)
-CREATE TABLE IF NOT EXISTS reviews (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  skill_id UUID REFERENCES skills(id) ON DELETE CASCADE,
-  order_id UUID REFERENCES orders(id) ON DELETE SET NULL,
-  reviewer_id UUID REFERENCES users(id),
-  reviewee_id UUID REFERENCES users(id),
-  rating INT NOT NULL CHECK (rating >= 1 AND rating <= 5),
-  comment TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS reviews_skill_id ON reviews(skill_id);
-CREATE INDEX IF NOT EXISTS reviews_reviewer_id ON reviews(reviewer_id);
-
 -- 6) Orders (订单)
 CREATE TABLE IF NOT EXISTS orders (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -103,6 +88,21 @@ CREATE INDEX IF NOT EXISTS orders_skill_id ON orders(skill_id);
 CREATE INDEX IF NOT EXISTS orders_buyer_id ON orders(buyer_id);
 CREATE INDEX IF NOT EXISTS orders_seller_id ON orders(seller_id);
 CREATE INDEX IF NOT EXISTS orders_status ON orders(status);
+
+-- 5) Reviews (评价)
+CREATE TABLE IF NOT EXISTS reviews (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  skill_id UUID REFERENCES skills(id) ON DELETE CASCADE,
+  order_id UUID REFERENCES orders(id) ON DELETE SET NULL,
+  reviewer_id UUID REFERENCES users(id),
+  reviewee_id UUID REFERENCES users(id),
+  rating INT NOT NULL CHECK (rating >= 1 AND rating <= 5),
+  comment TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS reviews_skill_id ON reviews(skill_id);
+CREATE INDEX IF NOT EXISTS reviews_reviewer_id ON reviews(reviewer_id);
 
 -- 7) Wallets (钱包)
 CREATE TABLE IF NOT EXISTS wallets (
@@ -182,7 +182,7 @@ CREATE INDEX IF NOT EXISTS payment_orders_status ON payment_orders(status);
 -- 11) Top-up Orders (充值订单)
 CREATE TABLE IF NOT EXISTS topup_orders (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  order_id UUID PRIMARY KEY,
+  order_id UUID UNIQUE NOT NULL,
   user_id UUID REFERENCES users(id),
   amount DECIMAL(20,8) NOT NULL,
   currency TEXT NOT NULL DEFAULT 'USD',
@@ -230,25 +230,29 @@ CREATE INDEX IF NOT EXISTS platform_revenue_source ON platform_revenue(source_ty
 -- 14) Assistant Hidden/Delisted IDs (租户级别的助手隐藏/下线)
 CREATE TABLE IF NOT EXISTS assistant_hidden_ids (
   tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
-  assistant_id TEXT NOT NULL,
-  PRIMARY KEY (tenant_id, assistant_id)
+  id TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS assistant_delisted_ids (
   tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
-  assistant_id TEXT NOT NULL,
-  PRIMARY KEY (tenant_id, assistant_id)
+  id TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, id)
 );
 
--- 15) Assistant Configs (租户级别的助手配置)
+-- 15) Assistant configs use tenant-local string IDs, matching persistence-pg.
 CREATE TABLE IF NOT EXISTS assistant_configs (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
-  assistant_id TEXT NOT NULL,
-  config JSONB NOT NULL,
+  id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  persona JSONB NOT NULL DEFAULT '{}',
+  tools JSONB NOT NULL DEFAULT '[]',
+  constraints JSONB NOT NULL DEFAULT '[]',
+  cost_control JSONB NOT NULL DEFAULT '{}',
+  chat_evaluate_pass_threshold DOUBLE PRECISION,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE(tenant_id, assistant_id)
+  PRIMARY KEY (tenant_id, id)
 );
 
 CREATE INDEX IF NOT EXISTS assistant_configs_tenant ON assistant_configs(tenant_id);
@@ -265,39 +269,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS sessions_tenant_id ON sessions(tenant_id);
 CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions(expires_at);
-
--- 17) Teams (临时组队)
-CREATE TABLE IF NOT EXISTS teams (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  description TEXT,
-  owner_id UUID NOT NULL REFERENCES users(id),
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'dissolved')),
-  task_id UUID REFERENCES tasks(id),
-  max_members INT DEFAULT 10,
-  invite_code TEXT UNIQUE NOT NULL,
-  metadata JSONB DEFAULT '{}',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS teams_tenant_id ON teams(tenant_id);
-CREATE INDEX IF NOT EXISTS teams_owner_id ON teams(owner_id);
-CREATE INDEX IF NOT EXISTS teams_invite_code ON teams(invite_code);
-
--- 18) Team Members (团队成员)
-CREATE TABLE IF NOT EXISTS team_members (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  team_id UUID REFERENCES teams(id) ON DELETE CASCADE,
-  user_id UUID REFERENCES users(id),
-  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member')),
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'invited', 'left')),
-  joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS team_members_team_id ON team_members(team_id);
-CREATE INDEX IF NOT EXISTS team_members_user_id ON team_members(user_id);
 
 -- 19) Tasks (任务)
 CREATE TABLE IF NOT EXISTS tasks (
@@ -347,6 +318,39 @@ CREATE INDEX IF NOT EXISTS task_subtasks_tenant_id ON task_subtasks(tenant_id);
 CREATE INDEX IF NOT EXISTS task_subtasks_task_id ON task_subtasks(task_id);
 CREATE INDEX IF NOT EXISTS task_subtasks_assignee_id ON task_subtasks(assignee_id);
 CREATE INDEX IF NOT EXISTS task_subtasks_status ON task_subtasks(status);
+
+-- 17) Teams (临时组队)
+CREATE TABLE IF NOT EXISTS teams (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  description TEXT,
+  owner_id UUID NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'dissolved')),
+  task_id UUID REFERENCES tasks(id),
+  max_members INT DEFAULT 10,
+  invite_code TEXT UNIQUE NOT NULL,
+  metadata JSONB DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS teams_tenant_id ON teams(tenant_id);
+CREATE INDEX IF NOT EXISTS teams_owner_id ON teams(owner_id);
+CREATE INDEX IF NOT EXISTS teams_invite_code ON teams(invite_code);
+
+-- 18) Team Members (团队成员)
+CREATE TABLE IF NOT EXISTS team_members (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  team_id UUID REFERENCES teams(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES users(id),
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'invited', 'left')),
+  joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS team_members_team_id ON team_members(team_id);
+CREATE INDEX IF NOT EXISTS team_members_user_id ON team_members(user_id);
 
 -- 20) OpenClaw Cluster (OpenClaw 集群管理)
 CREATE TABLE IF NOT EXISTS openclaw_instances (
@@ -684,6 +688,8 @@ CREATE TABLE IF NOT EXISTS project_spaces (
   default_mcp_ids_json TEXT NOT NULL, default_skill_ids_json TEXT NOT NULL,
   context_doc_md TEXT NOT NULL, access_policy TEXT NOT NULL, allowed_node_ids_json TEXT NOT NULL,
   git_provider TEXT NOT NULL DEFAULT 'none', git_api_base_url TEXT NOT NULL DEFAULT '',
+  workspace_mode TEXT, webhook_secret_env_ref TEXT, outbound_allowed_domains_json TEXT,
+  daily_token_budget BIGINT, owner_user_id TEXT,
   git_repo_path TEXT NOT NULL DEFAULT '', git_token_env_ref TEXT NOT NULL DEFAULT '',
   auto_create_pr BOOLEAN NOT NULL DEFAULT FALSE,
   require_qa_review BOOLEAN NOT NULL DEFAULT FALSE,
@@ -729,3 +735,17 @@ CREATE TABLE IF NOT EXISTS project_bot_bindings (
 CREATE UNIQUE INDEX IF NOT EXISTS one_super ON project_bot_bindings(tenant_id,project_id) WHERE is_primary_super_agent=1;
 CREATE UNIQUE INDEX IF NOT EXISTS one_reviewer ON project_bot_bindings(tenant_id,project_id) WHERE is_primary_qa_reviewer=1;
 -- END R1
+
+-- BEGIN R3 ARTIFACTS
+CREATE TABLE IF NOT EXISTS project_artifacts (
+  artifact_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  run_id TEXT,
+  task_id TEXT,
+  created_at BIGINT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_artifacts_lookup ON project_artifacts(tenant_id,project_id,created_at);
+-- END R3 ARTIFACTS

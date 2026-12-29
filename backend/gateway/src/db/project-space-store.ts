@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Pool, PoolClient } from "pg";
 import {
   isProjectAccessPolicy,
+  isProjectWorkspaceMode,
   isProjectSpaceStatus,
   isNodeHostType,
   type ProjectSpace,
@@ -39,6 +40,11 @@ const defaults = {
   gitApiBaseUrl: "",
   gitRepoPath: "",
   gitTokenEnvRef: "",
+  workspaceMode: "",
+  webhookSecretEnvRef: "",
+  outboundAllowedDomains: [] as string[],
+  dailyTokenBudget: 0,
+  ownerUserId: "",
   autoCreatePr: false,
   requireQaReview: false,
   allowAutoMerge: false,
@@ -57,15 +63,19 @@ function project(row: Row): ProjectSpace {
     const value = row[columns[i]];
     return [
       key,
-      Array.isArray(defaults[key])
-        ? JSON.parse(value)
-        : typeof defaults[key] === "boolean"
-          ? Boolean(value)
-          : value,
+      value == null
+        ? undefined
+        : key === "dailyTokenBudget"
+          ? Number(value)
+          : Array.isArray(defaults[key])
+            ? JSON.parse(value)
+            : typeof defaults[key] === "boolean"
+              ? Boolean(value)
+              : value,
     ];
   });
   return {
-    ...Object.fromEntries(values),
+    ...Object.fromEntries(values.filter(([, v]) => v !== undefined)),
     projectId: row.project_id,
     tenantId: row.tenant_id,
     createdAt: Number(row.created_at),
@@ -127,7 +137,7 @@ export type PlacementProject = ProjectSpace & { teamId?: string };
 export class ProjectSpaceStore {
   private db?: DatabaseSync;
   private pool?: Pool;
-  constructor(source: string | Pool = ":memory:") {
+  constructor(readonly source: string | Pool = ":memory:") {
     if (typeof source === "string") {
       mkdirSync(dirname(source), { recursive: true });
       this.db = new DatabaseSync(source);
@@ -145,6 +155,11 @@ export class ProjectSpaceStore {
     if (this.db) this.db.exec(ddl);
     else await this.pool!.query(ddl);
     for (const column of [
+      "workspace_mode",
+      "webhook_secret_env_ref",
+      "outbound_allowed_domains_json",
+      "daily_token_budget",
+      "owner_user_id",
       "git_provider",
       "git_api_base_url",
       "git_repo_path",
@@ -215,6 +230,14 @@ export class ProjectSpaceStore {
     ).map(project);
   }
 
+  async connectorProject(id: string) {
+    const [row] = await this.query(
+      "SELECT * FROM project_spaces WHERE project_id=? AND status='active'",
+      [id],
+    );
+    if (!row) throw new ProjectError(404, "Project not found");
+    return project(row);
+  }
   async getProject(tenant: string, id: string): Promise<PlacementProject> {
     const [row] = await this.query(
       "SELECT * FROM project_spaces WHERE tenant_id=? AND project_id=?",
@@ -235,7 +258,17 @@ export class ProjectSpaceStore {
       throw new ProjectError(400, "Invalid project field");
     const prior = id ? await this.getProject(tenant, id) : undefined;
     const p = { ...defaults, ...prior, ...body };
+    const optional = [
+      "workspaceMode",
+      "webhookSecretEnvRef",
+      "outboundAllowedDomains",
+      "dailyTokenBudget",
+      "ownerUserId",
+    ];
     for (const key of fields) {
+      if (optional.includes(key) && p[key] == null) continue;
+      if (optional.includes(key) && !Object.hasOwn(body, key) && !prior)
+        continue;
       if (
         Array.isArray(defaults[key])
           ? !validIds(p[key])
@@ -243,6 +276,16 @@ export class ProjectSpaceStore {
       )
         throw new ProjectError(400, "Invalid " + key);
     }
+    if (
+      (body.workspaceMode != null &&
+        !isProjectWorkspaceMode(body.workspaceMode)) ||
+      (body.dailyTokenBudget != null &&
+        (!Number.isSafeInteger(body.dailyTokenBudget) ||
+          body.dailyTokenBudget <= 0)) ||
+      (p.webhookSecretEnvRef &&
+        !/^[A-Za-z_][A-Za-z0-9_]*$/.test(p.webhookSecretEnvRef))
+    )
+      throw new ProjectError(400, "Invalid enterprise settings");
     p.slug = p.slug.trim();
     if (
       !p.slug ||
@@ -259,11 +302,13 @@ export class ProjectSpaceStore {
       throw new ProjectError(400, "Invalid or unauthorized Git settings");
     const now = Date.now();
     const values = fields.map((k) =>
-      Array.isArray(p[k])
-        ? JSON.stringify(p[k])
-        : typeof p[k] === "boolean"
-          ? Number(p[k])
-          : p[k],
+      optional.includes(k) && (!Object.hasOwn(body, k) || p[k] == null)
+        ? null
+        : Array.isArray(p[k])
+          ? JSON.stringify(p[k])
+          : typeof p[k] === "boolean"
+            ? Number(p[k])
+            : p[k],
     ) as Value[];
     try {
       // PATCH writes only supplied fields so concurrent unrelated edits survive.

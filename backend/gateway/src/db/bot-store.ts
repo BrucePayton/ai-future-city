@@ -441,6 +441,17 @@ export class BotStore {
       );
     }, true);
   }
+  connectorProjectId(slug: string) {
+    return this.transaction(async (q) => {
+      const rows = await q(
+        "SELECT p.project_id FROM project_bot_bindings p JOIN expert_bots b ON b.bot_id=p.bot_id AND b.tenant_id=p.tenant_id WHERE b.slug=? LIMIT 2",
+        slug,
+      );
+      if (rows.length !== 1)
+        throw new ProjectError(404, "Missing or ambiguous project binding");
+      return String(rows[0].project_id);
+    });
+  }
   listRosterMembers(tenant: string, project: string) {
     return this.transaction(async (q) => {
       const rows = await q(

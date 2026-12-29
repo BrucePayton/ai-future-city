@@ -1,3 +1,4 @@
+import { gitTokenName } from "./git-credential-service.js";
 import {
   isGitProviderKind,
   type ProjectSpace,
@@ -54,6 +55,21 @@ export function validateGitSettings(p: Settings) {
         return false;
     }
     if (!ref && !p.autoCreatePr) return true;
+    if (gitTokenName.test(ref) && !p.autoCreatePr) {
+      // Restrict private repository bindings when an operator supplies a registry.
+      const entries: Settings[] = JSON.parse(
+        process.env.AIFC_GIT_PR_ALLOWLIST || "[]",
+      );
+      return (
+        !entries.length ||
+        entries.some(
+          (e) =>
+            e.tenantId === p.tenantId &&
+            e.repoUrl === p.repoUrl &&
+            e.gitTokenEnvRef === ref,
+        )
+      );
+    }
     if (
       !ref ||
       !path ||

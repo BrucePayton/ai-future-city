@@ -1,3 +1,4 @@
+import { createSkillMethods } from "../methods/skills.js";
 import type { AssistantConfigStore } from "../assistants/assistant-config.js";
 import type { DelistedAssistantIds } from "../assistants/assistant-list-state.js";
 import type { HiddenAssistantIds } from "../assistants/assistant-list-state.js";
@@ -6,7 +7,6 @@ import { createOpenClawMethods } from "../methods/openclaw.js";
 import { createSystemMethods } from "../methods/system.js";
 import { createTasksMethods } from "../methods/tasks.js";
 import { createWorkspaceMethods } from "../methods/workspace.js";
-import { createMarketplaceMethods } from "../methods/marketplace.js";
 import { createOrchestrationMethods } from "../methods/orchestration.js";
 import type { OrchestrationRuntimeEngine } from "../collaboration/orchestrator.js";
 import type { DeviceManager } from "../devices/device-manager.js";
@@ -53,11 +53,7 @@ export function createMethodRouter(deps: {
       : {}),
   };
 
-  // 添加技能交易平台方法（如果提供了 pool）
-  if (deps.pool) {
-    const marketplaceHandlers = createMarketplaceMethods({ pool: deps.pool });
-    Object.assign(handlers, marketplaceHandlers);
-  }
+  if (deps.pool) Object.assign(handlers, createSkillMethods(deps.pool));
 
   return {
     async handle(method: string, params: unknown): Promise<unknown> {

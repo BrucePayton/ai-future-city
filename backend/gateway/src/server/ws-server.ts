@@ -1,3 +1,4 @@
+import { hasEnterprisePermission } from "@aifc/protocol";
 import { DEFAULT_TENANT_ID } from "../tenant-context.js";
 import { TeamError } from "../collaboration/orchestrator.js";
 import type http from "node:http";
@@ -81,7 +82,10 @@ export function attachGatewayWebSocketServer(params: {
       ? verifyJwtHs256(token, authConfig.jwtSecret)
       : undefined;
     const claims = verified?.ok ? verified.claims : undefined;
-    if (authConfig.mode === "enforce") {
+    if (
+      authConfig.mode === "enforce" ||
+      (verified && !verified.ok && verified.error === "Invalid token scope")
+    ) {
       const originHeader =
         typeof req?.headers.origin === "string"
           ? req.headers.origin.trim()
@@ -260,7 +264,35 @@ export function attachGatewayWebSocketServer(params: {
               : body,
           );
         }
-        const result = await router.handle(frame.method, frame.params);
+        let rpcParams = frame.params;
+        if (
+          claims &&
+          [
+            "orchestration.runs.create",
+            "orchestration.runs.plan",
+            "orchestration.dispatches.start",
+            "orchestration.dispatches.retry",
+            "orchestration.scheduler.tick",
+          ].includes(frame.method)
+        ) {
+          if (!hasEnterprisePermission(claims.role, "run:dispatch"))
+            throw new TeamError(
+              403,
+              "FORBIDDEN_ROLE",
+              "Missing run:dispatch permission",
+            );
+          const body = (frame.params ?? {}) as Record<string, unknown>;
+          const target = frame.method === "orchestration.dispatches.retry"
+            ? params.orchestration?.getTargetRun(
+                "dispatches",
+                String(body.dispatchId),
+              )
+            : params.orchestration?.getTargetRun("runs", String(body.runId));
+          if (target && target.tenantId !== claims.tenantId)
+            throw new TeamError(404, "NOT_FOUND", "Run unavailable");
+          rpcParams = { ...body, tenantId: claims.tenantId };
+        }
+        const result = await router.handle(frame.method, rpcParams);
         socket.send(
           JSON.stringify({
             type: "res",

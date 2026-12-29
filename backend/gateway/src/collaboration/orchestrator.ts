@@ -1,3 +1,6 @@
+import type { ArtifactStore } from "../db/artifact-store.js";
+import { ResourceBudgetService } from "../services/resource-budget.js";
+import { mintScopedGitAuth } from "../services/git-credential-service.js";
 import { assembleCapabilities } from "./capability-assembler.js";
 import {
   NESTED_SUBAGENT_MAX_DEPTH,
@@ -351,6 +354,8 @@ export class OrchestrationRuntimeEngine {
   private unbindNodeOffline?: () => void;
 
   botStore?: BotStore;
+  artifactStore?: ArtifactStore;
+  readonly budgetService = new ResourceBudgetService();
   projectSpaceStore?: ProjectSpaceStore;
 
   hasActiveBot(id: string) {
@@ -1087,6 +1092,7 @@ export class OrchestrationRuntimeEngine {
   async planRun(
     runId: string,
     input: Omit<OrchestrationPlanRequest, "baseRef"> & {
+      assignedBotSlug?: string;
       baseRef?: string;
       tenantId?: string;
       workspaceId?: string;
@@ -1257,6 +1263,7 @@ export class OrchestrationRuntimeEngine {
             await this.buildProjectRoster(project.tenantId, project.projectId)
           ).filter((b) => !b.paused)
         : [];
+    const requested = roster.find((b) => b.slug === input.assignedBotSlug);
     const lead = roster.find((b) => b.isPrimarySuperAgent);
     const specialists = roster.filter((b) => b.teamRole === "specialist");
     const reviewer =
@@ -1267,12 +1274,14 @@ export class OrchestrationRuntimeEngine {
     for (const task of plannedTasks) {
       task.nestedDepth = 0;
       task.reviewStatus = "not_required";
-      if (lead) {
-        const member = isReviewTask(task)
-          ? reviewer
-          : specialists.length
-            ? specialists[next++ % specialists.length]
-            : undefined;
+      if (lead || requested) {
+        const member =
+          requested ??
+          (isReviewTask(task)
+            ? reviewer
+            : specialists.length
+              ? specialists[next++ % specialists.length]
+              : undefined);
         if (member)
           Object.assign(task, {
             assignedBotId: member.botId,
@@ -1334,6 +1343,19 @@ export class OrchestrationRuntimeEngine {
   ): Promise<PersistedWorkerDispatch> {
     const run = this.runs.get(input.runId);
     if (!run) throw new Error(`Run not found: ${input.runId}`);
+    const project = await this.activeProject(run.tenantId, run.projectId);
+    const tenant = run.tenantId ?? DEFAULT_TENANT_ID;
+    const limit =
+      project?.dailyTokenBudget ?? this.budgetService.getBudget(tenant);
+    if (
+      limit !== undefined &&
+      this.budgetService.snapshot(tenant).tokensUsed >= limit
+    )
+      throw new TeamError(
+        429,
+        "DAILY_BUDGET_EXCEEDED",
+        "Daily token budget exceeded",
+      );
     const task = this.tasks.get(input.taskId);
     if (!task || task.runId !== input.runId) {
       throw new Error(`Task not found in run: ${input.taskId}`);
@@ -1374,7 +1396,6 @@ export class OrchestrationRuntimeEngine {
       bot?.dialect ?? input.agentDialect ?? task.preferredDialect;
     const effectivePriority: DispatchPriority =
       input.priority ?? task.priority ?? "normal";
-    const project = await this.activeProject(run.tenantId, run.projectId);
     const grantFor = (id: string) => this.nodeBridge?.getGrant(id);
     const taskAssets = task.mountedAssetIds ?? run.mountedAssetIds;
     const overrides = input.mountedAssetIds
@@ -1607,6 +1628,7 @@ export class OrchestrationRuntimeEngine {
           targetNodeId,
           "worktree.provision",
           {
+            gitAuth: project ? mintScopedGitAuth(project) : undefined,
             dispatchId,
             ...(project ? { projectId: project.projectId } : {}),
             ...(mirror
@@ -1756,10 +1778,23 @@ export class OrchestrationRuntimeEngine {
         : (nodeSummary.capabilities.sandboxBackends[0] ?? "process-guarded");
       const sandboxPolicy = createDefaultSandboxPolicy(
         provisioned.worktreePath,
-        { backend: sandboxBackend },
+        {
+          backend: sandboxBackend,
+          outboundPolicy: project?.outboundAllowedDomains
+            ? {
+                enforceAllowlist: true,
+                allowedDomains: project.outboundAllowedDomains,
+              }
+            : undefined,
+          resourceLimits:
+            limit !== undefined ? { dailyTokenBudget: limit } : undefined,
+        },
       );
 
       try {
+        const art = task.pendingWipArtifactId
+          ? await this.artifactStore?.getById(tenant, task.pendingWipArtifactId)
+          : null;
         const execRes = await this.nodeBridge.request(
           targetNodeId,
           "dispatch.execute",
@@ -1786,6 +1821,15 @@ export class OrchestrationRuntimeEngine {
             ...(mountedAssets ? { mountedAssets } : {}),
             ...(mountedExperiences ? { mountedExperiences } : {}),
             sandboxPolicy,
+            resumeWipPatch: art
+              ? {
+                  artifactId: art.artifactId,
+                  patch: art.content,
+                  baseCommitSha: art.baseCommitSha,
+                  uncommittedFiles: art.uncommittedFiles,
+                  fromNodeId: art.sourceNodeId,
+                }
+              : undefined,
           },
         );
         dispatch.sessionId = execRes.sessionId;
@@ -2138,6 +2182,15 @@ export class OrchestrationRuntimeEngine {
 
       case "dispatch.completed": {
         const data = frame.data;
+        if (!owner) return;
+        const task = this.tasks.get(owner.taskId);
+        if (!task || task.activeDispatchId !== owner.dispatchId) return;
+        this.budgetService.record(
+          this.runs.get(owner.runId)?.tenantId ?? DEFAULT_TENANT_ID,
+          data.tokensUsed ?? 0,
+          Date.now() - owner.startedAt,
+        );
+        task.pendingWipArtifactId = undefined;
         await this.completeDispatch({
           dispatchId: data.dispatchId,
           commitSha: data.commitSha,
@@ -2259,7 +2312,34 @@ export class OrchestrationRuntimeEngine {
       task.activeDispatchId !== dispatch.dispatchId
     )
       return this.getRunSnapshot(run.runId);
-    const effectiveNodeId = data.nodeId || dispatch.nodeId || nodeId;
+    const effectiveNodeId = dispatch.nodeId || nodeId;
+    const tenant = run.tenantId ?? DEFAULT_TENANT_ID;
+    if (
+      typeof data.wipPatch === "string" &&
+      data.wipPatch.trim() &&
+      this.artifactStore
+    ) {
+      const saved = await this.artifactStore.create(
+        tenant,
+        run.projectId || "default",
+        {
+          kind: "wip_patch",
+          runId: run.runId,
+          taskId: task.taskId,
+          sourceDispatchId: dispatch.dispatchId,
+          sourceNodeId: effectiveNodeId,
+          name: `wip-${task.taskId}-${Date.now()}.patch`,
+          contentType: "text/x-patch",
+          content: data.wipPatch,
+          baseCommitSha: data.baseCommitSha,
+          branchName: dispatch.worktreeLease.branchName,
+          uncommittedFiles: data.uncommittedFiles,
+        },
+      );
+      task.pendingWipArtifactId = saved.artifactId;
+      task.lastWipNodeId = effectiveNodeId;
+    }
+    this.budgetService.record(tenant, 0, 0, true);
     const now = data.ts || Date.now();
 
     this.nodeBridge?.releaseSlot(effectiveNodeId, dispatch.dispatchId);
@@ -3687,6 +3767,7 @@ export class OrchestrationRuntimeEngine {
           dispatch.nodeId,
           "worktree.publish_branch",
           {
+            gitAuth: project ? mintScopedGitAuth(project) : undefined,
             projectId: project?.projectId,
             worktreePath,
             branchName,

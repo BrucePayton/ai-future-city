@@ -185,6 +185,8 @@ function taskTeam(t: Partial<OrchestrationTask>) {
     reviewerBotAddress,
     reviewerDispatchId,
     reviewFeedback,
+    pendingWipArtifactId,
+    lastWipNodeId,
   } = t;
   return {
     parentTaskId,
@@ -195,6 +197,8 @@ function taskTeam(t: Partial<OrchestrationTask>) {
     reviewerBotAddress,
     reviewerDispatchId,
     reviewFeedback,
+    pendingWipArtifactId,
+    lastWipNodeId,
   };
 }
 

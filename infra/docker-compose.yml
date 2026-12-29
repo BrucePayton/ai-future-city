@@ -1,5 +1,59 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: aifuturecity
+      POSTGRES_USER: aifc
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../backend/gateway/src/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aifc -d aifuturecity"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  knowledge-service:
+    build:
+      context: ../backend/services/knowledge-service
+      dockerfile: ../../../infra/Dockerfile.python
+    environment:
+      AIFC_KNOWLEDGE_DB_PATH: /data/knowledge.sqlite
+    volumes:
+      - knowledge:/data
+  recommendation-service:
+    build:
+      context: ../backend/services/recommendation-service
+      dockerfile: ../../../infra/Dockerfile.python
   gateway:
-    image: node:22
-    working_dir: /workspace
-    command: pnpm --filter @aifc/gateway dev
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.gateway
+    depends_on:
+      postgres:
+        condition: service_healthy
+      knowledge-service:
+        condition: service_started
+      recommendation-service:
+        condition: service_started
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      NODE_ENV: production
+      AIFC_AUTH_MODE: enforce
+      AIFC_JWT_SECRET: ${AIFC_JWT_SECRET:-}
+      DATABASE_URL: postgresql://aifc:${POSTGRES_PASSWORD:-}@postgres:5432/aifuturecity
+      AIFC_KNOWLEDGE_SERVICE_URL: http://knowledge-service:8000
+      AIFC_RECOMMENDATION_SERVICE_URL: http://recommendation-service:8000
+    command: ["sh","-ec","test -n \"$$AIFC_JWT_SECRET\" && exec node dist/index.js"]
+    expose: ["3001"]
+  nginx:
+    image: nginx:alpine
+    depends_on: [gateway]
+    ports: ["80:80"]
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+volumes:
+  pgdata:
+  knowledge:

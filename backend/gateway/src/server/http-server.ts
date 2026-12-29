@@ -1,3 +1,19 @@
+import { createSkillMethods } from "../methods/skills.js";
+import {
+  providers,
+  authUser,
+  requirePermission,
+  routePermission,
+  exchangeSso,
+  extractBearerToken,
+  isAuthWhitelistedRoute,
+} from "./auth-middleware.js";
+import { ArtifactStore } from "../db/artifact-store.js";
+import { HostedWorkspaceManager } from "../services/hosted-workspace.js";
+import { WorkspaceMcpServer } from "../services/workspace-mcp-server.js";
+import { ExternalConnector } from "../connectors/external-connector.js";
+import { mintScopedGitAuth } from "../services/git-credential-service.js";
+import { isProjectArtifactKind } from "@aifc/protocol";
 import { TeamError } from "../collaboration/orchestrator.js";
 import { tidyUpBotMemory } from "../collaboration/memory-tidyup.js";
 import { crystallizeSkill } from "../collaboration/crystallize-skill.js";
@@ -79,7 +95,6 @@ import type {
   RegisteredDevice,
 } from "../devices/device-manager.js";
 import { getAssistantsList, getAssistantsListRaw } from "../methods/assistants.js";
-import { createMarketplaceMethods } from "../methods/marketplace.js";
 import { createOrchestrationMethods } from "../methods/orchestration.js";
 import { createMarketplaceTaskMethods } from "../methods/tasks.js";
 import { createTenantMethods } from "../methods/tenants.js";
@@ -138,9 +153,6 @@ const ASSISTANT_TRAINING_EXPERIENCE_CASES_RE =
   /^\/api\/assistants\/([^/]+)\/training\/experience-cases$/;
 
 // Independent pathname regexes (eliminating dead `$`-anchor sub-route branches)
-const SKILL_BY_ID_RE = /^\/api\/skills\/([^/]+)$/;
-const ORDER_BY_ID_RE = /^\/api\/orders\/([^/]+)$/;
-const ESCROW_STATUS_BY_ORDER_RE = /^\/api\/payment\/escrow\/([^/]+)$/;
 
 const TENANT_OPENCLAW_RE = /^\/api\/tenants\/([^/]+)\/openclaw$/;
 const TENANT_USERS_RE = /^\/api\/tenants\/([^/]+)\/users$/;
@@ -292,8 +304,6 @@ export function createHttpServer(deps: {
     orchestration: orchestrationEngine,
   });
 
-  let marketplaceHandlers: ReturnType<typeof createMarketplaceMethods> | null =
-    null;
   let tenantHandlers: ReturnType<typeof createTenantMethods> | null = null;
   let taskHandlers: ReturnType<typeof createMarketplaceTaskMethods> | null =
     null;
@@ -306,7 +316,6 @@ export function createHttpServer(deps: {
   let teamTaskHandlers: ReturnType<typeof createTeamTaskService> | null = null;
 
   if (deps.pool) {
-    marketplaceHandlers = createMarketplaceMethods({ pool: deps.pool });
     tenantHandlers = createTenantMethods({ pool: deps.pool });
     taskHandlers = createMarketplaceTaskMethods({ pool: deps.pool });
     openClawClusterHandlers = createOpenClawClusterService({ pool: deps.pool });
@@ -315,13 +324,35 @@ export function createHttpServer(deps: {
     teamTaskHandlers = createTeamTaskService({ pool: deps.pool });
   }
 
+  const artifacts = new ArtifactStore(projects.source);
+  const artifactsReady = artifacts.init();
+  orchestrationEngine.artifactStore = artifacts;
+  const budget = orchestrationEngine.budgetService;
+  const hosted = new HostedWorkspaceManager(authConfig.nodeEnv);
+  const mcp = new WorkspaceMcpServer(hosted, authConfig.jwtSecret);
+  const connector = new ExternalConnector(projects, orchestrationEngine);
+  let requests = 0;
   const server = http.createServer((req, res) => {
+    requests++;
     const urlObj = new URL(req.url ?? "/", "http://localhost");
     const pathname = urlObj.pathname;
     const query = urlObj.searchParams;
 
     applyCorsHeaders(req, res, authConfig);
 
+    if (/^\/api\/(orders|wallet|payment|reviews)/.test(pathname)) {
+      res.writeHead(410, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: {
+            code: "DEPRECATED_ENDPOINT",
+            message: "Legacy marketplace/payment endpoint has been retired",
+          },
+        }),
+      );
+      return;
+    }
     if (req.method === "OPTIONS") {
       res.writeHead(204);
       res.end();
@@ -342,14 +373,18 @@ export function createHttpServer(deps: {
     }
 
     if (req.method === "POST" && pathname === "/api/auth/dev-token") {
-      if (authConfig.nodeEnv === "production") {
+      if (
+        authConfig.nodeEnv === "production" &&
+        process.env.AIFC_ALLOW_DEV_TOKEN !== "true"
+      ) {
         res.writeHead(403, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             ok: false,
             error: {
-              code: "FORBIDDEN",
-              message: "POST /api/auth/dev-token is disabled in production",
+              code: "DEV_TOKEN_DISABLED_IN_PRODUCTION",
+              message:
+                "dev-token endpoint is disabled in production; use OIDC or Feishu SSO",
             },
           }),
         );
@@ -383,7 +418,19 @@ export function createHttpServer(deps: {
               : undefined;
 
           const minted = signJwtHs256(
-            { sub, userId, tenantId, role, expiresInSec },
+            {
+              sub,
+              userId,
+              tenantId,
+              role,
+              expiresInSec,
+              displayName:
+                typeof body.displayName === "string"
+                  ? body.displayName
+                  : undefined,
+              email: typeof body.email === "string" ? body.email : undefined,
+              ssoProvider: "dev_token",
+            },
             authConfig.jwtSecret,
           );
           return {
@@ -433,6 +480,210 @@ export function createHttpServer(deps: {
       return;
     }
 
+    const method = req.method,
+      tenant = authCtx.tenantId;
+    const resource = pathname.match(
+      /^\/api\/projects\/([^/]+)\/(artifacts|hosted-workspaces|git-credentials\/mint)(?:\/([^/]+))?$/,
+    );
+    const mcpRoute = pathname.match(/^\/api\/mcp\/workspaces\/([^/]+)$/);
+    const usageRoute = "/api/metrics/resource-usage";
+    const dispatchRoute = "/api/orchestration/dispatches";
+    const permission = routePermission(method, pathname);
+    if (permission && !requirePermission(authCtx, res, authConfig, permission))
+      return;
+    if (method === "GET" && pathname === "/metrics") {
+      if (
+        process.env.AIFC_METRICS_TOKEN &&
+        extractBearerToken(req) !== process.env.AIFC_METRICS_TOKEN
+      ) {
+        writeError(res, 401, "Invalid metrics token");
+        return;
+      }
+      const runs = orchestrationEngine.listRuns(),
+        tasks = runs.flatMap((r) => r.tasks);
+      res.writeHead(200, {
+        "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+      });
+      res.end(
+        [
+          "aifc_gateway_http_requests_total " + requests,
+          "aifc_nodes_online_gauge " +
+            (deps.nodeBridge?.listOnlineNodes().length ?? 0),
+          "aifc_orchestration_runs_total " + runs.length,
+          ...["ready", "dispatched", "needs_you", "settled", "failed"].map(
+            (status) =>
+              `aifc_orchestration_tasks_total{status="${status}"} ${tasks.filter((t) => t.status === status).length}`,
+          ),
+          "aifc_hosted_workspaces_active " + hosted.count,
+          "aifc_preemptions_total " + budget.preemptions,
+          "aifc_daily_tokens_used_total " + budget.dailyTokens,
+          "",
+        ].join("\n"),
+      );
+      return;
+    }
+    if (
+      resource ||
+      mcpRoute ||
+      pathname.startsWith("/api/connectors/") ||
+      pathname === usageRoute ||
+      pathname === usageRoute + "/budget" ||
+      (pathname === dispatchRoute && method === "POST") ||
+      [
+        "/api/auth/providers",
+        "/api/auth/me",
+        "/api/auth/sso/exchange",
+      ].includes(pathname)
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+      void respondJson(res, 200, async () => {
+        if (method === "GET" && pathname === "/api/auth/providers")
+          return providers(authConfig);
+        if (method === "GET" && pathname === "/api/auth/me")
+          return {
+            ok: true,
+            authenticated: authCtx.authenticated,
+            user: authUser(authCtx),
+          };
+        const chunks: Buffer[] = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 26 * 1024 * 1024)
+            throw new ProjectError(413, "Body too large");
+          chunks.push(chunk);
+        }
+        const raw = Buffer.concat(chunks);
+        if (
+          method === "POST" &&
+          pathname.startsWith("/api/connectors/") &&
+          isAuthWhitelistedRoute(method, pathname)
+        ) {
+          await Promise.all([projectsReady, botsReady]);
+          if (pathname.includes("/webhook/")) res.statusCode = 201;
+          return connector.handle(
+            pathname,
+            raw,
+            req.headers["x-aifc-signature"]?.toString(),
+          );
+        }
+        const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+        if (!body || typeof body !== "object" || Array.isArray(body))
+          throw new ProjectError(400, "Expected object");
+        if (method === "POST" && pathname === "/api/auth/sso/exchange") {
+          try {
+            return await exchangeSso(body, authConfig);
+          } catch {
+            throw new TeamError(
+              401,
+              "SSO_EXCHANGE_FAILED",
+              "SSO exchange failed",
+            );
+          }
+        }
+        if (method === "POST" && mcpRoute)
+          return mcp.handle(mcpRoute[1], extractBearerToken(req), body);
+        if (method === "GET" && pathname === usageRoute)
+          return { ok: true, usage: budget.snapshot(tenant) };
+        if (method === "PUT" && pathname === usageRoute + "/budget") {
+          const { dailyTokenBudget: limit, tokensUsedDelta: delta = 0 } = body;
+          if (
+            (limit !== null && (!Number.isSafeInteger(limit) || limit <= 0)) ||
+            !Number.isSafeInteger(delta) ||
+            delta < 0
+          )
+            throw new ProjectError(400, "Invalid budget");
+          return { ok: true, usage: budget.setBudget(tenant, limit, delta) };
+        }
+        if (method === "POST" && pathname === dispatchRoute) {
+          const snapshot = orchestrationEngine.getRunSnapshot(body.runId);
+          if (
+            !snapshot ||
+            snapshot.run.tenantId !== tenant ||
+            (snapshot.run.projectId && !authCtx.authenticated)
+          )
+            throw new ProjectError(404, "Run unavailable");
+          return {
+            ok: true,
+            dispatch: await orchestrationEngine.startDispatch(body),
+            snapshot: orchestrationEngine.getRunSnapshot(body.runId),
+          };
+        }
+        if (resource) {
+          const [, id, kind, key] = resource;
+          await Promise.all([projectsReady, artifactsReady]);
+          const project = await projects.getProject(tenant, id);
+          if (kind === "git-credentials/mint" && method === "POST" && !key) {
+            const grant = mintScopedGitAuth(project);
+            if (!grant)
+              throw new TeamError(
+                400,
+                "GIT_TOKEN_NOT_CONFIGURED",
+                "Git token not configured",
+              );
+            return { ok: true, projectId: id, grant };
+          }
+          if (kind === "artifacts") {
+            if (method === "GET" && !key) {
+              const kind = query.get("kind");
+              if (kind !== null && !isProjectArtifactKind(kind))
+                throw new ProjectError(400, "Invalid artifact kind");
+              return {
+                ok: true,
+                artifacts: await artifacts.list(tenant, id, {
+                  kind: kind ?? undefined,
+                  runId: query.get("runId") ?? undefined,
+                  taskId: query.get("taskId") ?? undefined,
+                }),
+              };
+            }
+            if (method === "GET" && key) {
+              const artifact = await artifacts.get(tenant, id, key);
+              if (!artifact) throw new ProjectError(404, "Artifact not found");
+              return { ok: true, artifact };
+            }
+            if (method === "POST" && !key) {
+              res.statusCode = 201;
+              return {
+                ok: true,
+                artifact: await artifacts.create(tenant, id, body),
+              };
+            }
+            if (
+              method === "DELETE" &&
+              key &&
+              (await artifacts.delete(tenant, id, key))
+            )
+              return { ok: true, deleted: true };
+          }
+          if (kind === "hosted-workspaces") {
+            if (method === "POST" && !key) {
+              res.statusCode = 201;
+              return hosted.createWorkspace(
+                tenant,
+                project,
+                authCtx.userId || "anonymous",
+                body,
+                authConfig.jwtSecret,
+              );
+            }
+            if (method === "GET" && !key)
+              return {
+                ok: true,
+                workspaces: hosted.listWorkspaces(tenant, id),
+              };
+            if (
+              method === "DELETE" &&
+              key &&
+              (await hosted.closeWorkspace(tenant, id, key))
+            )
+              return { ok: true, closed: true };
+          }
+        }
+        throw new ProjectError(404, "Resource not found");
+      });
+      return;
+    }
     if (projectApi) {
       const tenant = authCtx.tenantId;
       const team =
@@ -591,7 +842,10 @@ export function createHttpServer(deps: {
                     query.get("status") ?? undefined,
                   ),
                 };
-          if ((!id && req.method === "POST") || (id && req.method === "PATCH"))
+          if (
+            (!id && req.method === "POST") ||
+            (id && (req.method === "PATCH" || req.method === "PUT"))
+          )
             return {
               ok: true,
               project: await projects.saveProject(tenant, body, id, team),
@@ -917,17 +1171,17 @@ export function createHttpServer(deps: {
     }
 
     // ========================================
-    // Marketplace API (技能交易平台)
-    // ========================================
-
+    const skillHandlers = deps.pool
+      ? createSkillMethods(deps.pool, authCtx.tenantId)
+      : null;
     if (req.method === "POST" && pathname === "/api/skills") {
       void handleJsonBody(
         req,
         async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
+          if (!skillHandlers) {
+            throw new Error("PostgreSQL skill store is not configured");
           }
-          return marketplaceHandlers["skills.create"](body);
+          return skillHandlers["skills.create"](body);
         },
         res,
       );
@@ -945,10 +1199,10 @@ export function createHttpServer(deps: {
       const offset = parseOptionalInt(query.get("offset"), 0, 0);
 
       void respondJson(res, 200, async () => {
-        if (!marketplaceHandlers) {
+        if (!skillHandlers) {
           return { items: [], total: 0, limit, offset };
         }
-        return marketplaceHandlers["skills.list"]({
+        return skillHandlers["skills.list"]({
           category,
           status,
           ownerId,
@@ -962,16 +1216,16 @@ export function createHttpServer(deps: {
       return;
     }
 
-    const skillIdMatch = pathname.match(SKILL_BY_ID_RE);
+    const skillIdMatch = pathname.match(/^\/api\/skills\/([^/]+)$/);
     if (skillIdMatch) {
       const skillId = skillIdMatch[1];
       if (req.method === "GET") {
-        if (!marketplaceHandlers) {
+        if (!skillHandlers) {
           writeError(res, 404, "Skill not found", "SKILL_NOT_FOUND");
           return;
         }
         void respondJson(res, 200, async () =>
-          marketplaceHandlers!["skills.get"]({ id: skillId }),
+          skillHandlers!["skills.get"]({ id: skillId }),
         );
         return;
       }
@@ -979,10 +1233,10 @@ export function createHttpServer(deps: {
         void handleJsonBody(
           req,
           async (body) => {
-            if (!marketplaceHandlers) {
-              throw new Error("PostgreSQL marketplace store is not configured");
+            if (!skillHandlers) {
+              throw new Error("PostgreSQL skill store is not configured");
             }
-            return marketplaceHandlers["skills.update"]({
+            return skillHandlers["skills.update"]({
               id: skillId,
               ...body,
             });
@@ -995,10 +1249,10 @@ export function createHttpServer(deps: {
         void handleJsonBody(
           req,
           async () => {
-            if (!marketplaceHandlers) {
-              throw new Error("PostgreSQL marketplace store is not configured");
+            if (!skillHandlers) {
+              throw new Error("PostgreSQL skill store is not configured");
             }
-            return marketplaceHandlers["skills.setStatus"]({
+            return skillHandlers["skills.setStatus"]({
               id: skillId,
               status: "archived",
             });
@@ -1009,178 +1263,6 @@ export function createHttpServer(deps: {
       }
     }
 
-    if (req.method === "POST" && pathname === "/api/orders") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["orders.create"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    const orderIdMatch = pathname.match(ORDER_BY_ID_RE);
-    if (orderIdMatch && req.method === "GET") {
-      if (!marketplaceHandlers) {
-        writeError(res, 404, "Order not found", "ORDER_NOT_FOUND");
-        return;
-      }
-      void respondJson(res, 200, async () =>
-        marketplaceHandlers!["orders.get"]({ id: orderIdMatch[1] }),
-      );
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/wallet/withdraw") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["wallet.withdraw"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    if (req.method === "GET" && pathname === "/api/wallet") {
-      const userId = query.get("userId") ?? authCtx.userId ?? undefined;
-      if (!userId) {
-        writeError(res, 400, "Missing userId query parameter", "INVALID_QUERY");
-        return;
-      }
-      void respondJson(res, 200, async () => {
-        if (!marketplaceHandlers) {
-          return {
-            userId,
-            balance: 0,
-            frozen: 0,
-            totalEarned: 0,
-            totalWithdrawn: 0,
-          };
-        }
-        return marketplaceHandlers["wallet.get"]({ userId });
-      });
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/reviews") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["reviews.create"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    if (req.method === "GET" && pathname === "/api/payment/status") {
-      void respondJson(res, 200, async () => {
-        if (!marketplaceHandlers) {
-          return { enabled: false };
-        }
-        const handler = marketplaceHandlers[
-          "payment.isEnabled"
-        ] as () => Promise<unknown>;
-        return handler();
-      });
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/payment/escrow") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["payment.createEscrow"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/payment/fund") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["payment.fund"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/payment/claim") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["payment.claimMilestone"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/payment/release") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["payment.releaseMilestone"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    const escrowStatusMatch = pathname.match(ESCROW_STATUS_BY_ORDER_RE);
-    if (escrowStatusMatch && req.method === "GET") {
-      void respondJson(res, 200, async () => {
-        if (!marketplaceHandlers) {
-          return { orderId: escrowStatusMatch[1], enabled: false };
-        }
-        return marketplaceHandlers["payment.getEscrowStatus"]({
-          orderId: escrowStatusMatch[1],
-        });
-      });
-      return;
-    }
-
-    if (req.method === "POST" && pathname === "/api/payment/verify") {
-      void handleJsonBody(
-        req,
-        async (body) => {
-          if (!marketplaceHandlers) {
-            throw new Error("PostgreSQL marketplace store is not configured");
-          }
-          return marketplaceHandlers["payment.verify"](body);
-        },
-        res,
-      );
-      return;
-    }
-
-    // ========================================
     // Tenant API (多租户)
     // ========================================
 
@@ -3248,6 +3330,12 @@ export function createHttpServer(deps: {
 
     writeError(res, 404, "Not Found", "NOT_FOUND");
   });
+  server.once("close", () => {
+    artifacts.close();
+    void hosted
+      .disposeAll()
+      .catch(() => console.warn("Workspace cleanup failed"));
+  });
   if (ownedBots) server.once("close", () => bots.close());
   return server;
 }
@@ -3264,6 +3352,18 @@ async function respondJson(
     res.end(JSON.stringify(payload));
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    if (error instanceof TeamError) {
+      res.writeHead(error.status, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: { code: error.code, message: msg },
+        }),
+      );
+      return;
+    }
+    if (error instanceof SyntaxError)
+      return writeError(res, 400, "Malformed JSON");
     if (error instanceof ProjectError)
       return writeError(res, error.status, msg);
     console.error("[gateway] 500 error:", msg);

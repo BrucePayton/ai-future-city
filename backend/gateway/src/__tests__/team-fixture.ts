@@ -32,7 +32,7 @@ import { once } from "node:events";
 import { signJwtHs256 } from "../server/auth-middleware.js";
 import { ProjectSpaceStore } from "../db/project-space-store.js";
 
-export async function gateway(t: TestContext) {
+export async function gateway(t: TestContext, nodeEnv = "test") {
   const dir = mkdtempSync(join(tmpdir(), "r1-"));
   const path = join(dir, "gateway.sqlite");
   const projectSpaceStore = new ProjectSpaceStore(path);
@@ -87,7 +87,7 @@ export async function gateway(t: TestContext) {
     trainingSessions: new TrainingSessionStore(),
     hiddenIds: new HiddenAssistantIds(),
     delistedIds: new DelistedAssistantIds(),
-    auth: { mode: "enforce", jwtSecret },
+    auth: { mode: "enforce", jwtSecret, nodeEnv },
   };
   const server = createHttpServer(deps);
   attachGatewayWebSocketServer({ ...deps, server, path: "/ws" });
@@ -160,6 +160,7 @@ export async function gateway(t: TestContext) {
   }
   return {
     api,
+    base,
     path,
     pair,
     rpcSocket,
