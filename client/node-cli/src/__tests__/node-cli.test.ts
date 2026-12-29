@@ -213,7 +213,12 @@ test("bare file mirror, safe feature publish, cleanup and refresh", async (t) =>
     title: "Title",
     summary: "Body",
   };
-  await assert.rejects(trees.publish({ ...pub, remoteBranch: "main" }));
+  for (const remoteBranch of [
+    "main", "master", "HEAD", "refs/heads/main", "refs/heads/master",
+    "feat/a..b", "feat/a b", "feat/a\u0001b", "feat/a\u007fb", "feat/bad.lock",
+  ]) {
+    await assert.rejects(trees.publish({ ...pub, remoteBranch }), remoteBranch);
+  }
   await assert.rejects(trees.publish({ ...pub, projectId: "other" }));
   const result = await trees.publish(pub);
   assert.deepEqual(result, {
@@ -256,7 +261,7 @@ test(
   "bridge handshake, heartbeat, streaming, gate exit code, cancellation and cleanup",
   { timeout: 18000 },
   async (t) => {
-    const { home, root, params } = fixture(t);
+    const { home, root, remote, params } = fixture(t);
     const server = new WebSocketServer({ port: 0, host: "127.0.0.1", path: "/ws/node-bridge" });
     await once(server, "listening");
     const address = server.address();
@@ -349,6 +354,30 @@ test(
     request("worktree.cleanup", { ...work, repoRoot: root, force: true });
     assert.ok((await read()).result.cleaned);
     assert.ok(!existsSync(work.worktreePath));
+    await t.test("worktree.publish_branch pushes a custom prefix to a bare remote", async () => {
+      const remoteBranch = "feat/custom-prefix-task";
+      const mirror = {
+        ...params,
+        repoRoot: undefined,
+        repoUrl: pathToFileURL(remote).href,
+        projectId: "custom",
+        branchName: remoteBranch,
+      };
+      request("worktree.provision", mirror);
+      const { result: feature } = await read();
+      commit(feature.worktreePath, "custom");
+      request("worktree.publish_branch", { ...mirror, ...feature, remoteBranch });
+      const published = await read();
+      assert.equal(published.result?.pushed, true, JSON.stringify(published));
+      assert.equal(published.result.remoteBranch, remoteBranch);
+      assert.equal(
+        git(remote, "rev-parse", "refs/heads/" + remoteBranch),
+        git(feature.worktreePath, "rev-parse", "HEAD"),
+      );
+      assert.equal(git(remote, "rev-parse", "main"), feature.headSha);
+      request("worktree.cleanup", { ...mirror, ...feature, repoRoot: "" });
+      assert.ok((await read()).result.cleaned);
+    });
     await messages.return?.();
     const reconnect = once(server, "connection");
     ws.terminate();
@@ -385,6 +414,48 @@ test(
   },
 );
 
+for (const source of ["local", "bare mirror"]) {
+  test(
+    `Seatbelt permits git add and commit in a linked ${source} worktree`,
+    { skip: backend !== "seatbelt" },
+    async (t) => {
+      const { trees, remote, params } = fixture(t);
+      const work = await trees.provision(
+        source === "local"
+          ? params
+          : {
+              ...params,
+              repoRoot: undefined,
+              repoUrl: pathToFileURL(remote).href,
+              projectId: "sandbox",
+            },
+      );
+      const cwd = work.worktreePath;
+      const extra = temp(t);
+      let logs = "";
+      const code = await runGuarded(
+        resolveDriverCommand("codex", "", [
+          "echo updated > test.txt",
+          "git add test.txt",
+          "git -c user.name=Test -c user.email=test@example.invalid commit --no-gpg-sign -m sandbox",
+          'echo ok > "$EXTRA"',
+        ].join(" && ")),
+        cwd,
+        { EXTRA: join(extra, "probe") },
+        createDefaultSandboxPolicy(cwd, { allowedWriteRoots: [cwd, "/tmp", "/private/tmp", extra] }),
+        new AbortController().signal,
+        (_, chunk) => {
+          logs += chunk;
+        },
+      );
+      assert.equal(code, 0, logs);
+      assert.equal(git(cwd, "rev-parse", "HEAD^"), work.headSha);
+      assert.equal(git(cwd, "show", "HEAD:test.txt"), "updated");
+      assert.equal(readFileSync(join(extra, "probe"), "utf8").trim(), "ok");
+      await trees.cleanup({ ...work, repoRoot: params.repoRoot });
+    },
+  );
+}
 test(
   "Seatbelt denies a protected read even when the path is supplied through the environment",
   { skip: backend !== "seatbelt" },

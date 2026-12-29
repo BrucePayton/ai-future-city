@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, mkdtempSync, writeFileSync, rmSync, lstatSync } from "node:fs";
+import { existsSync, realpathSync, mkdtempSync, writeFileSync, readFileSync, rmSync, lstatSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { resolve, join, dirname, basename, relative, isAbsolute, sep } from "node:path";
 import { spawn, execFileSync } from "node:child_process";
@@ -57,8 +57,32 @@ export function checkCommand(command: string, root: string, policy?: SandboxPoli
     }
   }
 }
+function linkedGitRoots(root: string): string[] {
+  const marker = join(root, ".git");
+  if (!lstatSync(marker, { throwIfNoEntry: false })?.isFile()) return [];
+  const match = /^gitdir: (.+)$/.exec(readFileSync(marker, "utf8").trimEnd());
+  if (!match) return [];
+  const gitDir = realpathSync(resolve(root, match[1]));
+  const commonFile = join(gitDir, "commondir");
+  if (!lstatSync(commonFile, { throwIfNoEntry: false })?.isFile()) return [];
+  const common = realpathSync(resolve(gitDir, readFileSync(commonFile, "utf8").trimEnd()));
+  // A writable .git marker alone must not grant access to arbitrary host directories.
+  const backlink = readFileSync(join(gitDir, "gitdir"), "utf8").trimEnd();
+  if (
+    dirname(gitDir) !== join(common, "worktrees") ||
+    realpathSync(resolve(gitDir, backlink)) !== marker
+  )
+    throw new Blocked("Invalid linked worktree");
+  return [gitDir, common];
+}
+
 function profile(root: string, policy?: SandboxPolicy) {
   const sub = (p: string) => "(subpath " + JSON.stringify(p) + ")";
+  const cwd = realpathSync(root);
+  const writable = new Set([cwd, "/tmp", realpathSync("/tmp"), ...linkedGitRoots(cwd)]);
+  for (const path of policy?.allowedWriteRoots ?? []) {
+    writable.add(canonical(resolve(cwd, expand(path))));
+  }
   const denied = [...DEFAULT_DENIED_READ_PATHS, ...(policy?.deniedReadPaths ?? [])].map((p) =>
     sub(resolve(expand(p))),
   );
@@ -66,7 +90,8 @@ function profile(root: string, policy?: SandboxPolicy) {
     "(version 1)",
     "(allow default)",
     "(deny file-write*)",
-    "(allow file-write* " + sub(realpathSync(root)) + " " + sub(realpathSync("/tmp")) + ")",
+    '(allow file-write* (literal "/dev/null"))',
+    ...Array.from(writable, (path) => "(allow file-write* " + sub(path) + ")"),
     "(deny file-read* " + denied.join(" ") + ")",
   ].join("\n");
 }

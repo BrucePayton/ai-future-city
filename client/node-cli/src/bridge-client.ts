@@ -66,12 +66,7 @@ export function bridgeUrl(server: string) {
 export function startBridge(o: Options, caps: NodeCapabilities) {
   const url = bridgeUrl(o.server);
   inWindow(o.window);
-  const trees = new Worktrees(
-    o.home,
-    o.repos,
-    o.tenantId ?? o.nodeId,
-    process.env.AIFC_PUBLISH_BRANCH_PREFIX,
-  );
+  const trees = new Worktrees(o.home, o.repos, o.tenantId ?? o.nodeId);
   let active: { id: string; controller: AbortController } | undefined;
   let preemptCount = 0,
     delay = 1000,

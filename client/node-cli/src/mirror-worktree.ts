@@ -36,7 +36,7 @@ function ref(name: string) {
     !name ||
     /^[-+@]/.test(name) ||
     name.startsWith("refs/") ||
-    /[\s:~^?*\[\\]/.test(name) ||
+    /[\s\p{Cc}:~^?*\[\\]/u.test(name) ||
     name.includes("..")
   )
     throw Error("Invalid branch");
@@ -52,7 +52,6 @@ export class Worktrees {
     private home: string,
     roots: string[],
     private tenant: string,
-    private prefix = "aifc/",
   ) {
     this.roots = roots.map((r) => realpathSync(r));
   }
@@ -140,9 +139,8 @@ export class Worktrees {
       throw Error("Gate has not passed on current commit");
     const remoteBranch = ref(p.remoteBranch);
     if (
-      !this.prefix ||
-      !remoteBranch.startsWith(this.prefix) ||
-      [lease.base, p.baseRef, "main", "master"].includes(remoteBranch) ||
+      /^(main|master|HEAD)$/i.test(remoteBranch) ||
+      [lease.base, p.baseRef].includes(remoteBranch) ||
       (p.projectId !== undefined && p.projectId !== lease.projectId) ||
       (p.repoUrl !== undefined && p.repoUrl !== lease.repoUrl) ||
       (p.repoRoot && !lease.repoUrl && realpathSync(p.repoRoot) !== lease.root) ||
