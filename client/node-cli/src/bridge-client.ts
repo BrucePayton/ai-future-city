@@ -17,7 +17,14 @@ import {
 } from "@aifc/protocol";
 import { Worktrees } from "./mirror-worktree.js";
 import { detectInstalledAgents, resolveDriverCommand } from "./drivers/index.js";
-import { backend, Blocked, runGuarded } from "./sandbox.js";
+import { DailyUsage, TokenBudgetTracker, ResourceExceeded } from "./resource-guard.js";
+import {
+  selectedBackend,
+  detectAvailableSandboxBackends,
+  OutboundBlockedError,
+  Blocked,
+  runGuarded,
+} from "./sandbox.js";
 import { mountAssets } from "./asset-mounter.js";
 import { sample, hidSeconds, inWindow } from "./idle-sensor.js";
 
@@ -38,7 +45,7 @@ export async function capabilities(): Promise<NodeCapabilities> {
     detectedAgents,
     os: process.platform,
     arch: process.arch,
-    sandboxBackends: [backend],
+    sandboxBackends: detectAvailableSandboxBackends(),
     supportsWorktree: true,
     supportsEphemeralMirror: true,
     maxConcurrentSlots: 1,
@@ -66,6 +73,7 @@ export function bridgeUrl(server: string) {
 export function startBridge(o: Options, caps: NodeCapabilities) {
   const url = bridgeUrl(o.server);
   inWindow(o.window);
+  const daily = new DailyUsage();
   const trees = new Worktrees(o.home, o.repos, o.tenantId ?? o.nodeId);
   let active: { id: string; controller: AbortController } | undefined;
   let preemptCount = 0,
@@ -111,6 +119,9 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
         join(o.home, "node-credentials.json"),
       ],
     };
+    const backend = selectedBackend(sandboxPolicy);
+    const tracker = new TokenBudgetTracker(sandboxPolicy.resourceLimits, daily);
+    let wipAppliedArtifactId: string | undefined;
     const ids = { dispatchId, runId, taskId };
     const { signal } = controller;
     let seq = 0,
@@ -135,6 +146,11 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
         : undefined;
     let result: NodeEventFrame;
     try {
+      if (p.resumeWipPatch?.patch?.trim()) {
+        await trees.applyWipPatch(worktreePath, p.resumeWipPatch);
+        wipAppliedArtifactId = p.resumeWipPatch.artifactId;
+        log("stdout", "[aifc] Resumed WIP patch " + wipAppliedArtifactId + " applied\n");
+      }
       const mounted = mountAssets(
         worktreePath,
         p.mountedAssets,
@@ -178,6 +194,7 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
             sandboxPolicy,
             signal,
             log,
+            tracker,
           );
         exitCode = await run(p.command);
         if (exitCode !== 0) throw Error("Agent exited with code " + exitCode);
@@ -194,6 +211,8 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
         data: {
           ...ids,
           ...receipt,
+          tokensUsed: tracker.tokensUsed,
+          wipAppliedArtifactId,
           gateCommand,
           exitCode,
           gatePassed: exitCode === 0,
@@ -204,9 +223,21 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
     } catch (e) {
       const reason =
         signal.reason ??
-        (e instanceof Blocked ? "sandbox_blocked" : exitCode ? "process_exited" : "internal_error");
+        (e instanceof ResourceExceeded
+          ? e.reason
+          : e instanceof OutboundBlockedError
+            ? "network_blocked"
+            : e instanceof Blocked
+              ? "sandbox_blocked"
+              : exitCode
+                ? "process_exited"
+                : "internal_error");
       if (reason === "preempted") {
         preemptCount++;
+        const wip = await trees.captureWipPatch(worktreePath).catch((err) => {
+          console.error("WIP capture failed", String(err));
+          return undefined;
+        });
         try {
           const { root, branchName } = trees.lease(worktreePath);
           await trees.cleanup({ repoRoot: root, branchName, worktreePath, force: true });
@@ -220,6 +251,8 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
             ...ids,
             nodeId: o.nodeId,
             reason: "user_activity_detected",
+            ...wip,
+            wipPatch: wip?.wipPatch || undefined,
             hidIdleSec: idle ?? 0,
             ts: Date.now(),
           },
