@@ -89,7 +89,12 @@ export function startBridge(o: Options, caps: NodeCapabilities) {
     else if (frame.type === "event" && frame.event !== "dispatch.log" && !stopped) pending.push(frame);
   }
   function status() {
-    const telemetry = sample(o.threshold, o.window, preemptCount);
+    const telemetry = sample(
+      o.threshold,
+      o.window,
+      preemptCount,
+      (o.readIdle ?? hidSeconds)(),
+    );
     const availability: NodeAvailability = active
       ? "slot_full"
       : !telemetry.inAllowedWindow
