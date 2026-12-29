@@ -82,8 +82,8 @@ import type { ISessionStore } from "../sessions/session-store.js";
 import { DEFAULT_TENANT_ID } from "../tenant-context.js";
 import {
   analyzeTask,
-  evaluateChat,
-  executeToolTest,
+  evaluateChatWithKnowledgeService,
+  testAsset,
   generateTaskChain,
   getAssistantTools,
   injectToolHints,
@@ -511,21 +511,22 @@ export function createHttpServer(deps: {
     // B1: POST /api/assistants/:id/training/chat/evaluate
     const chatEvalMatch = pathname.match(ASSISTANT_TRAINING_CHAT_EVAL_RE);
     if (chatEvalMatch && req.method === "POST") {
-      void handleChatEvaluate(req, res, chatEvalMatch[1], deps);
+      void handleChatEvaluate(req, res, chatEvalMatch[1], deps, deps.knowledgeServiceUrl);
       return;
     }
 
     // B4: POST /api/assistants/:id/training/exec/test
     const execTestMatch = pathname.match(ASSISTANT_TRAINING_EXEC_TEST_RE);
     if (execTestMatch && req.method === "POST") {
-      void handleExecTest(req, res, execTestMatch[1], deps);
+      void handleExecTest(req, res, execTestMatch[1], deps, assetsStore, authCtx.tenantId)
+        .catch(() => writeError(res, 500, "Tool validation failed", "TOOL_VALIDATION_FAILED"));
       return;
     }
 
     // B5: POST /api/assistants/:id/training/exec/inject
     const execInjectMatch = pathname.match(ASSISTANT_TRAINING_EXEC_INJECT_RE);
     if (execInjectMatch && req.method === "POST") {
-      void handleExecInject(req, res, execInjectMatch[1], deps);
+      void handleExecInject(req, res, execInjectMatch[1], deps, authCtx.tenantId);
       return;
     }
 
@@ -2230,6 +2231,22 @@ export function createHttpServer(deps: {
     // AIFutureCity Multi-Agent Orchestration Runtime API
     // ========================================
     if (pathname.startsWith("/api/orchestration")) {
+      if (req.method === "GET" && pathname === "/api/orchestration/queue") {
+        const status = query.get("status") ?? "all";
+        const limit = query.get("limit") ?? "50";
+        const offset = query.get("offset") ?? "0";
+        if (!["all", "ready", "dispatched", "needs_you", "settled", "failed"].includes(status)
+          || !/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 200
+          || !/^\d+$/.test(offset) || !Number.isSafeInteger(Number(offset))) {
+          writeError(res, 400, "Invalid queue status, limit or offset", "INVALID_QUERY");
+          return;
+        }
+        void respondJson(res, 200, async () =>
+          orchestrationEngine.listQueue(authCtx.tenantId, status, Number(limit), Number(offset)),
+        );
+        return;
+      }
+
       if (req.method === "GET" && pathname === "/api/orchestration/runs") {
         const workspaceId = query.get("workspaceId") ?? undefined;
         void respondJson(res, 200, async () =>
@@ -3359,6 +3376,7 @@ async function handleChatEvaluate(
   res: http.ServerResponse,
   assistantId: string,
   deps: AssistantConfigDeps,
+  knowledgeUrl?: string,
 ): Promise<void> {
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
@@ -3374,6 +3392,10 @@ async function handleChatEvaluate(
     body = JSON.parse(raw) as typeof body;
   } catch {
     writeError(res, 400, "Invalid JSON body", "INVALID_BODY");
+    return;
+  }
+  if (!body || (body.messages !== undefined && !Array.isArray(body.messages))) {
+    writeError(res, 400, "Expected messages array", "INVALID_BODY");
     return;
   }
   let messages = body.messages ?? [];
@@ -3442,7 +3464,7 @@ async function handleChatEvaluate(
     );
     return;
   }
-  const result = evaluateChat(assistant.id, evalConfig, { messages });
+  const result = await evaluateChatWithKnowledgeService(assistant.id, evalConfig, { messages }, knowledgeUrl);
   await deps.trainingProgress.update(assistant.id, {
     chat: { score: result.score, lastEvaluatedAt: new Date().toISOString() },
   });
@@ -3455,13 +3477,15 @@ async function handleExecTest(
   res: http.ServerResponse,
   assistantId: string,
   deps: AssistantConfigDeps,
+  assetsStore: IAssetsStore,
+  tenantId: string,
 ): Promise<void> {
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
     writeError(res, 404, "Assistant not found", "ASSISTANT_NOT_FOUND");
     return;
   }
-  let body: { toolId?: string };
+  let body: { toolId?: string; input?: unknown; schema?: unknown };
   try {
     const raw = await readRequestBody(req);
     body = JSON.parse(raw) as typeof body;
@@ -3491,7 +3515,7 @@ async function handleExecTest(
     return;
   }
   const tools = getAssistantTools(assistant.id, deps.assistantConfig);
-  const result = await executeToolTest(toolId, tools);
+  const result = await testAsset(assetsStore, tenantId, assistant.id, tools, { ...body, toolId });
   const progress = await deps.trainingProgress.getOrDefault(assistant.id);
   const toolResults = [
     ...(progress.exec.toolResults ?? []),
@@ -3518,6 +3542,7 @@ async function handleExecInject(
   res: http.ServerResponse,
   assistantId: string,
   deps: AssistantConfigDeps,
+  tenantId: string,
 ): Promise<void> {
   const assistant = await resolveAssistantById(deps, assistantId);
   if (!assistant) {
@@ -3540,7 +3565,7 @@ async function handleExecInject(
     toolId: body.toolId,
     schema: body.schema,
     examples: body.examples,
-  });
+  }, tenantId);
   res.writeHead(200, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ ok: true }));
 }

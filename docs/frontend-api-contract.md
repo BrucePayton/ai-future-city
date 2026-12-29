@@ -185,6 +185,12 @@ const detail = oc.platformConnected && oc.platformUrl
 | `GET /api/assistants/:id/training/sessions/:sessionId` | 获取训练会话详情（B11） |
 | `GET /api/assistants/:id/training/experience-cases` | P2 新增：从实战防坑经验库（优先返修收敛案例）自动生成训练场可一键加载演练的真实工程评测题 |
 
+训练场返回字段补充
+
+- `exec/test` 接收 `{ toolId, input?, schema? }`，按资产 ID 查找。优先使用同租户助手通过 `exec/inject` 注入的 JSON Schema，其次使用请求中的内联 Schema，缺省只检查对象类型。暂不接受正则或引用。返回 `passed, error, durationMs, report` 等字段，`report` 含模拟模式 `dry-run`、资产版本、校验项与 Schema 来源，不启动进程或请求资产端点。
+- `chat/evaluate` 返回 `score, passed, breakdown, suggestions, source`。每维满分 25，前三维为 `completeness, gateEvidence, constraintAdherence`。第四维在 `knowledge-service` 为 `reworkEfficiency`，在 `local` 为 `actionability`。
+- `task/analyze` 预览内置生命周期计划，不创建编排批次。`subtasks[]` 包含 `id, description, dependsOn, gateCommand`。
+
 ---
 
 ### GET /api/overview
@@ -486,6 +492,22 @@ const query = urlObj.searchParams;
 ---
 
 ## P1 锁定契约：全生命周期无人化流水线闭环（自动拆单 + Auto-QA 返修 + 自动合并）
+
+### 统一调度队列 `GET /api/orchestration/queue`
+
+沿用网关鉴权，租户取自认证上下文，查询参数不能覆盖。数据来自当前编排引擎，包含已完成和失败任务，不读取旧队列表。
+
+| 参数 | 取值 | 默认值 |
+| --- | --- | --- |
+| `status` | `all`、`ready`、`dispatched`、`needs_you`、`settled`、`failed` | `all` |
+| `limit` | 1 至 200 的整数 | 50 |
+| `offset` | 非负整数 | 0 |
+
+参数非法返回 HTTP 400（`INVALID_QUERY`）。成功返回 `{ ok: true, items, stats, availableIdleNodes }`。
+
+- `items` 先按状态筛选，再按 `updatedAt`（毫秒时间戳）降序、`taskId` 升序分页。每项包含 `runId, runTitle, taskId, title, status, priority, reworkCount, maxReworkAttempts, autoMerge, dependsOn, activeDispatchId, nodeId, updatedAt`。依赖以任务 ID 数组表示，未派发时派发 ID 和节点 ID 为 `null`。
+- `stats: { ready, dispatched, needsYou, settled, failed, total }` 按租户全量统计，不受筛选和分页影响。等待前置任务的 `pending` 只计入 `total`，在 `all` 中可见。
+- `availableIdleNodes` 为当前租户在线、有空余槽位且调度状态为 `idle_ready` 的节点数，具体任务仍须匹配仓库与执行能力。
 
 ### 1. 自动拆单接口：`POST /api/orchestration/runs/:runId/plan`
 

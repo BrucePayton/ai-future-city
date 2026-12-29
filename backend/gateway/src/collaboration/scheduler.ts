@@ -65,7 +65,7 @@ export function repoRootMatchesNode(
   });
 }
 
-function resolveEffectiveAvailability(node: NodeSummary): NodeAvailability {
+export function resolveEffectiveAvailability(node: NodeSummary): NodeAvailability {
   if (node.connected === false || node.status === "offline") {
     return "offline";
   }

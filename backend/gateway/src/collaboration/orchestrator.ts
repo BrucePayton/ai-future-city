@@ -58,6 +58,7 @@ import {
 } from "../services/realtime-events.js";
 import { DEFAULT_TENANT_ID } from "../tenant-context.js";
 import {
+  resolveEffectiveAvailability,
   IdleAwareScheduler,
   pickBestNode,
   type SchedulableReadyTaskItem,
@@ -112,6 +113,7 @@ export function buildWorkspacePlan(input: WorkspaceDispatchInput) {
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_REWORK_ATTEMPTS = 2;
+const DEFAULT_LIFECYCLE_GATE = "pnpm typecheck && pnpm build";
 
 function slugify(value: string): string {
   const ascii = value
@@ -151,6 +153,101 @@ function formatHistoricalExperiencePromptBlock(
   });
   lines.push("--- END HISTORICAL EXPERIENCE ---");
   return lines.join("\n");
+}
+
+export function buildLifecycleTasks(
+  goal: string,
+  sharedFields: Pick<
+    OrchestrationTask,
+    | "runId"
+    | "priority"
+    | "autoMerge"
+    | "autoSchedule"
+    | "reworkCount"
+    | "maxReworkAttempts"
+    | "requeueCount"
+    | "mountedAssetIds"
+    | "disableExperienceInjection"
+  >,
+  repoRoot = "ai-future-city",
+  baseRef = "main",
+  defaultGateCommand = DEFAULT_LIFECYCLE_GATE,
+  now = Date.now(),
+): OrchestrationTask[] {
+  const { runId } = sharedFields;
+  const shortRun = runId.replace(/^run[-_]?/, "").slice(0, 8) || "plan";
+  const t1Id = `task-${shortRun}-plan-1`;
+  const t2Id = `task-${shortRun}-plan-2`;
+  const t3Id = `task-${shortRun}-plan-3`;
+
+  return [
+    {
+      ...sharedFields,
+      taskId: t1Id,
+      title: "Contract & Architecture Alignment",
+      dependsOn: [],
+      preferredDialect: "gemini",
+      worktreeMode: "new-child",
+      status: "ready",
+      spec: {
+        target: `Inspect ${repoRoot} (${baseRef}) and define safe file boundaries & typed contracts for: ${goal}`,
+        constraints: [
+          "Isolate work inside assigned worktree",
+          "Maintain backward compatibility across public interfaces",
+        ],
+        editablePaths: ["packages/**", "docs/**", "src/**"],
+        requiredEvidence: [defaultGateCommand],
+        deliverable: "Aligned schema & file-boundary plan",
+        gateCommand: defaultGateCommand,
+      },
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      ...sharedFields,
+      taskId: t2Id,
+      title: "Isolated Worktree Implementation",
+      dependsOn: [t1Id],
+      preferredDialect: "claude-code",
+      worktreeMode: "new-child",
+      status: "pending",
+      spec: {
+        target: `Implement core logic in ${repoRoot} for: ${goal}`,
+        constraints: [
+          "Zero mutation in primary working tree",
+          "Pass verification gate before settling",
+        ],
+        editablePaths: ["**"],
+        requiredEvidence: [defaultGateCommand, "git diff --check"],
+        deliverable: `Production implementation for: ${goal}`,
+        gateCommand: defaultGateCommand,
+      },
+      createdAt: now + 1,
+      updatedAt: now + 1,
+    },
+    {
+      ...sharedFields,
+      taskId: t3Id,
+      title: "Automated Quality Gate & Delivery Verification",
+      dependsOn: [t2Id],
+      preferredDialect: "codex",
+      worktreeMode: "new-child",
+      status: "pending",
+      spec: {
+        target: `Write regression tests and run full verification gate for: ${goal}`,
+        constraints: [
+          "AIFC_BACKGROUND_LAUNCH=1 non-focus-stealing verification",
+          "Never mark failed gate settled",
+        ],
+        editablePaths: ["**/__tests__/**", "**/*.test.*"],
+        requiredEvidence: [defaultGateCommand, "git diff --check"],
+        deliverable: "Verified commit receipt ready for base branch merge",
+        gateCommand: defaultGateCommand,
+      },
+      createdAt: now + 2,
+      updatedAt: now + 2,
+    },
+  ];
 }
 
 export class OrchestrationRuntimeEngine {
@@ -373,6 +470,34 @@ export class OrchestrationRuntimeEngine {
     for (const item of state.needsYou) {
       this.needsYou.set(item.itemId, item);
     }
+  }
+
+  listQueue(tenantId: string, status: string, limit: number, offset: number) {
+    const stats = { ready: 0, dispatched: 0, needsYou: 0, settled: 0, failed: 0, total: 0 };
+    const items = [];
+    for (const task of this.tasks.values()) {
+      const run = this.runs.get(task.runId);
+      if (!run || (run.tenantId ?? DEFAULT_TENANT_ID) !== tenantId) continue;
+      stats.total++;
+      if (task.status !== "pending") {
+        stats[task.status === "needs_you" ? "needsYou" : task.status]++;
+      }
+      if (status !== "all" && status !== task.status) continue;
+      const dispatch = task.activeDispatchId ? this.dispatches.get(task.activeDispatchId) : undefined;
+      items.push({
+        runId: task.runId, runTitle: run.title, taskId: task.taskId, title: task.title,
+        status: task.status, priority: task.priority ?? "normal",
+        reworkCount: task.reworkCount ?? 0,
+        maxReworkAttempts: task.maxReworkAttempts ?? run.maxReworkAttempts ?? DEFAULT_MAX_REWORK_ATTEMPTS,
+        autoMerge: task.autoMerge ?? run.autoMerge ?? false,
+        dependsOn: task.dependsOn, activeDispatchId: task.activeDispatchId ?? null,
+        nodeId: dispatch?.nodeId ?? null, updatedAt: task.updatedAt,
+      });
+    }
+    items.sort((a, b) => b.updatedAt - a.updatedAt || a.taskId.localeCompare(b.taskId));
+    const availableIdleNodes = this.nodeBridge?.listOnlineNodes({ tenantId })
+      .filter(node => resolveEffectiveAvailability(node) === "idle_ready").length ?? 0;
+    return { ok: true, items: items.slice(offset, offset + limit), stats, availableIdleNodes };
   }
 
   listRuns(workspaceId?: string): PersistedRunSnapshot[] {
@@ -684,8 +809,7 @@ export class OrchestrationRuntimeEngine {
       input.disableExperienceInjection ?? run?.disableExperienceInjection;
     const defaultGateCommand =
       (typeof input.defaultGateCommand === "string" &&
-        input.defaultGateCommand.trim()) ||
-      "pnpm typecheck && pnpm build";
+        input.defaultGateCommand.trim()) || DEFAULT_LIFECYCLE_GATE;
     const priority: DispatchPriority =
       input.priority ?? (autoSchedule ? "idle" : "normal");
 
@@ -765,11 +889,6 @@ export class OrchestrationRuntimeEngine {
     }
 
     if (!plannedTasks) {
-      const shortRun = runId.replace(/^run[-_]?/, "").slice(0, 8) || "plan";
-      const t1Id = `task-${shortRun}-plan-1`;
-      const t2Id = `task-${shortRun}-plan-2`;
-      const t3Id = `task-${shortRun}-plan-3`;
-
       const sharedFields = {
         runId,
         reworkCount: 0,
@@ -784,74 +903,7 @@ export class OrchestrationRuntimeEngine {
           : {}),
       };
 
-      plannedTasks = [
-        {
-          ...sharedFields,
-          taskId: t1Id,
-          title: "Contract & Architecture Alignment",
-          dependsOn: [],
-          preferredDialect: "gemini",
-          worktreeMode: "new-child",
-          status: "ready",
-          spec: {
-            target: `Inspect ${repoRoot} (${baseRef}) and define safe file boundaries & typed contracts for: ${goal}`,
-            constraints: [
-              "Isolate work inside assigned worktree",
-              "Maintain backward compatibility across public interfaces",
-            ],
-            editablePaths: ["packages/**", "docs/**", "src/**"],
-            requiredEvidence: [defaultGateCommand],
-            deliverable: "Aligned schema & file-boundary plan",
-            gateCommand: defaultGateCommand,
-          },
-          createdAt: now,
-          updatedAt: now,
-        },
-        {
-          ...sharedFields,
-          taskId: t2Id,
-          title: "Isolated Worktree Implementation",
-          dependsOn: [t1Id],
-          preferredDialect: "claude-code",
-          worktreeMode: "new-child",
-          status: "pending",
-          spec: {
-            target: `Implement core logic in ${repoRoot} for: ${goal}`,
-            constraints: [
-              "Zero mutation in primary working tree",
-              "Pass verification gate before settling",
-            ],
-            editablePaths: ["**"],
-            requiredEvidence: [defaultGateCommand, "git diff --check"],
-            deliverable: `Production implementation for: ${goal}`,
-            gateCommand: defaultGateCommand,
-          },
-          createdAt: now + 1,
-          updatedAt: now + 1,
-        },
-        {
-          ...sharedFields,
-          taskId: t3Id,
-          title: "Automated Quality Gate & Delivery Verification",
-          dependsOn: [t2Id],
-          preferredDialect: "codex",
-          worktreeMode: "new-child",
-          status: "pending",
-          spec: {
-            target: `Write regression tests and run full verification gate for: ${goal}`,
-            constraints: [
-              "AIFC_BACKGROUND_LAUNCH=1 non-focus-stealing verification",
-              "Never mark failed gate settled",
-            ],
-            editablePaths: ["**/__tests__/**", "**/*.test.*"],
-            requiredEvidence: [defaultGateCommand, "git diff --check"],
-            deliverable: "Verified commit receipt ready for base branch merge",
-            gateCommand: defaultGateCommand,
-          },
-          createdAt: now + 2,
-          updatedAt: now + 2,
-        },
-      ];
+      plannedTasks = buildLifecycleTasks(goal, sharedFields, repoRoot, baseRef, defaultGateCommand, now);
     }
 
     for (const task of plannedTasks) {

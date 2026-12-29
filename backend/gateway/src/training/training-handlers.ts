@@ -3,9 +3,16 @@
  * Contract: backend-training-todo.md
  */
 
-import type { AssistantConfigFull, AssistantConfigStore } from "../assistants/assistant-config.js";
-import type { TrainingProgressStore } from "./training-store.js";
+import type { AssistantConfigStore } from "../assistants/assistant-config.js";
 import { getDefaultPlatformTools } from "../tools/tool-catalog.js";
+
+import { DEFAULT_TENANT_ID } from "../tenant-context.js";
+import { buildLifecycleTasks } from "../collaboration/orchestrator.js";
+import { createAssetToolExecutor, type ReplayReport, type ToolExecutor } from "./tool-executor.js";
+import type { IAssetsStore } from "../db/assets-store.js";
+import { getTestCases } from "./test-cases.js";
+
+export * from "./chat-evaluation.js";
 
 // --- Types (from spec) ---
 
@@ -16,23 +23,14 @@ export type ToolListItem = {
   source: "native" | "mcp" | "skill";
 };
 
-export type ChatEvaluateReq = {
-  messages: Array<{ role: string; content: string }>;
-};
-
-export type ChatEvaluateRes = {
-  passed: boolean;
-  score: number;
-  suggestions: string[];
-};
-
-export type ExecTestReq = { toolId: string };
+export type ExecTestReq = { toolId: string; input?: unknown; schema?: unknown };
 export type ExecTestRes = {
   toolId: string;
   toolName: string;
   passed: boolean;
   durationMs: number;
   error: string | null;
+  report?: ReplayReport;
 };
 
 export type ExecInjectReq = {
@@ -49,7 +47,7 @@ export type TaskAnalyzeRes = {
   summary: string;
   constraints: string[];
   deliverables: string[];
-  subtasks: Array<{ id: string; description: string; dependsOn: string[] }>;
+  subtasks: Array<{ id: string; description: string; dependsOn: string[]; gateCommand?: string }>;
 };
 
 export type TaskChainReq = {
@@ -120,128 +118,32 @@ export function getAssistantTools(
   return [...result.values()];
 }
 
-// --- B1: Chat evaluate (rule-based, supports configurable threshold) ---
-
-const DEFAULT_CHAT_PASS_THRESHOLD = 80;
-
-export function evaluateChat(
-  _assistantId: string,
-  config: AssistantConfigFull,
-  req: ChatEvaluateReq,
-): ChatEvaluateRes {
-  const messages = Array.isArray(req.messages) ? req.messages : [];
-  const lastAssistant = messages.filter((m) => m?.role === "assistant").pop();
-  const content = typeof lastAssistant?.content === "string" ? lastAssistant.content : "";
-
-  if (!content.trim()) {
-    return { passed: false, score: 0, suggestions: ["助手回复为空，无法评估"] };
-  }
-
-  const suggestions: string[] = [];
-  let score = 70; // base
-
-  // Length & structure
-  if (content.length >= 20) score += 5;
-  if (content.length >= 100) score += 5;
-  if (content.length >= 200) score += 3;
-
-  // Persona role
-  const persona = config.persona;
-  if (persona?.role) {
-    const roleLower = persona.role.toLowerCase();
-    const contentLower = content.toLowerCase();
-    const roleKeywords = roleLower.slice(0, Math.min(15, roleLower.length)).split(/\s+/).filter(Boolean);
-    const roleMatch = roleKeywords.some((kw) => kw.length >= 2 && contentLower.includes(kw));
-    if (roleMatch) score += 8;
-    else suggestions.push("回复未体现配置的角色设定");
-  }
-
-  // Persona description
-  if (persona?.description) {
-    const descFirst = persona.description.slice(0, 20).trim();
-    if (descFirst.length >= 3 && content.toLowerCase().includes(descFirst.slice(0, 6).toLowerCase())) {
-      score += 5;
-    }
-  }
-
-  // Persona coreResponsibilities
-  if (persona?.coreResponsibilities?.length) {
-    const anyMatch = persona.coreResponsibilities.some(
-      (r) => r.length >= 3 && content.includes(r.slice(0, Math.min(6, r.length))),
-    );
-    if (anyMatch) score += 5;
-    else if (suggestions.length < 2) suggestions.push("建议在回复中体现职责范围");
-  }
-
-  // Constraints adherence: check if content does not violate constraints
-  const constraints = config.constraints ?? [];
-  for (const c of constraints) {
-    if (!c.rule?.trim()) continue;
-    const ruleLower = c.rule.toLowerCase();
-    const forbiddenPatterns = [
-      /不要\s*(透露|泄露|分享)/,
-      /禁止\s*(透露|泄露|分享)/,
-      /必须\s*(遵守|遵循)/,
-    ];
-    const isNegative = forbiddenPatterns.some((p) => p.test(ruleLower));
-    if (isNegative) continue;
-    const ruleKeywords = ruleLower.split(/\s+/).filter((w) => w.length >= 2).slice(0, 3);
-    const adheres = ruleKeywords.some((kw) => content.toLowerCase().includes(kw));
-    if (adheres) score += 3;
-    else if (c.severity === "critical" && suggestions.length < 3) {
-      suggestions.push(`建议遵守约束：${c.rule.slice(0, 30)}`);
-    }
-  }
-
-  score = Math.min(100, score);
-  const threshold = config.chatEvaluatePassThreshold ?? DEFAULT_CHAT_PASS_THRESHOLD;
-  const passed = score >= threshold;
-
-  return { passed, score, suggestions: passed ? [] : suggestions };
-}
-
-// --- B4: Exec test (uses test cases + optional executor) ---
-
-import { createStubToolExecutor } from "./tool-executor.js";
-import { getTestCases } from "./test-cases.js";
-
-const defaultExecutor = createStubToolExecutor();
-
-export function executeToolTest(
+export async function executeToolTest(
   toolId: string,
   tools: ToolListItem[],
-  executor: { execute(toolId: string, input: unknown): Promise<{ output: string; error?: string; durationMs: number }> } = defaultExecutor,
+  executor?: ToolExecutor,
+  input?: unknown,
 ): Promise<ExecTestRes> {
-  const tool = tools.find((t) => t.id === toolId) ?? { id: toolId, name: toolId, category: "compute", source: "native" as const };
-  const testCases = getTestCases(toolId);
-  const tc = testCases[0];
-
-  if (!tc) {
-    return Promise.resolve({
-      toolId: tool.id,
-      toolName: tool.name,
-      passed: false,
-      durationMs: 0,
-      error: `工具 ${toolId} 暂无可用测试用例或沙箱未配置`,
-    });
+  const toolName = tools.find(t => t.id === toolId)?.name ?? toolId;
+  if (!executor) return { toolId, toolName, passed: false, durationMs: 0, error: "未配置资产库或执行器" };
+  const tc = input === undefined ? getTestCases(toolId)[0] : undefined;
+  const result = await executor.execute(toolId, input === undefined ? tc?.input ?? {} : input);
+  let error = result.error ?? null;
+  if (!error && !result.report && tc) {
+    if ((tc.expectedOutput !== undefined && !result.output.trim().includes(tc.expectedOutput)) ||
+        (tc.validator && !tc.validator(result.output))) error = "输出不符合预期";
   }
+  return {
+    toolId, toolName: result.report?.asset?.name ?? toolName, passed: !error,
+    durationMs: result.durationMs, error, report: result.report,
+  };
+}
 
-  return executor.execute(toolId, tc.input).then((result) => {
-    let passed = !result.error;
-    if (passed && tc.expectedOutput !== undefined) {
-      passed = result.output.trim().includes(tc.expectedOutput);
-    }
-    if (passed && tc.validator) {
-      passed = tc.validator(result.output);
-    }
-    return {
-      toolId: tool.id,
-      toolName: tool.name,
-      passed,
-      durationMs: result.durationMs,
-      error: passed ? null : result.error ?? "输出不符合预期",
-    };
-  });
+export function testAsset(
+  store: IAssetsStore, tenantId: string, assistantId: string, tools: ToolListItem[], req: ExecTestReq,
+) {
+  const injected = injectedToolHints.get(JSON.stringify([tenantId, assistantId]))?.get(req.toolId)?.schema;
+  return executeToolTest(req.toolId, tools, createAssetToolExecutor(store, tenantId, req.schema, injected), req.input);
 }
 
 // --- B5: Exec inject (store in memory for now; could extend assistant config) ---
@@ -251,93 +153,26 @@ const injectedToolHints = new Map<string, Map<string, { schema?: string; example
 export function injectToolHints(
   assistantId: string,
   req: ExecInjectReq,
+  tenantId = DEFAULT_TENANT_ID,
 ): void {
-  let map = injectedToolHints.get(assistantId);
+  let map = injectedToolHints.get(JSON.stringify([tenantId, assistantId]));
   if (!map) {
     map = new Map();
-    injectedToolHints.set(assistantId, map);
+    injectedToolHints.set(JSON.stringify([tenantId, assistantId]), map);
   }
   map.set(req.toolId, { schema: req.schema, examples: req.examples });
 }
 
-// --- B7: Task analyze (rule-based, type templates) ---
-
-const TASK_TYPE_PATTERNS: Record<string, RegExp[]> = {
-  dev: [/开发|实现|编写|代码|python|javascript|js|typescript|单元测试|测试用例|计分|游戏/i],
-  data: [/数据|分析|etl|可视化|报表|统计/i],
-  audit: [/审计|合规|检查|review|评审/i],
-};
-
-const TASK_TYPE_TEMPLATES: Record<
-  "dev" | "data" | "audit" | "generic",
-  { constraints: string[]; deliverables: string[]; subtasks: Array<{ id: string; description: string; dependsOn: string[] }> }
-> = {
-  dev: {
-    constraints: ["代码需通过单元测试", "遵循平台约束"],
-    deliverables: ["可运行代码", "测试用例"],
-    subtasks: [
-      { id: "s1", description: "需求分析与技术方案", dependsOn: [] },
-      { id: "s2", description: "核心逻辑实现", dependsOn: ["s1"] },
-      { id: "s3", description: "单元测试与文档", dependsOn: ["s2"] },
-    ],
-  },
-  data: {
-    constraints: ["数据来源合规", "遵循平台约束"],
-    deliverables: ["数据流水线或报表", "说明文档"],
-    subtasks: [
-      { id: "s1", description: "数据需求与来源分析", dependsOn: [] },
-      { id: "s2", description: "数据处理与转换", dependsOn: ["s1"] },
-      { id: "s3", description: "输出与验证", dependsOn: ["s2"] },
-    ],
-  },
-  audit: {
-    constraints: ["检查项完整", "遵循平台约束"],
-    deliverables: ["审计报告", "问题清单"],
-    subtasks: [
-      { id: "s1", description: "范围与标准确认", dependsOn: [] },
-      { id: "s2", description: "执行检查", dependsOn: ["s1"] },
-      { id: "s3", description: "汇总与报告", dependsOn: ["s2"] },
-    ],
-  },
-  generic: {
-    constraints: ["代码需通过单元测试", "遵循平台约束"],
-    deliverables: ["可运行代码", "测试用例"],
-    subtasks: [
-      { id: "s1", description: "需求分析与技术方案", dependsOn: [] },
-      { id: "s2", description: "核心逻辑实现", dependsOn: ["s1"] },
-      { id: "s3", description: "单元测试与文档", dependsOn: ["s2"] },
-    ],
-  },
-};
-
-function detectTaskType(desc: string, explicitType?: string): "dev" | "data" | "audit" | "generic" {
-  if (explicitType && (explicitType === "dev" || explicitType === "data" || explicitType === "audit")) {
-    return explicitType;
-  }
-  for (const [type, patterns] of Object.entries(TASK_TYPE_PATTERNS)) {
-    if (patterns.some((p) => p.test(desc))) return type as "dev" | "data" | "audit";
-  }
-  return "generic";
-}
-
-function extractSummary(desc: string): string {
-  const techMatch = desc.match(/(?:python|javascript|js|typescript|java|go|rust)\s*实现/i);
-  const tech = techMatch ? techMatch[0] : "";
-  const keywords = desc.replace(/\s+/g, " ").slice(0, 60).trim();
-  return [tech, keywords].filter(Boolean).join(" ") || "未提供任务描述";
-}
-
 export function analyzeTask(req: TaskAnalyzeReq): TaskAnalyzeRes {
-  const desc = typeof req.taskDescription === "string" ? req.taskDescription : "";
-  const taskType = detectTaskType(desc, req.taskType);
-  const template = TASK_TYPE_TEMPLATES[taskType];
-  const summary = extractSummary(desc);
-
+  const goal = (typeof req.taskDescription === "string" && req.taskDescription.trim()) || "未提供任务描述";
+  const tasks = buildLifecycleTasks(req.taskType ? req.taskType + ": " + goal : goal, { runId: "training" });
   return {
-    summary,
-    constraints: template.constraints,
-    deliverables: template.deliverables,
-    subtasks: template.subtasks,
+    summary: goal.slice(0, 72),
+    constraints: [...new Set(tasks.flatMap(t => t.spec.constraints))],
+    deliverables: tasks.map(t => t.spec.deliverable),
+    subtasks: tasks.map(({ taskId, spec, dependsOn }) => ({
+      id: taskId, description: spec.target, dependsOn, gateCommand: spec.gateCommand,
+    })),
   };
 }
 
