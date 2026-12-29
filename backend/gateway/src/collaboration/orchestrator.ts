@@ -2228,6 +2228,9 @@ export class OrchestrationRuntimeEngine {
 
         const isPolicyOrNonRetryable =
           data.reason === "sandbox_blocked" ||
+          data.reason === "network_blocked" ||
+          data.reason === "budget_exceeded" ||
+          data.reason === "memory_limit_exceeded" ||
           data.reason === "worktree_error" ||
           data.reason === "cancelled";
 
@@ -2272,7 +2275,10 @@ export class OrchestrationRuntimeEngine {
         }
 
         const stopReason: "policy_blocked" | "exited" =
-          data.reason === "sandbox_blocked" ? "policy_blocked" : "exited";
+          data.reason === "sandbox_blocked" ||
+          data.reason === "network_blocked"
+            ? "policy_blocked"
+            : "exited";
         const detail = `[${data.reason}] ${data.detail}${
           data.exitCode !== undefined ? ` (exitCode=${data.exitCode})` : ""
         }${data.sandboxBackend ? ` [sandbox=${data.sandboxBackend}]` : ""}`;
