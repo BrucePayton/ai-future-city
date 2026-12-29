@@ -19,6 +19,7 @@ export function isProjectSpaceStatus(value: unknown): value is ProjectSpaceStatu
 }
 
 export interface ProjectSpace {
+  requireQaReview?: boolean;
   projectId: string;
   tenantId: string;
   slug: string;

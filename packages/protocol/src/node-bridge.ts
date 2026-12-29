@@ -1,3 +1,4 @@
+import type { EffectiveCapabilityManifest } from "./agent-team.js";
 import type { ExpertBotRole } from "./expert-bot.js";
 import type { MountedDispatchAssets } from "./assets.js";
 import type { DetectedAgentInfo } from "./project-space.js";
@@ -306,6 +307,14 @@ export interface MountedBotHomeDescriptor {
 }
 
 export interface DispatchExecuteParams {
+  capabilityManifest?: EffectiveCapabilityManifest;
+  teamRuntimeContext?: {
+    gatewayHttpUrl: string;
+    runId: string;
+    taskId: string;
+    dispatchId: string;
+    nestedDepth: number;
+  };
   mountedBotHome?: MountedBotHomeDescriptor;
   dispatchId: string;
   runId: string;

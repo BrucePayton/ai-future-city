@@ -1,3 +1,4 @@
+import type { EffectiveCapabilityManifest, TaskReviewStatus } from "./agent-team.js";
 import type { GitProviderKind } from "./project-space.js";
 import type { MountedAssetIds } from "./assets.js";
 
@@ -6,7 +7,7 @@ import type { MountedAssetIds } from "./assets.js";
  *
  * Internalizes five core runtime mechanisms into AIFutureCity:
  * 1. Stateful Run -> Task DAG -> WorkerDispatch lifecycle (with closed-worker follow-up reopen)
- * 2. Typed Reactive Wakeup Mailbox (status never wakes; question/reply/handoff/escalation/worker_done wake; 24h mail-hold lock)
+ * 2. Typed Reactive Wakeup Mailbox (status never wakes; all other mail types wake; 24h mail-hold lock)
  * 3. Physical Git Worktree Lease & Self-Verifying Completion Receipt (never mark a failed gate completed; auto-clean on settle)
  * 4. "Needs You" Human-in-the-Loop Escalation Queue & Liveness-Aware Recovery (confirmed exited vs unverifiable lost)
  * 5. Markdown-Native SOUL.md + MEMORY.md Dual-Loop Knowledge Distillation
@@ -133,6 +134,14 @@ export type OrchestrationTask = BotAssignment & {
   taskId: string;
   runId: string;
   title: string;
+  parentTaskId?: string;
+  spawnedByDispatchId?: string;
+  nestedDepth?: number;
+  reviewStatus?: TaskReviewStatus;
+  reviewerBotId?: string;
+  reviewerBotAddress?: string;
+  reviewerDispatchId?: string;
+  reviewFeedback?: string;
   dependsOn: string[];
   spec: TaskSpec;
   preferredDialect: AgentDialectId;
@@ -144,7 +153,7 @@ export type OrchestrationTask = BotAssignment & {
   reworkCount?: number;
   /** Maximum automatic rework attempts before escalating to `NeedsYou` (default `2`). */
   maxReworkAttempts?: number;
-  /** Automatically invoke `worktree.merge` + `worktree.cleanup` when `gatePassed === true`. */
+  /** Automatically invoke `worktree.merge` + `worktree.cleanup` after the gate and any required QA review pass. */
   autoMerge?: boolean;
   /** Allow the idle-aware scheduler to automatically match and dispatch this task when `ready`. */
   autoSchedule?: boolean;
@@ -177,6 +186,9 @@ export type WorkerLivenessState =
   | "unverifiable";
 
 export type WorkerDispatch = BotAssignment & {
+  parentDispatchId?: string;
+  nestedDepth?: number;
+  capabilityManifest?: EffectiveCapabilityManifest;
   dispatchId: string;
   runId: string;
   taskId: string;
@@ -211,7 +223,9 @@ export type OrchestrationMailType =
   | "reply"
   | "handoff"
   | "escalation"
-  | "worker_done";
+  | "worker_done"
+  | "review_request"
+  | "review_verdict";
 
 export type EscalationStopReason =
   | "exited"

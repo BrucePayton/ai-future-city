@@ -442,7 +442,7 @@ const query = urlObj.searchParams;
 | `method` (`NodeRpcMethod`) | `params` 核心字段 | `result` 返回结构 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `worktree.provision` | `{ dispatchId, projectId?, repoRoot?, repoUrl?, baseRef, branchName, mode }` | `{ worktreePath, branchName, headSha }` | 白名单内的 `repoRoot` 与按需镜像的 `repoUrl` 必须二选一 |
-| `dispatch.execute` | `{ dispatchId, runId, taskId, worktreePath, dialect, prompt, command?, gateCommand?, effort?, priority?, mountedAssets?, mountedExperiences?, sandboxPolicy }` | `{ accepted: true, sessionId }` | 在 `SandboxPolicy`（默认禁止读 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`，仅允许写 `[worktreePath, "/tmp"]`，拦截高危命令，超时 `900000ms`）下启动受控子进程，并在 `.aifc-runtime/` 下按单零残留挂载 `mountedAssets` 与 `mountedExperiences`（`EXPERIENCE.md` / `AIFC_EXPERIENCE_PATH`） |
+| `dispatch.execute` | `{ dispatchId, runId, taskId, worktreePath, dialect, prompt, command?, gateCommand?, effort?, priority?, mountedAssets?, mountedExperiences?, mountedBotHome?, capabilityManifest?, teamRuntimeContext?, sandboxPolicy }` | `{ accepted: true, sessionId }` | 在 `SandboxPolicy`（默认禁止读 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`，仅允许写 `[worktreePath, "/tmp"]`，拦截高危命令，超时 `900000ms`）下启动受控子进程，并在 `.aifc-runtime/` 下按单零残留挂载 `mountedAssets` 与 `mountedExperiences`（`EXPERIENCE.md` / `AIFC_EXPERIENCE_PATH`） |
 | `dispatch.cancel` | `{ dispatchId, reason }` | `{ cancelled: boolean }` | 终止指定 Dispatch 的正在运行进程组 |
 | `dispatch.probe` | `{ dispatchId }` | `{ liveness: "verified_alive" \| "confirmed_exited" \| "unverifiable" }` | 存活探测，支撑安全重派防双写 |
 | `worktree.merge` | `{ repoRoot, worktreePath, branchName, baseRef, strategy?: "ff-only" \| "squash", commitMessage? }` | `{ merged: boolean, mergeCommitSha?: string, conflictFiles?: string[] }` | P1 新增：在 `gatePassed === true` 且开启 `autoMerge` 时将任务分支合入 `baseRef`，冲突时返回 `merged: false` 与 `conflictFiles` |
@@ -1092,7 +1092,7 @@ Stage 1 锁定接口与数据结构。以下为后续网关、节点与门户的
 
 - 创建必填 `slug, name, role, dialect`。slug 匹配 `^[a-z0-9][a-z0-9-]{1,47}$`，同租户唯一，重复返回 409，创建后固定。角色为 `super_agent | specialist | qa_reviewer | sub_agent_template`，执行方言与推理强度沿用 `AgentDialectId` 和 `AgentEffortLevel`。
 - 可更新 `name, role, dialect, model, effort, paused, primaryNodeId, backupNodeIds, mcpIds, skillIds, permissionMode, maxDailyTokens`。默认未暂停，数组默认空，权限默认 `readonly`，另可选 `workspace_write` 或 `approval_required`。节点、资产必须在本租户授权范围内。暂停阻止新派单。
-- 创建可附 `soulMd, memoryMd`，缺省分别使用 `starterBotSoul(name)` 和 `BOT_MEMORY_SEED_INTRO`。后续正文变更只走 sync。服务端生成 ID、时间、版本、行数和可选的绑定项目数。名册摘要 `specialty` 跳过标题和默认提示，取首个正文段落，含省略号最多 120 字符，无正文为 null。
+- 创建可附 `soulMd, memoryMd`，缺省分别使用 `starterBotSoul(name)` 和 `BOT_MEMORY_SEED_INTRO`。后续手工正文变更走 sync，服务端整理见 Round 2。服务端生成 ID、时间、版本、行数和可选的绑定项目数。名册摘要 `specialty` 跳过标题和默认提示，取首个正文段落，含省略号最多 120 字符，无正文为 null。
 
 ### 2. Bot Home 与版本冲突
 
@@ -1168,3 +1168,73 @@ aifc-node bot list [--project <projectId>]
 - register 调用创建接口，可导入本地人格和索引，随后按 sync 规则上传专题。输出 botId 和规范地址，保存版本基线。slug 冲突禁止覆盖。
 - sync 读取 home，与本地上次同步基线比较，拉取仅远端变化的文件，提交本地变更时使用基线版本。首次同步若已有不同内容，先报告差异。双端冲突或 409 时保留本地文件，输出冲突字段并以非零码退出，禁止盲目重试。
 - list 默认读取租户 Bot 列表，指定项目时读取 roster，展示地址、角色和暂停状态，项目视图附目标节点与可用性。命令成功退出 0，失败退出非零，不打印凭证或记忆正文。
+
+## Round 2（P5-Core）Agent Team 共享契约
+
+Stage 1 锁定共享类型、调用方式和验收条件。网关、执行节点与前端在后续阶段实现。以下规则优先于前文同名行为。类型从 `@aifc/protocol` 导入，新增快照字段均可省略，时间戳使用 Unix 毫秒。
+
+### 1. HTTP 接口
+
+沿用租户业务鉴权和项目权限。请求体为 JSON，路径参数由调用方编码。成功返回 200，失败返回 `{ ok: false, error: string, code?: string }`。参数错误用 400，未认证用 401，权限不足用 403，资源不存在或跨租户用 404，状态冲突用 409。
+
+| POST 路径 | 请求体 | 成功响应 |
+| --- | --- | --- |
+| `/api/orchestration/subagents/spawn` | `SubAgentSpawnInput`，必填 `parentDispatchId, title`，可选 `runId, target, editablePaths, assignedBotAddress, dialect, command, gateCommand, worktreeMode, mountedAssetIds, autoDispatch` | `SubAgentSpawnResponse`，含 `{ ok: true, runId, parentTaskId, nestedDepth, task, dispatch? }` |
+| `/api/orchestration/runs/:runId/mail` | `{ dispatchId?: string, from?: string, to?: string, type: OrchestrationMailType, subject?: string, body: string, replyToMailId?: string }` | `{ ok: true, mail: OrchestrationMail, snapshot: OrchestrationRunSnapshot }` |
+| `/api/orchestration/tasks/:taskId/review-verdict` | `SubmitReviewVerdictInput`，含 `{ reviewerBotId?, reviewerDispatchId?, verdict, summary, blockingIssues?: string[] }` | `SubmitReviewVerdictResponse`，含 `{ ok: true, task, reworkTriggered, reworkDispatch? }` |
+| `/api/orchestration/dispatches/:dispatchId/tool-approval` | `ToolApprovalRequestInput`，含 `{ toolName, argumentsSummary?, reason }` | `ToolApprovalRequestResponse`，含 `{ ok: true, itemId, status }` |
+| `/api/bots/:id/tidy-up` | `BotMemoryTidyUpInput`，含 `{ lineCap?: number, dryRun?: boolean }` | `BotMemoryTidyUpResult`，含 `{ ok: true, botId, beforeLines, afterLines, deduplicatedCount, archivedTopics: Array<{ topic, count }>, memoryRevision, memoryMd }` |
+| `/api/experiences/:id/crystallize-skill` | `CrystallizeSkillInput`，含 `{ namespace?, name?, version?, visibility?: AssetVisibility, autoBindBotIds?: string[] }` | `CrystallizeSkillResponse`，含 `{ ok: true, skill: SkillAsset, sourceExperienceId, boundBotIds: string[] }` |
+
+### 2. 三层任务与信箱
+
+根派单深度为 0，子任务为 1，孙任务为 2。网关从父派单确定 Run 和父任务，校验显式 runId 一致，按父深度加一计算子深度。旧根记录缺省按 0 处理。若 `nestedDepth > 2`，返回 `400 MAX_NESTED_DEPTH_EXCEEDED`，不得创建任务、派单或工作树。子任务写入 `parentTaskId, spawnedByDispatchId, nestedDepth`，子派单写入 `parentDispatchId, nestedDepth`。子任务可写范围受父任务约束。仅 `autoDispatch: true` 请求立即派发，实际派发后才返回 dispatch。
+
+| type | 唤醒收件人 | 为发送派单建立 Hold |
+| --- | --- | --- |
+| `status` | 否 | 否 |
+| `question`、`handoff`、`review_request` | 是 | 是 |
+| `reply`、`escalation`、`worker_done`、`review_verdict` | 是 | 否 |
+
+派单发信时用 dispatchId 标识发送方，网关校验其归属及 `from` 身份。建立 Hold 时置 `waiting_reply`，记录 `holdMailId = mail.mailId` 和 `holdExpiresAt = mail.createdAt + 86400000`。在 `now < holdExpiresAt` 且尚未解除时发送 `status` 返回 `409 HOLD_ACTIVE_REPLY_REQUIRED`，不入箱、不唤醒、不续期。匹配原信的 `reply` 或对应评审的 `review_verdict` 通过 replyToMailId 解除 Hold，无关邮件不能解除。到期即允许 status，超时不代表审批或评审通过。旧发送入口与 WS 遵循相同规则。
+
+### 3. 异构 QA 与返修
+
+项目创建和更新支持 `requireQaReview?: boolean`，缺省关闭。关闭时任务为 `not_required`。开启时执行门禁通过后转为 `pending_review`，选择不同于执行 Bot 且方言不同的 `qa_reviewer`，记录 `reviewerBotId, reviewerBotAddress, reviewerDispatchId` 并发送 `review_request`。无合格评审时保留待审并提示人工处理。待审期间保留工作树，禁止结项与自动合入。
+
+网关按认证身份校验当前评审，显式评审 ID 必须匹配，禁止自审。非待审或过期派单提交返回 409。裁决写入 reviewStatus，摘要与阻断项写入 reviewFeedback，并发送 review_verdict。仅提交裁决接口可改变评审结果。
+
+- `approved` 允许继续既有结项与合入流程，`reworkTriggered: false`。
+- `changes_requested` 阻止合入，按现有返修预算处理。触发返修时返回 `reworkTriggered: true`，已派发则附 reworkDispatch。新回执过门禁后重新送审。预算耗尽转 Needs You，返回 `reworkTriggered: false`。
+
+### 4. WS 装配与工具审批
+
+`/ws/node-bridge` 的 `dispatch.execute` 保留原响应，新增两个可选参数。
+
+- `capabilityManifest: EffectiveCapabilityManifest` 与 WorkerDispatch 同一份快照。按 `platform_baseline → project_space → expert_bot → task_override` 从低到高装配。按 kind 和 id 去重，同项取高层版本，低层强制审批不得被覆盖。items 每项含 `{ id, kind, name, version, layer, requiresApproval? }`，按 kind 分出 mcpIds 和 skillIds，resolvedAt 为解析时间。实际挂载仍使用通过权限校验的 mountedAssets。
+- `teamRuntimeContext: { gatewayHttpUrl: string, runId: string, taskId: string, dispatchId: string, nestedDepth: number }` 用于本单 HTTP 回调。各 ID 与外层派单一致，URL 不携带凭证。旧节点可忽略新增字段。
+
+高风险工具执行前提交 tool-approval，仅传脱敏参数摘要。itemId 关联 Needs You 的 `policy_gate` 项。审批状态 `pending` 时挂起，`rejected` 时拒绝，仅 `approved` 允许本次调用。请求成功本身不授予权限。
+
+前端 `/ws` 复用 `orchestration.mail.send`（请求体另加 runId）和 `orchestration.mail.reply`（mailId 指向原信）。沿用原有响应帧，Hold 冲突在错误帧返回同名业务码。订阅上文的 `orchestration.updated` 刷新任务和派单快照，按 `orchestration.wakeup` 展示可唤醒邮件与审批项，按 `orchestration.rework_triggered` 跟踪返修。status 不产生 wakeup。
+
+### 5. 记忆整理与技能结晶
+
+整理完整 MEMORY.md，去重后将超限内容归档至专题，行数沿用 Round 1 口径。lineCap 为正整数，默认 200。dryRun 默认 false，设为 true 时返回预计正文、行数和归档统计，保留原版本且不写入。实际变更原子更新索引与专题版本，后续 sync 仍检查版本冲突。
+
+结晶使用路径指定的可见经验生成 Skill，省略的元数据由网关生成，visibility 沿用资产权限。仅绑定有权限的目标 Bot，boundBotIds 返回实际绑定列表，未指定绑定时返回空数组。sourceExperienceId 保留来源，技能在后续派单装配时生效。
+
+### 6. @aifc/node-cli team 子命令
+
+以下六条命令依次映射第 1 节的六个 POST。每条均可追加 `--json <object>` 传入其余请求体字段，重复字段值冲突时报参数错误。
+
+```text
+aifc-node team spawn --title <title> [--parent-dispatch-id <id>] [--auto-dispatch]
+aifc-node team mail --type <type> --body <text> [--to <address>] [--run-id <id>] [--dispatch-id <id>] [--reply-to-mail-id <id>]
+aifc-node team review-verdict --task-id <reviewedTaskId> --verdict <verdict> --summary <text>
+aifc-node team tool-approval --tool-name <name> --reason <text> [--dispatch-id <id>]
+aifc-node team tidy-up --bot-id <id> [--line-cap <n>] [--dry-run]
+aifc-node team crystallize-skill --experience-id <id> [--name <name>] [--version <version>]
+```
+
+父派单、发送派单、工具派单和 Run 缺省取 teamRuntimeContext。缺少上下文时须显式提供必需 ID 并使用已配置网关。评审命令的 task-id 指被审任务，当前派单作为 reviewerDispatchId。沿用租户鉴权，成功向标准输出写响应 JSON，退出 0。失败向标准错误写脱敏错误及业务码，退出非零。不得记录凭证或将记忆正文写入诊断日志。
