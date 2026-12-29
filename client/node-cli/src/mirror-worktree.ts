@@ -2,8 +2,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import { join } from "node:path";
-import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { mkdtempSync, writeFileSync, existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import type {
+  ResumeWipPatchDescriptor,
+  ScopedGitAuthGrant,
   WorktreeProvisionParams,
   WorktreeMergeParams,
   WorktreePublishBranchParams,
@@ -11,12 +14,55 @@ import type {
 } from "@aifc/protocol";
 import { checkPath } from "./sandbox.js";
 
-async function git(cwd: string, ...args: string[]) {
+export async function withGitAuth<T>(
+  grant: ScopedGitAuthGrant | undefined,
+  fn: (env: NodeJS.ProcessEnv) => Promise<T>,
+): Promise<T> {
+  if (!grant) return fn({});
+  if (!grant.token?.trim() || !(grant.expiresAt > Date.now()))
+    throw Error("Scoped Git credential has expired");
+  const dir = mkdtempSync(join(tmpdir(), "aifc-auth-"));
+  try {
+    const script = join(dir, "askpass.sh");
+    writeFileSync(
+      script,
+      `#!/bin/sh
+case "$1" in
+  *Username*) printf '%s\\n' "$AIFC_GIT_AUTH_USER" ;;
+  *) printf '%s\\n' "$AIFC_GIT_AUTH_TOKEN" ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    return await fn({
+      GIT_ASKPASS: script,
+      GIT_TERMINAL_PROMPT: "0",
+      AIFC_GIT_AUTH_USER: grant.username || "x-access-token",
+      AIFC_GIT_AUTH_TOKEN: grant.token,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function remoteGit(grant: ScopedGitAuthGrant | undefined, cwd: string, ...args: string[]) {
+  return withGitAuth(grant, (env) =>
+    runGit(
+      cwd,
+      grant ? ["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", ...args] : args,
+      env,
+    ),
+  );
+}
+function git(cwd: string, ...args: string[]) {
+  return runGit(cwd, args);
+}
+async function runGit(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
   const { stdout } = await promisify(execFile)("git", args, {
     cwd,
     timeout: 120000,
     maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
   });
   return stdout.trimEnd();
 }
@@ -55,7 +101,7 @@ export class Worktrees {
   ) {
     this.roots = roots.map((r) => realpathSync(r));
   }
-  private async mirror(url: string, projectId?: string) {
+  private async mirror(url: string, projectId?: string, grant?: ScopedGitAuthGrant) {
     if (!/^(file|https):\/\//.test(url) || new URL(url).password)
       throw Error("Expected file:// or https:// repository");
     const id =
@@ -69,11 +115,11 @@ export class Worktrees {
     const root = checkPath(this.home, join(dir, id + ".git"));
     mkdirSync(dir, { recursive: true });
     if (!existsSync(root)) {
-      await git(dir, "clone", "--bare", "--", url, root);
+      await remoteGit(grant, dir, "clone", "--bare", "--", url, root);
     } else if ((await git(root, "remote", "get-url", "origin")) !== url)
       throw Error("Mirror origin mismatch");
     // Bare clones lack a default fetch refspec. Keep incoming refs separate from task branches.
-    await git(root, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*");
+    await remoteGit(grant, root, "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*");
     return root;
   }
   async provision(p: WorktreeProvisionParams) {
@@ -88,7 +134,7 @@ export class Worktrees {
         realpathSync(await git(root, "rev-parse", "--show-toplevel")) !== root
       )
         throw Error("Repository outside whitelist");
-    } else if (p.repoUrl) root = await this.mirror(p.repoUrl, p.projectId);
+    } else if (p.repoUrl) root = await this.mirror(p.repoUrl, p.projectId, p.gitAuth);
     else throw Error("Expected repository");
     await git(root, "check-ref-format", "--branch", branchName);
     const localLease =
@@ -123,6 +169,51 @@ export class Worktrees {
     if (!lease || realpathSync(path) !== path || (branch !== undefined && lease.branchName !== branch))
       throw Error("Unknown worktree or branch");
     return lease;
+  }
+  async captureWipPatch(path: string) {
+    this.lease(path);
+    rmSync(join(path, runtime), { recursive: true, force: true });
+    const baseCommitSha = await head(path);
+    const paths = ["--", ".", ":!.aifc-runtime", ":!.aifc-runtime/**"];
+    await git(path, "add", "-N", ...paths);
+    const status = await git(path, "status", "--porcelain", "-z", "--no-renames", ...paths);
+    const uncommittedFiles = status
+      .split("\0")
+      .filter(Boolean)
+      .map((entry) => entry.slice(3));
+    // Preserve trailing whitespace and the terminating newline required by git apply.
+    const { stdout: wipPatch } = await promisify(execFile)(
+      "git",
+      ["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", ...paths],
+      { cwd: path, timeout: 120000, maxBuffer: 2 * 1024 * 1024 },
+    ).catch((error) => {
+      // A truncated binary patch cannot safely be resumed. Retain the file manifest.
+      if (error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw error;
+      console.warn("WIP patch exceeded 2 MiB and was omitted");
+      return { stdout: "" };
+    });
+    return { baseCommitSha, uncommittedFiles, wipPatch };
+  }
+  async applyWipPatch(path: string, resume: ResumeWipPatchDescriptor) {
+    this.lease(path);
+    const dir = mkdtempSync(join(tmpdir(), "aifc-wip-"));
+    try {
+      const file = join(dir, "changes.patch");
+      writeFileSync(file, resume.patch, { mode: 0o600 });
+      const args = [
+        "--whitespace=nowarn",
+        "--exclude=.aifc-runtime",
+        "--exclude=.aifc-runtime/**",
+        file,
+      ];
+      try {
+        await git(path, "apply", "--3way", ...args);
+      } catch {
+        await git(path, "apply", ...args);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
   async receipt(path: string) {
     const lease = this.lease(path);
@@ -163,10 +254,11 @@ export class Worktrees {
     if (lease.repoUrl && (await git(path, "remote", "get-url", "--push", "origin")) !== lease.repoUrl)
       throw Error("Unexpected origin");
     try {
-      const info = await git(path, "ls-remote", "--symref", "origin", "HEAD");
+      const info = await remoteGit(p.gitAuth, path, "ls-remote", "--symref", "origin", "HEAD");
       if (info.startsWith("ref: refs/heads/" + remoteBranch + "\t"))
         throw Error("Protected default branch");
-      await git(
+      await remoteGit(
+        p.gitAuth,
         path,
         "push",
         "--no-follow-tags",

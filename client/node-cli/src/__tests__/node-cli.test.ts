@@ -129,7 +129,7 @@ test("join preserves leading zeros, stores private credentials and doctor never 
   assert.doesNotMatch(stdout, /private-token/);
   const report = JSON.parse(stdout);
   assert.equal(report.credentials, "paired");
-  assert.deepEqual(report.sandboxBackends, [backend]);
+  assert.deepEqual(report.sandboxBackends, backend === "process-guarded" ? [backend] : ["process-guarded", backend]);
   if (process.platform !== "win32") assert.deepEqual(report.dialects, ["codex"]);
   assert.match((await cli("service", "print-systemd")).stdout, /ExecStart=/);
   assert.match((await cli("service", "print-launchd")).stdout, /ProgramArguments/);

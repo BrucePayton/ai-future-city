@@ -9,7 +9,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "pnpm --filter @aifc/protocol build && tsc -p tsconfig.json --noEmit",
     "start": "node dist/cli.js",
-    "test": "node --test dist/__tests__/node-cli.test.js"
+    "test": "node --test dist/__tests__/*.test.js"
   },
   "dependencies": {
     "@aifc/protocol": "workspace:*",
