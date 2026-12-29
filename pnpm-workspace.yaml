@@ -10,3 +10,4 @@ packages:
   - "packages/tool-registry"
   - "packages/shared"
   - "packages/db"
+  - "client/node-cli"
