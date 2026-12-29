@@ -1,3 +1,4 @@
+import { ProjectSpaceStore, ProjectError } from "../db/project-space-store.js";
 import http from "node:http";
 
 import {
@@ -179,6 +180,9 @@ function parseOptionalInt(
 }
 
 export function createHttpServer(deps: {
+  projectSpaceStore?: ProjectSpaceStore;
+  publicGatewayUrl?: string;
+  nodeBridgeWsPath?: string;
   devices: DeviceManager;
   sessions: ISessionStore;
   openClaw: OpenClawGatewayService;
@@ -254,6 +258,16 @@ export function createHttpServer(deps: {
       metricsStore,
       nodeBridge: deps.nodeBridge,
     });
+  const projects =
+    deps.projectSpaceStore ??
+    deps.nodeBridge?.projectSpaceStore ??
+    new ProjectSpaceStore(deps.pool ?? ":memory:");
+  const projectsReady = deps.projectSpaceStore
+    ? Promise.resolve()
+    : projects.init();
+  if (deps.nodeBridge) deps.nodeBridge.projectSpaceStore = projects;
+  orchestrationEngine.projectSpaceStore = projects;
+  const pairAttempts = new Map<string, { count: number; until: number }>();
   orchestrationEngine.attachExperienceStore(experienceStore);
   orchestrationEngine.attachMetricsStore(metricsStore);
   const orchestrationHandlers = createOrchestrationMethods({
@@ -372,8 +386,141 @@ export function createHttpServer(deps: {
     // ========================================
     // Unified Authentication Middleware
     // ========================================
-    const authCtx = authenticateHttpRequest(req, res, pathname, authConfig);
+    const projectRoute = pathname.match(/^\/api\/projects(?:\/([^/]+))?$/);
+    const revokeRoute = pathname.match(/^\/api\/nodes\/([^/]+)\/revoke$/);
+    const pairing = pathname === "/api/nodes/pair" && req.method === "POST";
+    const projectApi =
+      projectRoute ||
+      revokeRoute ||
+      pairing ||
+      pathname === "/api/nodes/pairing-codes" ||
+      pathname === "/api/nodes/credentials";
+    // New endpoints return the flat ProjectSpace error envelope even under enforce mode.
+    const authCtx = authenticateHttpRequest(
+      req,
+      res,
+      pathname,
+      authConfig,
+      Boolean(projectApi),
+    );
     if (!authCtx) {
+      return;
+    }
+
+    if (projectApi) {
+      const tenant = authCtx.tenantId;
+      const team =
+        typeof authCtx.claims?.teamId === "string"
+          ? authCtx.claims.teamId
+          : undefined;
+      res.setHeader("Cache-Control", "no-store");
+      void respondJson(res, 200, async () => {
+        await projectsReady;
+        if (pairing) {
+          const ip = req.socket.remoteAddress ?? "unknown";
+          const now = Date.now();
+          for (const [key, entry] of pairAttempts)
+            if (entry.until <= now) pairAttempts.delete(key);
+          const entry = pairAttempts.get(ip) ?? {
+            count: 0,
+            until: now + 60000,
+          };
+          pairAttempts.set(ip, entry);
+          if (++entry.count > 10)
+            throw new ProjectError(429, "Too many pairing attempts");
+        }
+        const raw = await readRequestBody(req);
+        let body;
+        try {
+          body = JSON.parse(raw || "{}");
+        } catch {
+          throw new ProjectError(400, "Malformed JSON");
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body))
+          throw new ProjectError(400, "Expected JSON object");
+        if (projectRoute) {
+          const id = projectRoute[1];
+          if (req.method === "GET")
+            return id
+              ? { ok: true, project: await projects.getProject(tenant, id) }
+              : {
+                  ok: true,
+                  projects: await projects.listProjects(
+                    tenant,
+                    query.get("status") ?? undefined,
+                  ),
+                };
+          if ((!id && req.method === "POST") || (id && req.method === "PATCH"))
+            return {
+              ok: true,
+              project: await projects.saveProject(tenant, body, id, team),
+            };
+          if (id && req.method === "DELETE")
+            return {
+              ok: true,
+              project: await projects.archiveProject(tenant, id),
+            };
+        }
+        if (pathname === "/api/nodes/credentials" && req.method === "GET")
+          return { ok: true, credentials: await projects.credentials(tenant) };
+        if (revokeRoute && req.method === "POST") {
+          const nodeId = decodeURIComponent(revokeRoute[1]);
+          const credential = await projects.revoke(tenant, nodeId);
+          deps.nodeBridge?.revokeNodeConnection(nodeId);
+          await metricsStore.recordAuditEvent({
+            tenantId: tenant,
+            category: "node",
+            action: "node.revoked",
+            severity: "warn",
+            actorId: authCtx.userId ?? undefined,
+            nodeId,
+            summary: "Node credential revoked",
+            createdAt: Date.now(),
+          });
+          return { ok: true, credential };
+        }
+        if (
+          pairing ||
+          (pathname === "/api/nodes/pairing-codes" && req.method === "POST")
+        ) {
+          const origin = new URL(
+            deps.publicGatewayUrl ?? "http://" + req.headers.host,
+          );
+          if (
+            !/^https?:$/.test(origin.protocol) ||
+            !/^[a-z0-9.:[\]-]+$/i.test(origin.host)
+          )
+            throw new ProjectError(400, "Invalid gateway URL");
+          if (pairing) {
+            origin.protocol = origin.protocol === "https:" ? "wss:" : "ws:";
+            return {
+              ok: true,
+              ...(await projects.pair(
+                body,
+                (id) => !!deps.nodeBridge?.getNode(id),
+              )),
+              gatewayWsUrl:
+                origin.origin + (deps.nodeBridgeWsPath ?? "/ws/node-bridge"),
+            };
+          }
+          const result = await projects.createPairingCode(
+            tenant,
+            body,
+            authCtx.userId ?? undefined,
+            team,
+          );
+          return {
+            ok: true,
+            ...result,
+            joinCommand:
+              "aifc-node join --server " +
+              origin.origin +
+              " --code " +
+              result.code,
+          };
+        }
+        throw new ProjectError(404, "Unknown endpoint");
+      });
       return;
     }
 
@@ -406,9 +553,9 @@ export function createHttpServer(deps: {
     }
 
     if (req.method === "GET" && pathname === "/api/nodes") {
-      const tenantParam =
-        query.get("tenantId") ??
-        (authCtx.authenticated ? authCtx.tenantId : undefined);
+      const tenantParam = authCtx.authenticated
+        ? authCtx.tenantId
+        : (query.get("tenantId") ?? undefined);
       const rawStatus = query.get("status");
       const statusFilter: NodeStatus | undefined =
         rawStatus === "idle" ||
@@ -2231,6 +2378,19 @@ export function createHttpServer(deps: {
     // AIFutureCity Multi-Agent Orchestration Runtime API
     // ========================================
     if (pathname.startsWith("/api/orchestration")) {
+      const target = pathname.match(
+        /^\/api\/orchestration\/(runs|dispatches)\/([^/]+)/,
+      );
+      const targetRun = !target
+        ? undefined
+        : orchestrationEngine.getTargetRun(target[1], target[2]);
+      if (
+        targetRun?.projectId &&
+        (!authCtx.authenticated || targetRun.tenantId !== authCtx.tenantId)
+      ) {
+        writeError(res, authCtx.authenticated ? 404 : 401, "Run unavailable");
+        return;
+      }
       if (req.method === "GET" && pathname === "/api/orchestration/queue") {
         const status = query.get("status") ?? "all";
         const limit = query.get("limit") ?? "50";
@@ -2249,20 +2409,45 @@ export function createHttpServer(deps: {
 
       if (req.method === "GET" && pathname === "/api/orchestration/runs") {
         const workspaceId = query.get("workspaceId") ?? undefined;
-        void respondJson(res, 200, async () =>
-          orchestrationHandlers["orchestration.runs.list"]({ workspaceId }),
-        );
+        void respondJson(res, 200, async () => ({
+          runs: orchestrationEngine
+            .listRuns(workspaceId, query.get("projectId") ?? undefined)
+            .filter(({ run }) =>
+              authCtx.authenticated
+                ? run.tenantId === authCtx.tenantId
+                : !run.projectId,
+            ),
+        }));
         return;
       }
 
       if (req.method === "POST" && pathname === "/api/orchestration/runs") {
         void handleJsonBody(
           req,
-          async (body) =>
-            orchestrationHandlers["orchestration.runs.create"]({
-              tenantId: authCtx.tenantId,
+          async (body) => {
+            if (typeof body.title !== "string" || !body.title.trim())
+              throw new ProjectError(400, "Missing title");
+            if ((body.projectId !== undefined || body.publishBranch === true) && !authCtx.authenticated)
+              throw new ProjectError(401, "Authentication required");
+            if (
+              body.projectId === undefined &&
+              body.publishBranch === undefined
+            )
+              return orchestrationHandlers["orchestration.runs.create"]({
+                ...body,
+                tenantId: authCtx.tenantId,
+              });
+            return orchestrationEngine.createRun({
               ...body,
-            }),
+              title: body.title,
+              tenantId: authCtx.tenantId,
+              runtimeMode: "live",
+              goal:
+                typeof body.goal === "string" && body.goal.trim()
+                  ? body.goal
+                  : body.title,
+            });
+          },
           res,
         );
         return;
@@ -2274,12 +2459,20 @@ export function createHttpServer(deps: {
       if (runPlanMatch && req.method === "POST") {
         void handleJsonBody(
           req,
-          async (body) =>
-            orchestrationHandlers["orchestration.runs.plan"]({
+          async (body) => {
+            const id = decodeURIComponent(runPlanMatch[1]);
+            if (
+              (body.projectId !== undefined || body.publishBranch === true ||
+                orchestrationEngine.getRunSnapshot(id)?.run.projectId) &&
+              !authCtx.authenticated
+            )
+              throw new ProjectError(401, "Authentication required");
+            return orchestrationEngine.planRun(id, {
+              ...body,
               tenantId: authCtx.tenantId,
-              ...(body && typeof body === "object" ? body : {}),
-              runId: decodeURIComponent(runPlanMatch[1]),
-            }),
+              goal: typeof body.goal === "string" ? body.goal : "",
+            });
+          },
           res,
         );
         return;
@@ -2339,11 +2532,15 @@ export function createHttpServer(deps: {
                 : "orchestration.dispatches.retry";
         void handleJsonBody(
           req,
-          async (body) =>
-            orchestrationHandlers[handlerKey]({
-              ...(body && typeof body === "object" ? body : {}),
-              dispatchId,
-            }),
+          async (body) => {
+            if (
+              action === "done" &&
+              (targetRun?.projectId || targetRun?.publishBranch) &&
+              typeof body.gatePassed !== "boolean"
+            )
+              throw new ProjectError(400, "Explicit gate result required");
+            return orchestrationHandlers[handlerKey]({ ...body, dispatchId });
+          },
           res,
         );
         return;
@@ -2795,11 +2992,11 @@ async function respondJson(
     res.end(JSON.stringify(payload));
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    if (error instanceof ProjectError)
+      return writeError(res, error.status, msg);
     console.error("[gateway] 500 error:", msg);
     res.writeHead(500, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({ ok: false, error: "服务暂时不可用，请稍后重试" }),
-    );
+    res.end(JSON.stringify({ ok: false, error: "服务暂时不可用，请稍后重试" }));
   }
 }
 
@@ -3053,6 +3250,8 @@ async function handleJsonBody(
     res.end(JSON.stringify(result));
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    if (error instanceof ProjectError)
+      return writeError(res, error.status, msg);
     console.error("[gateway] API error:", msg);
     res.writeHead(400, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: false, error: msg }));

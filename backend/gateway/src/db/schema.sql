@@ -676,3 +676,27 @@ ON CONFLICT (id) DO NOTHING;
 INSERT INTO users (id, display_name, email)
 VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'Default User', 'default@example.com')
 ON CONFLICT (id) DO NOTHING;
+-- BEGIN P3A (shared SQLite / PostgreSQL DDL)
+CREATE TABLE IF NOT EXISTS project_spaces (
+  project_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, team_id TEXT,
+  slug TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL,
+  repo_url TEXT NOT NULL, default_branch TEXT NOT NULL, default_gate_command TEXT NOT NULL,
+  default_mcp_ids_json TEXT NOT NULL, default_skill_ids_json TEXT NOT NULL,
+  context_doc_md TEXT NOT NULL, access_policy TEXT NOT NULL, allowed_node_ids_json TEXT NOT NULL,
+  allow_auto_merge BOOLEAN NOT NULL, publish_pr_branch_prefix TEXT NOT NULL,
+  status TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+  UNIQUE (tenant_id, slug)
+);
+CREATE TABLE IF NOT EXISTS node_pairing_codes (
+  code TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, team_id TEXT, created_by TEXT,
+  label TEXT, allowed_project_ids_json TEXT, created_at BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL, used_at BIGINT, used_by_node_id TEXT
+);
+CREATE TABLE IF NOT EXISTS node_credentials (
+  node_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, team_id TEXT,
+  label TEXT, allowed_project_ids_json TEXT, token_hash TEXT NOT NULL,
+  hostname TEXT NOT NULL, host_type TEXT NOT NULL, os TEXT, arch TEXT,
+  created_at BIGINT NOT NULL, last_used_at BIGINT, revoked_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_node_credentials_tenant ON node_credentials(tenant_id);
+-- END P3A

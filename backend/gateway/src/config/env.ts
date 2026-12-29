@@ -11,6 +11,7 @@ import {
 export type GatewayEnv = {
   port: number;
   wsPath: string;
+  publicGatewayUrl?: string;
   nodeBridgeWsPath: string;
   /** PostgreSQL connection URL. When set, assistants and orchestration state are stored in PG. Otherwise defaults to SQLite. */
   databaseUrl?: string;
@@ -105,6 +106,7 @@ export function loadGatewayEnv(): GatewayEnv {
     ),
     databaseUrl: process.env.DATABASE_URL ?? undefined,
     wsPath: process.env.AIFC_GATEWAY_WS_PATH ?? "/ws",
+    publicGatewayUrl: process.env.AIFC_PUBLIC_GATEWAY_URL,
     nodeBridgeWsPath:
       process.env.AIFC_NODE_BRIDGE_WS_PATH ?? NODE_BRIDGE_WS_PATH,
     orchestrationSqlitePath:

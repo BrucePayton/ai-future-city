@@ -1,3 +1,4 @@
+import { ProjectSpaceStore } from "./db/project-space-store.js";
 import { AssistantConfigStore } from "./assistants/assistant-config.js";
 import {
   DelistedAssistantIds,
@@ -224,7 +225,10 @@ const openClawInboundRegistry = new InboundOpenClawRegistry(inboundTokens, {
   },
 });
 
+const projectSpaceStore = new ProjectSpaceStore(pgPool ?? env.orchestrationSqlitePath);
+await projectSpaceStore.init();
 const nodeBridge = new NodeBridgeRegistry({
+  projectSpaceStore,
   validTokens: inboundTokens,
   jwtSecret: env.auth.jwtSecret,
   store: orchestrationStore,
@@ -251,6 +255,7 @@ const persistAssistantsData = pgPool
     : () => saveAssistantsState(snapshotAssistantsState(), assistantsDataPath);
 
 const orchestration = new OrchestrationRuntimeEngine({
+  projectSpaceStore,
   openClaw,
   assistantConfig,
   persistAssistantsData,
@@ -265,6 +270,9 @@ const orchestration = new OrchestrationRuntimeEngine({
 await orchestration.init();
 
 const server = createHttpServer({
+  projectSpaceStore,
+  publicGatewayUrl: env.publicGatewayUrl,
+  nodeBridgeWsPath: env.nodeBridgeWsPath,
   devices,
   sessions,
   openClaw,
@@ -347,6 +355,7 @@ async function shutdown(): Promise<void> {
   openClawInboundRegistry.closeAll();
   await openClaw.disconnect();
   await orchestrationStore.close();
+  projectSpaceStore.close();
   await assetsStore.close();
   await experienceStore.close();
   await metricsStore.close();

@@ -1,3 +1,7 @@
+import type {
+  NodeGrant,
+  ProjectSpaceStore,
+} from "../db/project-space-store.js";
 import { randomUUID } from "node:crypto";
 import type http from "node:http";
 import type { Duplex } from "node:stream";
@@ -92,6 +96,7 @@ export function registerWsUpgradeRoute(
 // ============================================================================
 
 export interface ManagedNodeConnection {
+  grant?: NodeGrant;
   nodeId: string;
   tenantId: string;
   hostType: NodeHostType;
@@ -122,6 +127,7 @@ type PendingNodeRpc = {
 export type NodeOfflineReason = "disconnected" | "heartbeat_timeout";
 
 export interface NodeBridgeRegistryOptions {
+  projectSpaceStore?: ProjectSpaceStore;
   validTokens?: Set<string>;
   jwtSecret?: string;
   store?: IOrchestrationStore;
@@ -181,6 +187,22 @@ export class NodeBridgeRegistry {
     (nodeId: string, reason: NodeOfflineReason) => void | Promise<void>
   >();
 
+  projectSpaceStore?: ProjectSpaceStore;
+  private readonly revoked = new Set<string>();
+
+  getGrant(nodeId: string) {
+    return this.connections.get(nodeId)?.grant;
+  }
+
+  revokeNodeConnection(nodeId: string) {
+    this.revoked.add(nodeId);
+    const conn = this.connections.get(nodeId);
+    if (conn) {
+      conn.socket.close(4001, "Credential revoked");
+      this.evictConnection(nodeId, conn.socket, "disconnected", true);
+    }
+  }
+
   private readonly validTokens: Set<string>;
   private readonly jwtSecret?: string;
   private readonly store?: IOrchestrationStore;
@@ -191,6 +213,7 @@ export class NodeBridgeRegistry {
   private sweepTimer: NodeJS.Timeout | null = null;
 
   constructor(options?: NodeBridgeRegistryOptions) {
+    this.projectSpaceStore = options?.projectSpaceStore;
     this.validTokens = options?.validTokens ?? new Set<string>();
     this.jwtSecret = options?.jwtSecret;
     this.store = options?.store;
@@ -357,6 +380,17 @@ export class NodeBridgeRegistry {
       byKey.set(live.nodeId, live);
     }
 
+    const credentials = await this.projectSpaceStore?.credentials(
+      filter?.tenantId,
+    );
+    for (const credential of credentials ?? []) {
+      const node = byKey.get(credential.nodeId);
+      if (node) node.credentialRevoked = credential.revoked;
+    }
+    for (const node of byKey.values()) {
+      node.os = node.capabilities.os;
+      node.arch = node.capabilities.arch;
+    }
     return [...byKey.values()]
       .filter((node) => {
         if (
@@ -384,24 +418,37 @@ export class NodeBridgeRegistry {
       });
   }
 
-  registerNode(
+  async registerNode(
     socket: WebSocket,
     frame: NodeRegisterFrame,
-  ):
+  ): Promise<
     | { ok: true; summary: NodeSummary; ack: NodeRegisterOkFrame }
-    | { ok: false; errorFrame: NodeRegisterErrorFrame } {
-    const tokenRes = verifyNodeToken(
+    | { ok: false; errorFrame: NodeRegisterErrorFrame }
+  > {
+    const id = frame.nodeId.trim();
+    const grant = await this.projectSpaceStore?.verifyNodeToken(
+      id,
       frame.token,
-      this.validTokens,
-      this.jwtSecret,
+      frame.tenantId?.trim(),
     );
-    if (!tokenRes.ok) {
+    const tokenRes =
+      grant === null || this.revoked.has(id) || socket.readyState !== 1
+        ? { ok: false as const, error: "Invalid node credential" }
+        : grant
+          ? { ok: true as const, tenantId: grant.tenantId }
+          : verifyNodeToken(frame.token, this.validTokens, this.jwtSecret);
+    if (
+      !tokenRes.ok ||
+      (tokenRes.tenantId &&
+        frame.tenantId &&
+        tokenRes.tenantId !== frame.tenantId.trim())
+    ) {
       return {
         ok: false,
         errorFrame: {
           type: "node.register_error",
           code: "UNAUTHORIZED",
-          error: tokenRes.error,
+          error: tokenRes.ok ? "Invalid tenant" : tokenRes.error,
         },
       };
     }
@@ -427,6 +474,7 @@ export class NodeBridgeRegistry {
       hostType,
       hostname: frame.hostname || "unknown-host",
       repoRoots: [...frame.repoRoots],
+      grant: grant ?? undefined,
       capabilities: {
         ...frame.capabilities,
         maxConcurrentSlots: maxSlots,
@@ -980,6 +1028,9 @@ export class NodeBridgeRegistry {
       activeSlots: connected ? conn.activeSlots : 0,
       maxSlots: conn.maxSlots,
       capabilities: conn.capabilities,
+      os: conn.capabilities.os,
+      arch: conn.capabilities.arch,
+      credentialRevoked: this.revoked.has(conn.nodeId),
       repoRoots: conn.repoRoots,
       lastHeartbeatAt: conn.lastHeartbeatAt,
       connected,
@@ -1099,7 +1150,7 @@ export function attachNodeBridgeWs(params: {
     };
     socket.send(JSON.stringify(readyFrame));
 
-    const onHandshakeMessage = (raw: Buffer | ArrayBuffer | Buffer[]) => {
+    const onHandshakeMessage = async (raw: Buffer | ArrayBuffer | Buffer[]) => {
       if (registered) return;
       const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
       let parsed: unknown;
@@ -1140,7 +1191,13 @@ export function attachNodeBridgeWs(params: {
       }
 
       socket.removeListener("message", onHandshakeMessage);
-      const res = params.registry.registerNode(socket, parsed);
+      const res = await params.registry
+        .registerNode(socket, parsed)
+        .catch(() => undefined);
+      if (!res) {
+        socket.close(1011, "Registration unavailable");
+        return;
+      }
       if (res.ok) {
         registered = true;
         socket.send(JSON.stringify(res.ack));

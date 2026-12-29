@@ -335,6 +335,7 @@ export function isAuthWhitelistedRoute(
 ): boolean {
   const upper = (method ?? "GET").toUpperCase();
   if (upper === "OPTIONS") return true;
+  if (upper === "POST" && pathname === "/api/nodes/pair") return true;
   if (upper === "GET" && pathname === "/healthz") return true;
   if (upper === "POST" && pathname === "/api/auth/dev-token") return true;
   return false;
@@ -383,6 +384,7 @@ export function authenticateHttpRequest(
   res: http.ServerResponse,
   pathname: string,
   config: AuthConfig,
+  requireLogin = false,
 ): RequestAuthContext | null {
   const headerTenantId = extractHeaderString(req, "x-tenant-id");
   const headerUserId = extractHeaderString(req, "x-user-id") ?? null;
@@ -410,6 +412,11 @@ export function authenticateHttpRequest(
         claims: verified.claims,
       };
     }
+    if (requireLogin) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Invalid credentials" }));
+      return null;
+    }
     if (config.mode === "enforce") {
       writeUnauthorized(
         res,
@@ -417,6 +424,10 @@ export function authenticateHttpRequest(
       );
       return null;
     }
+  } else if (requireLogin) {
+    res.writeHead(401, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: "Authentication required" }));
+    return null;
   } else if (config.mode === "enforce") {
     writeUnauthorized(res, "Missing or invalid Authorization Bearer token");
     return null;

@@ -56,11 +56,17 @@ import {
   realtimeEvents,
   type RealtimeEventType,
 } from "../services/realtime-events.js";
+import {
+  ProjectError,
+  type ProjectSpaceStore,
+  type PlacementProject,
+} from "../db/project-space-store.js";
 import { DEFAULT_TENANT_ID } from "../tenant-context.js";
 import {
   resolveEffectiveAvailability,
   IdleAwareScheduler,
   pickBestNode,
+  repoRootMatchesNode,
   type SchedulableReadyTaskItem,
   type SchedulerTickOptions,
   type SchedulerTickResult,
@@ -114,6 +120,19 @@ export function buildWorkspacePlan(input: WorkspaceDispatchInput) {
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_REWORK_ATTEMPTS = 2;
 const DEFAULT_LIFECYCLE_GATE = "pnpm typecheck && pnpm build";
+
+function projectAssets(
+  project: PlacementProject | undefined,
+  ids?: MountedAssetIds,
+) {
+  if (!project) return ids;
+  return {
+    mcpIds: [...new Set([...project.defaultMcpIds, ...(ids?.mcpIds ?? [])])],
+    skillIds: [
+      ...new Set([...project.defaultSkillIds, ...(ids?.skillIds ?? [])]),
+    ],
+  };
+}
 
 function slugify(value: string): string {
   const ascii = value
@@ -277,7 +296,25 @@ export class OrchestrationRuntimeEngine {
   private unbindNodeEvent?: () => void;
   private unbindNodeOffline?: () => void;
 
+  projectSpaceStore?: ProjectSpaceStore;
+
+  private async activeProject(tenant: string | undefined, id?: string) {
+    if (id === undefined) return;
+    if (!id || typeof id !== "string")
+      throw new ProjectError(400, "Invalid projectId");
+    if (!this.projectSpaceStore)
+      throw new ProjectError(404, "Project unavailable");
+    const project = await this.projectSpaceStore.getProject(
+      tenant ?? DEFAULT_TENANT_ID,
+      id,
+    );
+    if (project.status !== "active")
+      throw new ProjectError(409, "Project archived");
+    return project;
+  }
+
   constructor(deps?: {
+    projectSpaceStore?: ProjectSpaceStore;
     openClaw?: OpenClawGatewayService;
     assistantConfig?: AssistantConfigStore;
     persistAssistantsData?: () => void | Promise<void>;
@@ -294,6 +331,8 @@ export class OrchestrationRuntimeEngine {
       req: OrchestrationPlanRequest,
     ) => Promise<OrchestrationTask[] | null>;
   }) {
+    this.projectSpaceStore =
+      deps?.projectSpaceStore ?? deps?.nodeBridge?.projectSpaceStore;
     this.openClaw = deps?.openClaw;
     this.assistantConfig = deps?.assistantConfig;
     this.persistAssistantsData = deps?.persistAssistantsData;
@@ -306,6 +345,8 @@ export class OrchestrationRuntimeEngine {
 
     this.scheduler = new IdleAwareScheduler({
       host: {
+        loadProject: (item) =>
+          this.activeProject(item.tenantId, item.projectId),
         listSchedulableReadyTasks: (opts) =>
           this.listSchedulableReadyTasks(opts),
         dispatchScheduledTask: ({ runId, taskId, nodeId }) =>
@@ -433,12 +474,10 @@ export class OrchestrationRuntimeEngine {
       }
 
       items.push({
+        projectId: run.projectId,
         runId: run.runId,
         tenantId: run.tenantId,
-        repoRoot:
-          run.repository && run.repository !== "ai-future-city"
-            ? run.repository
-            : run.repository,
+        repoRoot: run.repository,
         task,
       });
     }
@@ -453,6 +492,22 @@ export class OrchestrationRuntimeEngine {
     this.needsYou.clear();
 
     for (const run of state.runs) {
+      const stored = run.mountedAssetIds as
+        | (MountedAssetIds & {
+            runOptions?: Pick<
+              PersistedOrchestrationRun,
+              "projectId" | "projectName" | "repoUrl" | "publishBranch"
+            >;
+          })
+        | undefined;
+      if (stored?.runOptions) {
+        const { runOptions, ...ids } = stored;
+        run.projectId = runOptions.projectId;
+        run.projectName = runOptions.projectName;
+        run.repoUrl = runOptions.repoUrl;
+        run.publishBranch = runOptions.publishBranch === true;
+        run.mountedAssetIds = ids;
+      }
       this.runs.set(run.runId, run);
       this.mailbox.set(run.runId, []);
     }
@@ -500,11 +555,17 @@ export class OrchestrationRuntimeEngine {
     return { ok: true, items: items.slice(offset, offset + limit), stats, availableIdleNodes };
   }
 
-  listRuns(workspaceId?: string): PersistedRunSnapshot[] {
+  listRuns(workspaceId?: string, projectId?: string): PersistedRunSnapshot[] {
     const items = [...this.runs.values()]
+      .filter((r) => !projectId || r.projectId === projectId)
       .filter((r) => !workspaceId || r.workspaceId === workspaceId)
       .sort((a, b) => b.updatedAt - a.updatedAt);
     return items.map((r) => this.getPersistedRunSnapshot(r.runId)!);
+  }
+
+  getTargetRun(kind: string, id: string) {
+    const runId = kind === "dispatches" ? this.dispatches.get(id)?.runId : id;
+    return runId ? this.runs.get(runId) : undefined;
   }
 
   getRunSnapshot(runId: string): PersistedRunSnapshot | undefined {
@@ -580,6 +641,9 @@ export class OrchestrationRuntimeEngine {
   }
 
   async createRun(input: {
+    projectId?: string;
+    publishBranch?: boolean;
+    defaultGateCommand?: string;
     workspaceId?: string;
     tenantId?: string;
     title: string;
@@ -595,6 +659,7 @@ export class OrchestrationRuntimeEngine {
     disableExperienceInjection?: boolean;
     tasks?: Array<{
       key?: string;
+      publishBranch?: boolean;
       title: string;
       dependsOnKeys?: string[];
       preferredDialect?: AgentDialectId;
@@ -609,10 +674,13 @@ export class OrchestrationRuntimeEngine {
     }>;
   }): Promise<PersistedRunSnapshot> {
     const now = Date.now();
+    const project = await this.activeProject(input.tenantId, input.projectId);
+    const mounts = projectAssets(project, input.mountedAssetIds);
     const runId = `run-${randomUUID().slice(0, 8)}`;
     const defaultMaxRework =
       input.maxReworkAttempts ?? DEFAULT_MAX_REWORK_ATTEMPTS;
-    const defaultAutoMerge = Boolean(input.autoMerge);
+    const defaultAutoMerge =
+      input.autoMerge === true && (!project || project.allowAutoMerge);
     const defaultAutoSchedule = Boolean(input.autoSchedule);
     const defaultPriority: DispatchPriority =
       input.priority ?? (defaultAutoSchedule ? "idle" : "normal");
@@ -623,17 +691,23 @@ export class OrchestrationRuntimeEngine {
       workspaceId: input.workspaceId || "workspace-demo",
       title: input.title,
       goal: input.goal,
-      repository: input.repository || "ai-future-city",
-      baseBranch: input.baseBranch || "origin/main",
+      repository: input.repository || project?.slug || "ai-future-city",
+      baseBranch: input.baseBranch || project?.defaultBranch || "origin/main",
+      ...(project
+        ? {
+            projectId: project.projectId,
+            projectName: project.name,
+            repoUrl: project.repoUrl,
+          }
+        : {}),
+      publishBranch: input.publishBranch === true,
       status: "active",
       runtimeMode: input.runtimeMode ?? "live",
       reworkCount: 0,
       maxReworkAttempts: defaultMaxRework,
       autoMerge: defaultAutoMerge,
       autoSchedule: defaultAutoSchedule,
-      ...(input.mountedAssetIds
-        ? { mountedAssetIds: input.mountedAssetIds }
-        : {}),
+      ...(mounts ? { mountedAssetIds: mounts } : {}),
       ...(input.disableExperienceInjection
         ? { disableExperienceInjection: true }
         : {}),
@@ -710,7 +784,10 @@ export class OrchestrationRuntimeEngine {
       const dependsOn = (t.dependsOnKeys ?? [])
         .map((k) => keyToTaskId.get(k))
         .filter((v): v is string => Boolean(v));
-      const taskMountedAssets = t.mountedAssetIds ?? input.mountedAssetIds;
+      const taskMountedAssets = projectAssets(
+        project,
+        t.mountedAssetIds ?? mounts,
+      );
       const taskDisableExp =
         t.disableExperienceInjection ?? input.disableExperienceInjection;
       const task: OrchestrationTask = {
@@ -723,7 +800,9 @@ export class OrchestrationRuntimeEngine {
         status: dependsOn.length === 0 ? "ready" : "pending",
         reworkCount: 0,
         maxReworkAttempts: t.maxReworkAttempts ?? defaultMaxRework,
-        autoMerge: t.autoMerge ?? defaultAutoMerge,
+        autoMerge: project
+          ? defaultAutoMerge && t.autoMerge !== false
+          : (t.autoMerge ?? defaultAutoMerge),
         autoSchedule: t.autoSchedule ?? defaultAutoSchedule,
         requeueCount: 0,
         priority: t.priority ?? defaultPriority,
@@ -739,7 +818,14 @@ export class OrchestrationRuntimeEngine {
             "pnpm typecheck && pnpm build",
           ],
           deliverable: t.spec?.deliverable || t.title,
-          ...(t.spec?.gateCommand ? { gateCommand: t.spec.gateCommand } : {}),
+          gateCommand:
+            t.spec?.gateCommand ||
+            input.defaultGateCommand ||
+            project?.defaultGateCommand ||
+            undefined,
+          ...(t.publishBranch !== undefined
+            ? { publishBranch: t.publishBranch === true }
+            : {}),
         },
         createdAt: now + idx,
         updatedAt: now + idx,
@@ -788,28 +874,50 @@ export class OrchestrationRuntimeEngine {
 
     const now = Date.now();
     let run = this.runs.get(runId);
+    if (run && input.tenantId && run.tenantId !== input.tenantId)
+      throw new ProjectError(404, "Run not found");
+    if (
+      run?.projectId &&
+      input.projectId !== undefined &&
+      input.projectId !== run.projectId
+    )
+      throw new ProjectError(409, "Cannot change Run project");
+    const project = await this.activeProject(
+      run?.tenantId ?? input.tenantId,
+      input.projectId ?? run?.projectId,
+    );
+    const binding = project && !run?.projectId;
     const maxReworkAttempts =
       input.autoRework === false
         ? 0
         : (input.maxReworkAttempts ??
           run?.maxReworkAttempts ??
           DEFAULT_MAX_REWORK_ATTEMPTS);
-    const autoMerge = input.autoMerge ?? run?.autoMerge ?? false;
+    const autoMerge =
+      (input.autoMerge ?? run?.autoMerge) === true &&
+      (!project || project.allowAutoMerge);
     const autoSchedule = input.autoSchedule ?? run?.autoSchedule ?? false;
     const repoRoot =
       (typeof input.repoRoot === "string" && input.repoRoot.trim()) ||
+      (binding && project.slug) ||
       run?.repository ||
       "ai-future-city";
     const baseRef =
       (typeof input.baseRef === "string" && input.baseRef.trim()) ||
+      (binding && project.defaultBranch) ||
       run?.baseBranch ||
       "main";
-    const mountedAssetIds = input.mountedAssetIds ?? run?.mountedAssetIds;
+    const mountedAssetIds = projectAssets(
+      project,
+      input.mountedAssetIds ?? run?.mountedAssetIds,
+    );
     const disableExperienceInjection =
       input.disableExperienceInjection ?? run?.disableExperienceInjection;
     const defaultGateCommand =
       (typeof input.defaultGateCommand === "string" &&
-        input.defaultGateCommand.trim()) || DEFAULT_LIFECYCLE_GATE;
+        input.defaultGateCommand.trim()) ||
+      project?.defaultGateCommand ||
+      DEFAULT_LIFECYCLE_GATE;
     const priority: DispatchPriority =
       input.priority ?? (autoSchedule ? "idle" : "normal");
 
@@ -863,6 +971,13 @@ export class OrchestrationRuntimeEngine {
       run.updatedAt = now;
     }
 
+    if (project)
+      Object.assign(run, {
+        projectId: project.projectId,
+        projectName: project.name,
+        repoUrl: project.repoUrl,
+      });
+    run.publishBranch = (input.publishBranch ?? run.publishBranch) === true;
     let plannerSource: "llm" | "builtin-lifecycle" = "builtin-lifecycle";
     let plannedTasks: OrchestrationTask[] | null = null;
 
@@ -1002,8 +1117,12 @@ export class OrchestrationRuntimeEngine {
     const agentDialect = input.agentDialect ?? task.preferredDialect;
     const effectivePriority: DispatchPriority =
       input.priority ?? task.priority ?? "normal";
-    const effectiveMountedAssetIds =
-      input.mountedAssetIds ?? task.mountedAssetIds ?? run.mountedAssetIds;
+    const project = await this.activeProject(run.tenantId, run.projectId);
+    const grantFor = (id: string) => this.nodeBridge?.getGrant(id);
+    const effectiveMountedAssetIds = projectAssets(
+      project,
+      input.mountedAssetIds ?? task.mountedAssetIds ?? run.mountedAssetIds,
+    );
     if (input.mountedAssetIds) {
       task.mountedAssetIds = input.mountedAssetIds;
     }
@@ -1029,11 +1148,11 @@ export class OrchestrationRuntimeEngine {
           worktreeMode: input.worktreeMode ?? task.worktreeMode,
         },
         onlineNodes,
-        { repoRoot: candidateRepo },
+        { repoRoot: candidateRepo, project, grantFor },
       );
       if (best) {
         targetNodeId = best.nodeId;
-      } else if (effectivePriority !== "idle") {
+      } else if (!project && effectivePriority !== "idle") {
         // Manual non-idle fallback when online nodes exist
         const fallbackCandidates = onlineNodes.filter(
           (n) =>
@@ -1053,7 +1172,16 @@ export class OrchestrationRuntimeEngine {
 
     const now = Date.now();
     const dispatchId = `disp-${randomUUID().slice(0, 8)}`;
-    const mode = input.worktreeMode ?? task.worktreeMode;
+    if (project && !targetNodeId && !input.allowSimulated)
+      throw new ProjectError(403, "No authorized node");
+    const requestedMode = input.worktreeMode ?? task.worktreeMode;
+    const wantsPublish =
+      (task.spec as TaskSpec & { publishBranch?: boolean }).publishBranch ??
+      run.publishBranch;
+    const mode =
+      (project || wantsPublish) && requestedMode === "current"
+        ? "new-child"
+        : requestedMode;
     const slug = slugify(task.title);
     const defaultBranchName =
       mode === "current"
@@ -1127,16 +1255,38 @@ export class OrchestrationRuntimeEngine {
         );
       }
 
+      const targetRoot = input.repoRoot?.trim() || run.repository;
+      if (
+        project &&
+        !pickBestNode(
+          {
+            ...task,
+            preferredDialect: agentDialect,
+            priority: effectivePriority,
+            worktreeMode: mode,
+          },
+          [nodeSummary],
+          { project, grantFor, repoRoot: targetRoot },
+        )
+      )
+        throw new ProjectError(403, "Node not authorized or unavailable");
+      const mirror =
+        project && !repoRootMatchesNode(targetRoot, nodeSummary.repoRoots);
       this.nodeBridge.acquireSlot(targetNodeId, dispatchId);
 
-      const effectiveRepoRoot =
-        (input.repoRoot && input.repoRoot.trim()) ||
-        (run.repository.startsWith("/") ? run.repository : undefined) ||
-        nodeSummary.repoRoots.find(
-          (r) => r === run.repository || r.endsWith(`/${run.repository}`),
-        ) ||
-        nodeSummary.repoRoots[0] ||
-        run.repository;
+      const effectiveRepoRoot = project
+        ? mirror || targetRoot.startsWith("/")
+          ? targetRoot
+          : nodeSummary.repoRoots.find((root) =>
+              repoRootMatchesNode(targetRoot, [root]),
+            )!
+        : (input.repoRoot && input.repoRoot.trim()) ||
+          (run.repository.startsWith("/") ? run.repository : undefined) ||
+          nodeSummary.repoRoots.find(
+            (r) => r === run.repository || r.endsWith(`/${run.repository}`),
+          ) ||
+          nodeSummary.repoRoots[0] ||
+          run.repository;
 
       let provisioned: {
         worktreePath: string;
@@ -1149,7 +1299,10 @@ export class OrchestrationRuntimeEngine {
           "worktree.provision",
           {
             dispatchId,
-            repoRoot: effectiveRepoRoot,
+            ...(project ? { projectId: project.projectId } : {}),
+            ...(mirror
+              ? { repoUrl: project.repoUrl }
+              : { repoRoot: effectiveRepoRoot }),
             baseRef: run.baseBranch,
             branchName: defaultBranchName,
             mode,
@@ -1216,6 +1369,8 @@ export class OrchestrationRuntimeEngine {
         `Constraints: ${task.spec.constraints.join("; ")}`,
         `Required Evidence: ${task.spec.requiredEvidence.join(", ")}`,
       ];
+      if (project?.contextDocMd.trim())
+        promptLines.push("", project.contextDocMd);
       if (extraPromptContext) {
         promptLines.push("", extraPromptContext);
       }
@@ -1227,6 +1382,7 @@ export class OrchestrationRuntimeEngine {
       const gateCommand =
         input.gateCommand ||
         task.spec.gateCommand ||
+        project?.defaultGateCommand ||
         task.spec.requiredEvidence[0] ||
         "pnpm typecheck && pnpm build";
 
@@ -1578,6 +1734,8 @@ export class OrchestrationRuntimeEngine {
    * `dispatch.failed`, `node.preempted`) emitted by a host connected over `/ws/node-bridge`.
    */
   async handleNodeEvent(nodeId: string, frame: NodeEventFrame): Promise<void> {
+    const owner = this.dispatches.get(frame.data.dispatchId);
+    if (owner?.nodeId && owner.nodeId !== nodeId) return;
     switch (frame.event) {
       case "dispatch.log": {
         const data = frame.data;
@@ -2244,9 +2402,17 @@ export class OrchestrationRuntimeEngine {
       run.tenantId,
     );
 
+    const project = run.projectId
+      ? await this.projectSpaceStore?.getProject(
+          run.tenantId ?? DEFAULT_TENANT_ID,
+          run.projectId,
+        )
+      : undefined;
+    // Re-evaluate both admission policies before placing project rework.
     // Prefer the same node if still connected and available; otherwise pick best idle_ready node
     let targetNodeId: string | undefined;
     if (
+      !project &&
       failedDispatch.nodeId &&
       this.nodeBridge?.isConnected(failedDispatch.nodeId)
     ) {
@@ -2268,7 +2434,11 @@ export class OrchestrationRuntimeEngine {
       const best = pickBestNode(
         task,
         this.nodeBridge.listOnlineNodes({ tenantId: run.tenantId }),
-        { repoRoot: failedDispatch.repoRoot || run.repository },
+        {
+          project,
+          grantFor: (id) => this.nodeBridge?.getGrant(id),
+          repoRoot: failedDispatch.repoRoot || run.repository,
+        },
       );
       targetNodeId = best?.nodeId;
     }
@@ -2348,6 +2518,10 @@ export class OrchestrationRuntimeEngine {
     const task = this.tasks.get(dispatch.taskId);
     const run = this.runs.get(dispatch.runId);
     if (!task || !run) throw new Error(`Orphan dispatch: ${input.dispatchId}`);
+    if (dispatch.status === "closed")
+      return this.getPersistedRunSnapshot(run.runId)!;
+    if (input.exitCode !== undefined && input.exitCode !== 0)
+      input = { ...input, gatePassed: false };
 
     if (dispatch.nodeId) {
       this.nodeBridge?.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
@@ -2488,7 +2662,78 @@ export class OrchestrationRuntimeEngine {
     }
 
     // 2. Gate Passed -> Optional Auto-Merge (`worktree.merge` + `worktree.cleanup`)
-    const shouldAutoMerge = Boolean(task.autoMerge ?? run.autoMerge);
+    const project = run.projectId
+      ? await this.projectSpaceStore?.getProject(
+          run.tenantId ?? DEFAULT_TENANT_ID,
+          run.projectId,
+        )
+      : undefined;
+    const shouldAutoMerge = project
+      ? project.status === "active" &&
+        project.allowAutoMerge &&
+        run.autoMerge === true &&
+        task.autoMerge !== false
+      : Boolean(task.autoMerge ?? run.autoMerge);
+    const publish =
+      (task.spec as TaskSpec & { publishBranch?: boolean }).publishBranch ??
+      run.publishBranch;
+    if (
+      !shouldAutoMerge &&
+      input.gatePassed === true &&
+      publish === true &&
+      dispatch.nodeId &&
+      dispatch.worktreeLease.mode !== "current" &&
+      this.nodeBridge
+    ) {
+      const prefix = (project?.publishPrBranchPrefix ?? "aifc/").replace(
+        /\/+$/,
+        "",
+      );
+      const remoteBranch = [prefix, project?.slug, task.taskId]
+        .filter(Boolean)
+        .join("/");
+      const { worktreePath, branchName, baseRef } = dispatch.worktreeLease;
+      try {
+        if (
+          ["main", project?.defaultBranch, baseRef].includes(remoteBranch) ||
+          /[\s~^:?*\[\\]|\.\.|@\{|\/\//.test(remoteBranch)
+        )
+          throw new Error("Invalid remote branch");
+        const result = await this.nodeBridge.request(
+          dispatch.nodeId,
+          "worktree.publish_branch",
+          {
+            projectId: project?.projectId,
+            worktreePath,
+            branchName,
+            baseRef,
+            remoteBranch,
+            title: task.title,
+            summary: input.summary,
+          },
+        );
+        if (result.pushed !== true || result.remoteBranch !== remoteBranch)
+          throw new Error("Push failed");
+        receipt.publishedBranch = result.remoteBranch;
+        if (typeof result.prTitle === "string")
+          receipt.prTitle = result.prTitle;
+        if (typeof result.prBody === "string") receipt.prBody = result.prBody;
+      } catch {
+        await this.emitAudit({
+          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          category: "dispatch",
+          action: "worktree.publish_failed",
+          severity: "warn",
+          actorId: "orchestrator",
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId: dispatch.dispatchId,
+          nodeId: dispatch.nodeId,
+          summary: "Feature branch publication failed",
+        });
+      }
+      if (receipt.publishedBranch) await this.persistRun(run.runId);
+    }
     if (
       shouldAutoMerge &&
       dispatch.worktreeLease.mode !== "current" &&
@@ -3008,7 +3253,31 @@ export class OrchestrationRuntimeEngine {
     if (!this.store) return;
     const snapshot = this.getPersistedRunSnapshot(runId);
     if (!snapshot) return;
-    await this.store.saveRunSnapshot(snapshot);
+    // Persist Run options atomically in the existing per-Run JSON column.
+    // Only serialize known keys, never accept nested options from API callers.
+    const { projectId, projectName, repoUrl, publishBranch, mountedAssetIds } =
+      snapshot.run;
+    const ids =
+      mountedAssetIds || projectId || publishBranch
+        ? {
+            mcpIds: mountedAssetIds?.mcpIds,
+            skillIds: mountedAssetIds?.skillIds,
+            ...(projectId || publishBranch
+              ? {
+                  runOptions: {
+                    projectId,
+                    projectName,
+                    repoUrl,
+                    publishBranch,
+                  },
+                }
+              : {}),
+          }
+        : undefined;
+    await this.store.saveRunSnapshot({
+      ...snapshot,
+      run: { ...snapshot.run, mountedAssetIds: ids },
+    });
   }
 
   private recordMail(

@@ -18,6 +18,7 @@ import type {
   WorktreeIsolationMode,
 } from "@aifc/protocol";
 
+import type { PlacementProject, NodeGrant } from "../db/project-space-store.js";
 import type { PersistedWorkerDispatch } from "../db/orchestration-store.js";
 import type { NodeBridgeRegistry } from "../server/node-bridge-ws.js";
 
@@ -31,6 +32,8 @@ export interface SchedulableTaskDescriptor {
 }
 
 export interface PickBestNodeOptions {
+  project?: PlacementProject;
+  grantFor?: (nodeId: string) => NodeGrant | undefined;
   /** Target repository path or name; overrides `task.repoRoot` if provided. */
   repoRoot?: string;
   /** Node IDs excluded for this placement attempt (e.g. a node that just preempted the task). */
@@ -131,7 +134,29 @@ export function isNodeEligibleForTask(
     ("repoRoot" in task && typeof task.repoRoot === "string"
       ? task.repoRoot
       : undefined);
-  if (targetRepo && !repoRootMatchesNode(targetRepo, node.repoRoots)) {
+  const project = options?.project;
+  if (node.credentialRevoked) return false;
+  if (project) {
+    const grant = options?.grantFor?.(node.nodeId);
+    if (
+      !node.capabilities.supportsWorktree ||
+      project.status !== "active" ||
+      node.tenantId !== project.tenantId ||
+      (grant && grant.tenantId !== project.tenantId) ||
+      (grant?.allowedProjectIds &&
+        !grant.allowedProjectIds.includes(project.projectId)) ||
+      (project.accessPolicy === "allowlist" &&
+        !project.allowedNodeIds.includes(node.nodeId)) ||
+      (project.accessPolicy === "team_only" &&
+        (!project.teamId || grant?.teamId !== project.teamId))
+    )
+      return false;
+    if (
+      !repoRootMatchesNode(targetRepo || project.slug, node.repoRoots) &&
+      !(project.repoUrl && node.capabilities.supportsEphemeralMirror === true)
+    )
+      return false;
+  } else if (targetRepo && !repoRootMatchesNode(targetRepo, node.repoRoots)) {
     return false;
   }
 
@@ -230,6 +255,7 @@ export function pickBestNode(
 // ============================================================================
 
 export interface SchedulableReadyTaskItem {
+  projectId?: string;
   runId: string;
   tenantId?: string;
   repoRoot?: string;
@@ -268,6 +294,9 @@ export interface SchedulerTickResult {
 }
 
 export interface SchedulerRuntimeHost {
+  loadProject?(
+    item: SchedulableReadyTaskItem,
+  ): Promise<PlacementProject | undefined>;
   listSchedulableReadyTasks(
     options?: SchedulerTickOptions,
   ): SchedulableReadyTaskItem[];
@@ -390,10 +419,16 @@ export class IdleAwareScheduler {
 
     const matched: SchedulerMatchRecord[] = [];
     for (const item of candidates) {
+      const project = item.projectId
+        ? await this.host.loadProject?.(item).catch(() => undefined)
+        : undefined;
+      if (item.projectId && !project) continue;
       const onlineNodes = this.nodeBridge.listOnlineNodes({
         tenantId: item.tenantId,
       });
       const best = pickBestNode(item.task, onlineNodes, {
+        project,
+        grantFor: (id) => this.nodeBridge?.getGrant(id),
         repoRoot: item.repoRoot,
         excludeNodeIds: options?.excludeNodeIds,
       });
