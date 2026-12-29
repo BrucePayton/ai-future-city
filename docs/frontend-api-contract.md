@@ -245,7 +245,7 @@ const detail = oc.platformConnected && oc.platformUrl
 | `orchestration.runs.get` | 获取单次编排快照 | `{ runId }` | `OrchestrationRunSnapshot`（同 `GET /api/orchestration/runs/:runId`） |
 | `orchestration.runs.create` | 新建 DAG 编排批次 | `CreateOrchestrationRunInput`（含可选 `projectId, projectName, repoUrl, publishBranch`） | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/runs`） |
 | `orchestration.runs.plan` | 自动拆单生成结构化多阶段 DAG 任务图 | `OrchestrationPlanRequest & { runId: string }`（项目模式可省略 `repoRoot, baseRef`） | `OrchestrationPlanResponse`（同 `POST /api/orchestration/runs/:runId/plan`） |
-| `orchestration.dispatches.start` | 分配 Worktree 租约并启动异构 Worker | `{ runId, taskId, nodeId?, agentDialect?, effort?, priority?, mountedAssetIds?, worktreeMode?, hostPlacement?, keepOpen? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/runs/:runId/dispatches`） |
+| `orchestration.dispatches.start` | 分配 Worktree 租约并启动异构 Worker | `StartDispatchInput` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/runs/:runId/dispatches`） |
 | `orchestration.dispatches.done` | 提交自证回执结算任务（门禁失败触发 Auto-QA 返修或阻塞，通过则可选自动合并并蒸馏 `MEMORY.md`） | `{ dispatchId, commitSha, gateCommand, gatePassed, summary, memoryRuleExtracted? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/done`） |
 | `orchestration.dispatches.escalate` | 存活感知异常升级（区分 `lost` 存活未知防双写 vs `exited` 确认退出） | `{ dispatchId, stopReason: "exited" \| "lost" \| "policy_blocked", detail }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/escalate`） |
 | `orchestration.dispatches.retry` | 安全重派（当 `liveness === "unverifiable"` 时默认拒绝重放） | `{ dispatchId, forceAfterHumanLivenessConfirm? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/dispatches/:dispatchId/retry`） |
@@ -259,7 +259,7 @@ const detail = oc.platformConnected && oc.platformUrl
 
 ## P0 锁定契约：统一鉴权、多租户与 CORS
 
-> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts`、`packages/protocol/src/project-space.ts`、`packages/protocol/src/node-bridge.ts`、`packages/protocol/src/orchestration.ts`、`packages/protocol/src/assets.ts`、`packages/protocol/src/experience.ts` 及 `packages/protocol/src/metrics.ts`）导出，供 `@aifc/backend-gateway`、AIFutureCity Execution Node（`aifc-bridge` / `aifc-node`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
+> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts`、`packages/protocol/src/project-space.ts`、`packages/protocol/src/node-bridge.ts`、`packages/protocol/src/orchestration.ts`、`packages/protocol/src/assets.ts`、`packages/protocol/src/experience.ts`、`packages/protocol/src/expert-bot.ts` 及 `packages/protocol/src/metrics.ts`）导出，供 `@aifc/backend-gateway`、AIFutureCity Execution Node（`aifc-bridge` / `aifc-node`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
 
 ### 1. 网关鉴权与 CORS 环境变量
 
@@ -1044,7 +1044,7 @@ const query = urlObj.searchParams;
 - `GET /api/orchestration/runs?projectId=<id>` 与 `/ws` 的 `orchestration.runs.list` 支持按项目筛选，可叠加 workspaceId。创建 `POST /api/orchestration/runs`（`orchestration.runs.create`）及拆单 `POST /api/orchestration/runs/:runId/plan`（`orchestration.runs.plan`）与返回的 `OrchestrationRun` 共享可选字段 `projectId?: string, projectName?: string, repoUrl?: string, publishBranch?: boolean`，响应沿用上文快照和拆单结构。
 - 创建示例 `{"title":"订单导出","projectId":"proj_orders","publishBranch":true}`，拆单示例 `{"goal":"补充 CSV 导出和单测","projectId":"proj_orders"}`。绑定项目后以服务端名称及仓库地址为准，继承 defaultBranch、defaultGateCommand 和 defaultMcpIds/defaultSkillIds，显式分支、门禁和挂载列表覆盖对应默认项。将 contextDocMd 注入派单 prompt。未绑定项目时保留原有本地路径流程。
 - `worktree.provision` 参数见上表。仅对准入通过且 `supportsEphemeralMirror === true` 的节点下发 repoUrl，此时允许 `repoRoots: []`。节点在 `<cacheDir>/mirrors/<projectId>.git` 创建裸镜像或执行 `git fetch --prune`，从 baseRef 创建隔离工作树。缺少 projectId 时按租户与仓库地址隔离缓存。本地模式仍校验 repoRoot 白名单。
-- `publishBranch` 默认 false。开启后仅在门禁通过、清理前调用 `worktree.publish_branch`。节点校验工作树、分支与项目归属，仅向 origin 推送符合 publishPrBranchPrefix 的特性分支，禁止强推或覆盖 main、默认分支及 baseRef。PR 标题与正文为草稿，不自动创建 PR。
+- `publishBranch` 默认 false。开启后仅在门禁通过、清理前调用 `worktree.publish_branch`。节点校验工作树、分支与项目归属，仅向 origin 推送符合 publishPrBranchPrefix 的特性分支，禁止强推或覆盖 main、默认分支及 baseRef。默认只生成 PR 标题与正文草稿。自动创建条件见 Round 1。
 
 `WorktreePublishBranchParams` 请求与 `WorktreePublishBranchResult` 成功响应示例（同一请求 ID）：
 
@@ -1073,3 +1073,98 @@ aifc-node service print-systemd
 - `join` 调用配对接口，将凭证及连接信息保存到 `~/.aifuturecity/node-credentials.json`，文件权限 `0600`。可指定工作目录。
 - `start` 加载凭证，默认连接 gatewayWsUrl，注册时上报探测结果，按协商心跳周期上报闲忙与槽位。空闲阈值单位为秒，活动窗口按本地时间计算，`--no-preempt` 关闭用户回归抢占，`--repo` 声明本地白名单路径。按 dispatch.execute 的 dialect / command 选择非交互驱动，沿用沙箱和临时挂载清理规则。
 - `doctor` 扫描 PATH 中的 `claude, codex, gemini, agy, openclaw, aider`，输出版本、可用性、非交互能力与沙箱后端状态。`service` 输出对应平台的守护配置。
+
+## Round 1（P4-Core + Auto MR/PR）共享契约
+
+Stage 1 锁定接口与数据结构。以下为后续网关、节点与门户的实现和验收依据。类型从 `@aifc/protocol` 导入。HTTP 沿用 P0 租户鉴权，时间为 Unix 毫秒。成功默认 200，参数非法返回 400，未认证 401，权限不足 403，资源不存在或跨租户 404，状态冲突 409。租户由网关确定。
+
+### 1. 专家 Bot
+
+| 方法与路径 | 请求 | 成功响应 |
+| :--- | :--- | :--- |
+| `GET /api/bots` | 当前租户可见范围，含暂停项 | `{ ok: true, bots: ExpertBot[] }` |
+| `POST /api/bots` | `CreateExpertBotInput` | `{ ok: true, bot: ExpertBot }` |
+| `GET /api/bots/:id` | `:id` 为 botId | `{ ok: true, bot: ExpertBot }` |
+| `PATCH /api/bots/:id` | `UpdateExpertBotInput`，数组整体替换 | `{ ok: true, bot: ExpertBot }` |
+| `DELETE /api/bots/:id` | 无请求体，有项目绑定或活动派单时返回 409 | `{ ok: true, botId: string }` |
+| `GET /api/bots/:id/home` | 完整内容与版本 | `{ ok: true, bundle: BotHomeBundle }` |
+| `POST /api/bots/:id/sync` | `BotHomeCasSyncInput` | `BotHomeCasSyncResult` |
+
+- 创建必填 `slug, name, role, dialect`。slug 匹配 `^[a-z0-9][a-z0-9-]{1,47}$`，同租户唯一，重复返回 409，创建后固定。角色为 `super_agent | specialist | qa_reviewer | sub_agent_template`，执行方言与推理强度沿用 `AgentDialectId` 和 `AgentEffortLevel`。
+- 可更新 `name, role, dialect, model, effort, paused, primaryNodeId, backupNodeIds, mcpIds, skillIds, permissionMode, maxDailyTokens`。默认未暂停，数组默认空，权限默认 `readonly`，另可选 `workspace_write` 或 `approval_required`。节点、资产必须在本租户授权范围内。暂停阻止新派单。
+- 创建可附 `soulMd, memoryMd`，缺省分别使用 `starterBotSoul(name)` 和 `BOT_MEMORY_SEED_INTRO`。后续正文变更只走 sync。服务端生成 ID、时间、版本、行数和可选的绑定项目数。名册摘要 `specialty` 跳过标题和默认提示，取首个正文段落，含省略号最多 120 字符，无正文为 null。
+
+### 2. Bot Home 与版本冲突
+
+`BotHomeBundle = { bot: ExpertBot, topics: BotMemoryTopicDoc[] }`。每个专题含 `botId, topic, contentMd, revision, updatedAt`。本地文件为 `SOUL.md`、`MEMORY.md`、`memory/<topic>.md`，topic 匹配 `^[a-z0-9][a-z0-9-]{0,39}$`，不接受路径或扩展名。
+
+`POST /api/bots/:id/sync` 可同时写入多份文档，例如
+
+```json
+{
+  "expectedSoulRevision": 3,
+  "soulMd": "# Review\n\n检查订单导出边界。",
+  "expectedMemoryRevision": 7,
+  "memoryMd": "导出保留前导零 · from: run-42",
+  "topics": [{ "topic": "csv", "contentMd": "覆盖空行和引号。", "expectedRevision": 0 }]
+}
+```
+
+- 只比较和更新提交的文档。SOUL 与 MEMORY 各自从版本 1 开始，提交正文需携带对应预期版本。专题独立计数，新增用 0，省略 expectedRevision 也仅允许新增。空字符串清空正文，省略保留原值。空变更集、重复 topic、孤立版本或非法版本返回 400。
+- 在同一事务中校验全部版本。成功返回 `{ ok: true, bundle }`，各写入文档版本加一。任一不匹配则全部不写，HTTP 409 返回 `{ ok: false, conflict: true, conflictFields: ["memoryMd", "topics.csv"], bundle }`。字段名为 `soulMd`、`memoryMd` 或 `topics.<topic>`，bundle 为服务器当前完整快照。客户端保留本地修改，展示差异，合并后带新版本重试。
+- 记忆每行一条，新记录在前，来源用 ` · from: ` 分隔。索引及专题在落库、日志和挂载前应用 `redactBotMemorySecrets`，疑似密钥替换为 `[REDACTED]`。禁止主动写入凭证。
+- `memoryLineCount` 计完整索引物理行，保留内部空行，末尾换行不额外计数。派单用 `loadedBotMemoryLines` 取前 200 行，存在余行时用 `botMemoryOmittedNote` 提示数量。提示不计入索引，截断结果不得回写。home 和 sync 返回完整脱敏内容。
+
+### 3. 项目成员与指派
+
+| 方法与路径 | 请求 | 成功响应 |
+| :--- | :--- | :--- |
+| `GET /api/projects/:id/bots` | `:id` 为 projectId | `{ ok: true, bindings: ProjectBotBinding[] }` |
+| `POST /api/projects/:id/bots` | `BindProjectBotInput`，按项目与 botId 新增或更新 | `{ ok: true, binding: ProjectBotBinding }` |
+| `DELETE /api/projects/:id/bots` | 查询参数 `?botId=<id>`，幂等解绑 | `{ ok: true, botId: string }` |
+| `GET /api/projects/:id/roster` | 含暂停与离线成员 | `{ ok: true, roster: BotRosterEntry[] }` |
+
+- 首次绑定必填 botId，teamRole 默认继承 Bot 的 role，`isPrimarySuperAgent` 与 `isPrimaryQaReviewer` 默认 false。更新时省略字段保持原值。两个主岗分别要求对应的 `super_agent` 和 `qa_reviewer` 团队角色，每项目每岗最多一人，指定新人时原子撤销旧标记。解绑保留 Bot 和历史回执。
+- 名册含身份、`address`、全局和团队角色、方言与模型、暂停状态、摘要、主岗标记、主备节点、`activeTargetNodeId`、`availability`、`mcpCount, skillCount, memoryLineCount`，不暴露正文。先检查主节点，再按 backupNodeIds 顺序选择符合项目准入、凭证范围、方言和调度条件的节点。无目标时 ID 为 null，可用性展示主节点状态，缺失时为 `offline`。
+- 门户将 `@bot:csv-review` 解析为规范地址 `bot:csv-review`。创建 Run 的 tasks[] 及 `POST /api/orchestration/runs/:runId/dispatches`（HTTP 路径提供 runId）或 WS `orchestration.dispatches.start` 可传 `assignedBotId` 或 `assignedBotAddress`，同时提供须指向同一项目成员。暂停、未绑定或无合格节点禁止派发，不自动换人。
+- `StartDispatchInput`、`OrchestrationTask`、`WorkerDispatch` 共享可选指派字段及 `routedViaFailover`。网关重验路由，使用备用节点时置 true，实际执行节点见 dispatch.nodeId。未指派时兼容原流程。
+- `dispatch.execute` 可附 `mountedBotHome: { botId, slug, name, role, soulMd, memoryMd }`，仅下发此单需要的人格和限行索引。节点在工作树的 `.aifc-runtime/` 临时挂载，结束、取消或失败均清理，不覆盖本机长期配置。
+
+### 4. 项目自动创建 MR/PR
+
+`ProjectSpace`、`CreateProjectSpaceInput`、`UpdateProjectSpaceInput` 共享以下可选配置。示例为项目 PATCH 请求体。
+
+```json
+{
+  "gitProvider": "gitlab",
+  "gitApiBaseUrl": "https://git.example.com/api/v4",
+  "gitRepoPath": "team/orders",
+  "gitTokenEnvRef": "AIFC_ORDERS_GIT_TOKEN",
+  "autoCreatePr": true
+}
+```
+
+- `gitProvider` 默认 `none`，支持 `github`、`gitlab`、`gitea`。开启自动创建需有效提供方、受信任的 HTTPS API 根地址、与项目匹配的仓库路径（含命名空间）和凭证引用。拒绝含凭证的 URL。仅允许网关批准的租户、仓库和 API 主机组合。
+- `gitTokenEnvRef` 只存经授权的环境变量名（`^[A-Za-z_][A-Za-z0-9_]*$`）。拒绝明文 Token、任意环境变量读取及跨主机转发。网关运行时解析，密钥不得进入项目记录、节点参数、响应、日志或回执。
+- `autoCreatePr` 默认 false。仅当 Run 开启 publishBranch、门禁通过且分支推送成功后，网关才可按此开关创建 GitLab MR 或 GitHub/Gitea PR。源为 publishedBranch，目标为 Run 的 baseBranch，缺省用项目 defaultBranch，复用 prTitle/prBody。重试先按仓库和源、目标分支查找已有开放请求。创建不授予自动合并权限。
+
+| VerificationReceipt.prState | 语义与可选字段 |
+| :--- | :--- |
+| 缺省 | 未发布或旧回执，不能推断已提单 |
+| `draft_only` | 已发布，仅保留标题和正文草稿，无远端提单 |
+| `opened` | 已创建或复用，返回 `prProvider, prUrl, prNumber`，GitLab 使用项目内 IID |
+| `failed` | 自动创建失败，返回 `prProvider` 和脱敏的 `prError`，保留已发布分支与真实门禁结果 |
+
+### 5. @aifc/node-cli 的 Bot 命令
+
+```text
+aifc-node bot register --slug <slug> --name <name> --role <role> --dialect <dialect> [--home <dir>]
+aifc-node bot sync --id <botId> [--home <dir>]
+aifc-node bot list [--project <projectId>]
+```
+
+沿用已配置的网关地址和租户业务鉴权。默认目录为 `~/.aifuturecity/bots/<slug>/`。
+
+- register 调用创建接口，可导入本地人格和索引，随后按 sync 规则上传专题。输出 botId 和规范地址，保存版本基线。slug 冲突禁止覆盖。
+- sync 读取 home，与本地上次同步基线比较，拉取仅远端变化的文件，提交本地变更时使用基线版本。首次同步若已有不同内容，先报告差异。双端冲突或 409 时保留本地文件，输出冲突字段并以非零码退出，禁止盲目重试。
+- list 默认读取租户 Bot 列表，指定项目时读取 roster，展示地址、角色和暂停状态，项目视图附目标节点与可用性。命令成功退出 0，失败退出非零，不打印凭证或记忆正文。

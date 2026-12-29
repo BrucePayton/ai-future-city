@@ -1,3 +1,4 @@
+import type { GitProviderKind } from "./project-space.js";
 import type { MountedAssetIds } from "./assets.js";
 
 /**
@@ -92,12 +93,43 @@ export type VerificationReceipt = {
   publishedBranch?: string;
   prTitle?: string;
   prBody?: string;
+  prUrl?: string;
+  prNumber?: number;
+  prProvider?: GitProviderKind;
+  prState?: "opened" | "draft_only" | "failed";
+  prError?: string;
   reworkAttempt?: number;
   distilledExperienceId?: string;
   verifiedAt: number;
 };
 
-export type OrchestrationTask = {
+type BotAssignment = {
+  assignedBotId?: string;
+  /** Canonical bot:<slug> address, without the mention marker. */
+  assignedBotAddress?: string;
+  routedViaFailover?: boolean;
+};
+
+export type StartDispatchInput = BotAssignment & {
+  runId: string;
+  taskId: string;
+  nodeId?: string;
+  command?: string;
+  repoRoot?: string;
+  gateCommand?: string;
+  assistantId?: string;
+  agentDialect?: AgentDialectId;
+  effort?: AgentEffortLevel;
+  priority?: DispatchPriority;
+  mountedAssetIds?: MountedAssetIds;
+  disableExperienceInjection?: boolean;
+  worktreeMode?: WorktreeIsolationMode;
+  hostPlacement?: HostPlacementTarget;
+  keepOpen?: boolean;
+  allowSimulated?: boolean;
+};
+
+export type OrchestrationTask = BotAssignment & {
   taskId: string;
   runId: string;
   title: string;
@@ -144,7 +176,7 @@ export type WorkerLivenessState =
   | "confirmed_exited"
   | "unverifiable";
 
-export type WorkerDispatch = {
+export type WorkerDispatch = BotAssignment & {
   dispatchId: string;
   runId: string;
   taskId: string;
@@ -255,7 +287,7 @@ export type CreateOrchestrationRunInput = RunProjectOptions & {
   priority?: DispatchPriority;
   mountedAssetIds?: MountedAssetIds;
   disableExperienceInjection?: boolean;
-  tasks?: Array<{
+  tasks?: Array<Pick<BotAssignment, "assignedBotId" | "assignedBotAddress"> & {
     key?: string;
     title: string;
     dependsOnKeys?: string[];

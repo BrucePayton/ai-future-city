@@ -1,3 +1,4 @@
+import type { ExpertBotRole } from "./expert-bot.js";
 import type { MountedDispatchAssets } from "./assets.js";
 import type { DetectedAgentInfo } from "./project-space.js";
 import type { MountedExperienceItem } from "./experience.js";
@@ -295,7 +296,17 @@ export interface WorktreeProvisionResult {
   headSha: string;
 }
 
+export interface MountedBotHomeDescriptor {
+  botId: string;
+  slug: string;
+  name: string;
+  role: ExpertBotRole;
+  soulMd: string;
+  memoryMd: string;
+}
+
 export interface DispatchExecuteParams {
+  mountedBotHome?: MountedBotHomeDescriptor;
   dispatchId: string;
   runId: string;
   taskId: string;

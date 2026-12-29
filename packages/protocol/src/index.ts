@@ -5,3 +5,4 @@ export * from "./metrics.js";
 export * from "./orchestration.js";
 export * from "./node-bridge.js";
 export * from "./project-space.js";
+export * from "./expert-bot.js";

@@ -1,6 +1,12 @@
 import type { NodeCapabilities, NodeHostType } from "./node-bridge.js";
 import type { AgentDialectId } from "./orchestration.js";
 
+export type GitProviderKind = "none" | "github" | "gitlab" | "gitea";
+
+export function isGitProviderKind(value: unknown): value is GitProviderKind {
+  return value === "none" || value === "github" || value === "gitlab" || value === "gitea";
+}
+
 export type ProjectAccessPolicy = "tenant_open" | "team_only" | "allowlist";
 export type ProjectSpaceStatus = "active" | "archived";
 
@@ -19,6 +25,12 @@ export interface ProjectSpace {
   name: string;
   description: string;
   repoUrl: string;
+  gitProvider?: GitProviderKind;
+  gitApiBaseUrl?: string;
+  gitRepoPath?: string;
+  /** Approved gateway environment variable name only. Never store a token value. */
+  gitTokenEnvRef?: string;
+  autoCreatePr?: boolean;
   defaultBranch: string;
   defaultGateCommand: string;
   defaultMcpIds: string[];
