@@ -1387,14 +1387,14 @@ describe("P1 Stage 3 Gateway Verification", () => {
     assert.equal(persistedSkills.items[0].version, "2.1.0");
   });
 
-  it("transparently normalizes legacy 'orca' hostType in both /ws/node-bridge handshakes and historical SQLite rows to 'aifc-node' with zero brand leak", async () => {
+  it("transparently normalizes legacy pre-P1 hostType in both /ws/node-bridge handshakes and historical SQLite rows to 'aifc-node' with zero brand leak", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "aifc-p1-compat-"));
     activeCleanups.push(async () => {
       rmSync(tempDir, { recursive: true, force: true });
     });
     const orchDbPath = join(tempDir, "orchestration.sqlite");
 
-    // Seed a historical pre-P1 SQLite row with host_type = 'orca'
+    // Seed a historical pre-P1 SQLite row with host_type = 'legacy-ide-host'
     const initStore = new SqliteOrchestrationStore(orchDbPath);
     initStore.close();
     const rawDb = new DatabaseSync(orchDbPath);
@@ -1408,7 +1408,7 @@ describe("P1 Stage 3 Gateway Verification", () => {
       .run(
         "historical-pre-p1-node",
         "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
-        "orca",
+        "legacy-ide-host",
         "LegacyBox.local",
       );
     rawDb.close();
@@ -1418,10 +1418,10 @@ describe("P1 Stage 3 Gateway Verification", () => {
       seedDefaultRun: true,
     });
 
-    // Also connect a live node still sending legacy `hostType: "orca"` over WS
+    // Also connect a live node still sending legacy `hostType: "legacy-ide-host"` over WS
     await connectTestNode(gw.wsBaseUrl, {
       nodeId: "live-legacy-client-01",
-      hostType: "orca",
+      hostType: "legacy-ide-host",
     });
 
     const nodesRes = await fetch(`${gw.baseUrl}/api/nodes`);
@@ -1441,6 +1441,6 @@ describe("P1 Stage 3 Gateway Verification", () => {
     const runsRes = await fetch(`${gw.baseUrl}/api/orchestration/runs`);
     const runsText = await runsRes.text();
     assert.ok(runsText.includes("run-aifc-core-01"));
-    assert.ok(!/orca/i.test(runsText));
+    assert.ok(!/legacy-ide-host/i.test(runsText));
   });
 });
