@@ -1,3 +1,18 @@
+import { assembleCapabilities } from "./capability-assembler.js";
+import {
+  NESTED_SUBAGENT_MAX_DEPTH,
+  TEAM_MAIL_HOLD_DURATION_MS,
+  canSendStatusDuringHold,
+  doesTeamMailCreateHold,
+  doesTeamMailWakeRecipient,
+  isReviewVerdictValue,
+  type SubAgentSpawnInput,
+  type SubAgentSpawnResponse,
+  type SubmitReviewVerdictInput,
+  type SubmitReviewVerdictResponse,
+  type ToolApprovalRequestInput,
+  type ToolApprovalRequestResponse,
+} from "@aifc/protocol";
 import type { BotStore } from "../db/bot-store.js";
 import { createGitPr } from "../services/git-pr-service.js";
 import { randomUUID } from "node:crypto";
@@ -127,7 +142,36 @@ export function buildWorkspacePlan(input: WorkspaceDispatchInput) {
   };
 }
 
-const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+export class TeamError extends ProjectError {
+  constructor(
+    status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(status, message);
+  }
+}
+type DispatchCompletion = {
+  dispatchId: string;
+  commitSha: string;
+  changedFiles?: string[];
+  gateCommand: string;
+  gatePassed: boolean;
+  exitCode?: number;
+  backgroundVerification?: string;
+  openBlockers?: string[];
+  summary: string;
+  memoryRuleExtracted?: string;
+};
+type TeamPlan = Omit<OrchestrationPlanResponse, "plannerSource"> & {
+  plannerSource: OrchestrationPlanResponse["plannerSource"] | "super_agent_bot";
+  superAgentBotId?: string;
+};
+function isReviewTask(task: OrchestrationTask) {
+  return /\b(?:qa|review|quality gate|verification)\b|评审|审查|质检|验收/i.test(
+    task.title,
+  );
+}
 const DEFAULT_MAX_REWORK_ATTEMPTS = 2;
 const DEFAULT_LIFECYCLE_GATE = "pnpm typecheck && pnpm build";
 
@@ -140,30 +184,6 @@ function assignment(item: Assignment) {
   return assignedBotId
     ? { assignedBotId, assignedBotAddress, routedViaFailover }
     : undefined;
-}
-
-function projectAssets(
-  project: PlacementProject | undefined,
-  ids?: MountedAssetIds,
-  bot?: ExpertBot,
-) {
-  if (!project) return ids;
-  return {
-    mcpIds: [
-      ...new Set([
-        ...project.defaultMcpIds,
-        ...(bot?.mcpIds ?? []),
-        ...(ids?.mcpIds ?? []),
-      ]),
-    ],
-    skillIds: [
-      ...new Set([
-        ...project.defaultSkillIds,
-        ...(bot?.skillIds ?? []),
-        ...(ids?.skillIds ?? []),
-      ]),
-    ],
-  };
 }
 
 function slugify(value: string): string {
@@ -302,11 +322,13 @@ export function buildLifecycleTasks(
 }
 
 export class OrchestrationRuntimeEngine {
+  private readonly gatewayHttpUrl: string;
   private readonly runs = new Map<string, PersistedOrchestrationRun>();
   private readonly tasks = new Map<string, OrchestrationTask>();
   private readonly dispatches = new Map<string, PersistedWorkerDispatch>();
   private readonly mailbox = new Map<string, OrchestrationMail[]>();
   private readonly needsYou = new Map<string, NeedsYouItem>();
+  private readonly completing = new Set<string>();
   private readonly pendingReworkPrompts = new Map<string, string>();
   private readonly lastTaskFailureSummaries = new Map<string, string>();
 
@@ -446,6 +468,7 @@ export class OrchestrationRuntimeEngine {
   }
 
   constructor(deps?: {
+    gatewayHttpUrl?: string;
     botStore?: BotStore;
     projectSpaceStore?: ProjectSpaceStore;
     openClaw?: OpenClawGatewayService;
@@ -464,6 +487,10 @@ export class OrchestrationRuntimeEngine {
       req: OrchestrationPlanRequest,
     ) => Promise<OrchestrationTask[] | null>;
   }) {
+    const endpoint = new URL(deps?.gatewayHttpUrl || "http://127.0.0.1:3001");
+    if (!["http:", "https:"].includes(endpoint.protocol))
+      throw new Error("Invalid gateway HTTP URL");
+    this.gatewayHttpUrl = endpoint.origin;
     this.botStore = deps?.botStore;
     this.projectSpaceStore =
       deps?.projectSpaceStore ?? deps?.nodeBridge?.projectSpaceStore;
@@ -567,7 +594,10 @@ export class OrchestrationRuntimeEngine {
     try {
       await this.metricsStore.recordAuditEvent(input);
     } catch (err) {
-      console.error("[gateway:orchestrator] Failed to record audit event:", err);
+      console.error(
+        "[gateway:orchestrator] Failed to record audit event:",
+        err,
+      );
     }
   }
 
@@ -604,7 +634,7 @@ export class OrchestrationRuntimeEngine {
       if (!depsSettled) continue;
 
       if (!options?.includeManualReady) {
-        const autoEnabled = Boolean(task.autoSchedule || run.autoSchedule);
+        const autoEnabled = Boolean(task.autoSchedule ?? run.autoSchedule);
         if (!autoEnabled) continue;
       }
 
@@ -677,7 +707,14 @@ export class OrchestrationRuntimeEngine {
   }
 
   listQueue(tenantId: string, status: string, limit: number, offset: number) {
-    const stats = { ready: 0, dispatched: 0, needsYou: 0, settled: 0, failed: 0, total: 0 };
+    const stats = {
+      ready: 0,
+      dispatched: 0,
+      needsYou: 0,
+      settled: 0,
+      failed: 0,
+      total: 0,
+    };
     const items = [];
     for (const task of this.tasks.values()) {
       const run = this.runs.get(task.runId);
@@ -687,21 +724,42 @@ export class OrchestrationRuntimeEngine {
         stats[task.status === "needs_you" ? "needsYou" : task.status]++;
       }
       if (status !== "all" && status !== task.status) continue;
-      const dispatch = task.activeDispatchId ? this.dispatches.get(task.activeDispatchId) : undefined;
+      const dispatch = task.activeDispatchId
+        ? this.dispatches.get(task.activeDispatchId)
+        : undefined;
       items.push({
-        runId: task.runId, runTitle: run.title, taskId: task.taskId, title: task.title,
-        status: task.status, priority: task.priority ?? "normal",
+        runId: task.runId,
+        runTitle: run.title,
+        taskId: task.taskId,
+        title: task.title,
+        status: task.status,
+        priority: task.priority ?? "normal",
         reworkCount: task.reworkCount ?? 0,
-        maxReworkAttempts: task.maxReworkAttempts ?? run.maxReworkAttempts ?? DEFAULT_MAX_REWORK_ATTEMPTS,
+        maxReworkAttempts:
+          task.maxReworkAttempts ??
+          run.maxReworkAttempts ??
+          DEFAULT_MAX_REWORK_ATTEMPTS,
         autoMerge: task.autoMerge ?? run.autoMerge ?? false,
-        dependsOn: task.dependsOn, activeDispatchId: task.activeDispatchId ?? null,
-        nodeId: dispatch?.nodeId ?? null, updatedAt: task.updatedAt,
+        dependsOn: task.dependsOn,
+        activeDispatchId: task.activeDispatchId ?? null,
+        nodeId: dispatch?.nodeId ?? null,
+        updatedAt: task.updatedAt,
       });
     }
-    items.sort((a, b) => b.updatedAt - a.updatedAt || a.taskId.localeCompare(b.taskId));
-    const availableIdleNodes = this.nodeBridge?.listOnlineNodes({ tenantId })
-      .filter(node => resolveEffectiveAvailability(node) === "idle_ready").length ?? 0;
-    return { ok: true, items: items.slice(offset, offset + limit), stats, availableIdleNodes };
+    items.sort(
+      (a, b) => b.updatedAt - a.updatedAt || a.taskId.localeCompare(b.taskId),
+    );
+    const availableIdleNodes =
+      this.nodeBridge
+        ?.listOnlineNodes({ tenantId })
+        .filter((node) => resolveEffectiveAvailability(node) === "idle_ready")
+        .length ?? 0;
+    return {
+      ok: true,
+      items: items.slice(offset, offset + limit),
+      stats,
+      availableIdleNodes,
+    };
   }
 
   listRuns(workspaceId?: string, projectId?: string): PersistedRunSnapshot[] {
@@ -713,7 +771,16 @@ export class OrchestrationRuntimeEngine {
   }
 
   getTargetRun(kind: string, id: string) {
-    const runId = kind === "dispatches" ? this.dispatches.get(id)?.runId : id;
+    const runId =
+      kind === "dispatches"
+        ? this.dispatches.get(id)?.runId
+        : kind === "tasks"
+          ? this.tasks.get(id)?.runId
+          : kind === "mail"
+            ? [...this.mailbox].find(([, list]) =>
+                list.some((m) => m.mailId === id),
+              )?.[0]
+            : id;
     return runId ? this.runs.get(runId) : undefined;
   }
 
@@ -826,7 +893,7 @@ export class OrchestrationRuntimeEngine {
   }): Promise<PersistedRunSnapshot> {
     const now = Date.now();
     const project = await this.activeProject(input.tenantId, input.projectId);
-    const mounts = projectAssets(project, input.mountedAssetIds);
+    const mounts = input.mountedAssetIds;
     const runId = `run-${randomUUID().slice(0, 8)}`;
     const defaultMaxRework =
       input.maxReworkAttempts ?? DEFAULT_MAX_REWORK_ATTEMPTS;
@@ -940,16 +1007,15 @@ export class OrchestrationRuntimeEngine {
       const dependsOn = (t.dependsOnKeys ?? [])
         .map((k) => keyToTaskId.get(k))
         .filter((v): v is string => Boolean(v));
-      const taskMountedAssets = projectAssets(
-        project,
-        t.mountedAssetIds ?? mounts,
-      );
+      const taskMountedAssets = t.mountedAssetIds ?? mounts;
       const taskDisableExp =
         t.disableExperienceInjection ?? input.disableExperienceInjection;
       const task: OrchestrationTask = {
         taskId,
         runId,
         title: t.title,
+        reviewStatus: "not_required",
+        nestedDepth: 0,
         dependsOn,
         ...(bots[idx]
           ? {
@@ -1005,10 +1071,7 @@ export class OrchestrationRuntimeEngine {
       run.tenantId,
     );
 
-    if (
-      defaultAutoSchedule ||
-      rawTasks.some((t) => Boolean(t.autoSchedule))
-    ) {
+    if (defaultAutoSchedule || rawTasks.some((t) => Boolean(t.autoSchedule))) {
       await this.scheduler.tick({ runId, trigger: "run_created" });
       snapshot = this.getPersistedRunSnapshot(runId)!;
     }
@@ -1029,7 +1092,7 @@ export class OrchestrationRuntimeEngine {
       workspaceId?: string;
       priority?: DispatchPriority;
     },
-  ): Promise<OrchestrationPlanResponse> {
+  ): Promise<TeamPlan> {
     const goal = typeof input.goal === "string" ? input.goal.trim() : "";
     if (!goal) {
       throw new Error("Missing planning goal");
@@ -1070,10 +1133,7 @@ export class OrchestrationRuntimeEngine {
       (binding && project.defaultBranch) ||
       run?.baseBranch ||
       "main";
-    const mountedAssetIds = projectAssets(
-      project,
-      input.mountedAssetIds ?? run?.mountedAssetIds,
-    );
+    const mountedAssetIds = input.mountedAssetIds ?? run?.mountedAssetIds;
     const disableExperienceInjection =
       input.disableExperienceInjection ?? run?.disableExperienceInjection;
     const defaultGateCommand =
@@ -1141,7 +1201,7 @@ export class OrchestrationRuntimeEngine {
         repoUrl: project.repoUrl,
       });
     run.publishBranch = (input.publishBranch ?? run.publishBranch) === true;
-    let plannerSource: "llm" | "builtin-lifecycle" = "builtin-lifecycle";
+    let plannerSource: TeamPlan["plannerSource"] = "builtin-lifecycle";
     let plannedTasks: OrchestrationTask[] | null = null;
 
     if (this.llmPlanner) {
@@ -1181,10 +1241,45 @@ export class OrchestrationRuntimeEngine {
           : {}),
       };
 
-      plannedTasks = buildLifecycleTasks(goal, sharedFields, repoRoot, baseRef, defaultGateCommand, now);
+      plannedTasks = buildLifecycleTasks(
+        goal,
+        sharedFields,
+        repoRoot,
+        baseRef,
+        defaultGateCommand,
+        now,
+      );
     }
 
+    const roster =
+      project && this.botStore
+        ? (
+            await this.buildProjectRoster(project.tenantId, project.projectId)
+          ).filter((b) => !b.paused)
+        : [];
+    const lead = roster.find((b) => b.isPrimarySuperAgent);
+    const specialists = roster.filter((b) => b.teamRole === "specialist");
+    const reviewer =
+      roster.find((b) => b.isPrimaryQaReviewer) ??
+      roster.find((b) => b.teamRole === "qa_reviewer");
+    if (lead) plannerSource = "super_agent_bot";
+    let next = 0;
     for (const task of plannedTasks) {
+      task.nestedDepth = 0;
+      task.reviewStatus = "not_required";
+      if (lead) {
+        const member = isReviewTask(task)
+          ? reviewer
+          : specialists.length
+            ? specialists[next++ % specialists.length]
+            : undefined;
+        if (member)
+          Object.assign(task, {
+            assignedBotId: member.botId,
+            assignedBotAddress: member.address,
+            preferredDialect: member.dialect,
+          });
+      }
       this.tasks.set(task.taskId, task);
     }
 
@@ -1222,6 +1317,7 @@ export class OrchestrationRuntimeEngine {
       ok: true,
       runId,
       plannerSource,
+      superAgentBotId: lead?.botId,
       plannedTasks: snapshot.tasks.filter((t) =>
         plannedTasks!.some((p) => p.taskId === t.taskId),
       ),
@@ -1242,6 +1338,8 @@ export class OrchestrationRuntimeEngine {
     if (!task || task.runId !== input.runId) {
       throw new Error(`Task not found in run: ${input.taskId}`);
     }
+    if (task.reviewStatus === "pending_review")
+      throw new ProjectError(409, "Review pending");
     const unmetDeps = task.dependsOn.filter(
       (depId) => this.tasks.get(depId)?.status !== "settled",
     );
@@ -1278,13 +1376,38 @@ export class OrchestrationRuntimeEngine {
       input.priority ?? task.priority ?? "normal";
     const project = await this.activeProject(run.tenantId, run.projectId);
     const grantFor = (id: string) => this.nodeBridge?.getGrant(id);
-    const effectiveMountedAssetIds = projectAssets(
-      project,
-      input.mountedAssetIds ?? task.mountedAssetIds ?? run.mountedAssetIds,
-      bot,
-    );
+    const taskAssets = task.mountedAssetIds ?? run.mountedAssetIds;
+    const overrides = input.mountedAssetIds
+      ? {
+          mcpIds: [
+            ...new Set([
+              ...(taskAssets?.mcpIds ?? []),
+              ...(input.mountedAssetIds.mcpIds ?? []),
+            ]),
+          ],
+          skillIds: [
+            ...new Set([
+              ...(taskAssets?.skillIds ?? []),
+              ...(input.mountedAssetIds.skillIds ?? []),
+            ]),
+          ],
+        }
+      : taskAssets;
+    const { mountedAssets, capabilityManifest, effectiveMountedAssetIds } =
+      await assembleCapabilities(
+        this.assetsStore,
+        run.tenantId ?? DEFAULT_TENANT_ID,
+        project,
+        bot,
+        overrides,
+      );
+    const teamFields = {
+      nestedDepth: task.nestedDepth ?? 0,
+      parentDispatchId: task.spawnedByDispatchId,
+      capabilityManifest,
+    };
     if (input.mountedAssetIds) {
-      task.mountedAssetIds = input.mountedAssetIds;
+      task.mountedAssetIds = overrides;
     }
     if (input.priority) {
       task.priority = input.priority;
@@ -1359,14 +1482,19 @@ export class OrchestrationRuntimeEngine {
     if (queuedReworkContext) {
       this.pendingReworkPrompts.delete(task.taskId);
     }
-    const extraPromptContext = input.promptContext ?? queuedReworkContext;
+    const extraPromptContext =
+      input.promptContext ??
+      queuedReworkContext ??
+      (task.reviewStatus === "changes_requested"
+        ? task.reviewFeedback
+        : undefined);
     const effectiveReworkAttempt =
       input.reworkAttempt ??
       ((task.reworkCount ?? 0) > 0 ? task.reworkCount : undefined);
     const effectiveDisableExp = Boolean(
       input.disableExperienceInjection ??
-        task.disableExperienceInjection ??
-        run.disableExperienceInjection,
+      task.disableExperienceInjection ??
+      run.disableExperienceInjection,
     );
     if (input.disableExperienceInjection !== undefined) {
       task.disableExperienceInjection = input.disableExperienceInjection;
@@ -1454,6 +1582,21 @@ export class OrchestrationRuntimeEngine {
           nodeSummary.repoRoots[0] ||
           run.repository;
 
+      const previous =
+        task.reviewStatus === "changes_requested"
+          ? [...this.dispatches.values()]
+              .reverse()
+              .find(
+                (d) =>
+                  d.taskId === task.taskId &&
+                  d.status === "exited" &&
+                  d.worktreeLease.status === "active",
+              )
+          : undefined;
+      const baseRef =
+        previous?.nodeId === targetNodeId && previous
+          ? previous.worktreeLease.branchName
+          : run.baseBranch;
       let provisioned: {
         worktreePath: string;
         branchName: string;
@@ -1469,7 +1612,7 @@ export class OrchestrationRuntimeEngine {
             ...(mirror
               ? { repoUrl: project.repoUrl }
               : { repoRoot: effectiveRepoRoot }),
-            baseRef: run.baseBranch,
+            baseRef,
             branchName: defaultBranchName,
             mode,
           },
@@ -1484,7 +1627,7 @@ export class OrchestrationRuntimeEngine {
         mode,
         branchName: provisioned.branchName || defaultBranchName,
         worktreePath: provisioned.worktreePath,
-        baseRef: run.baseBranch,
+        baseRef,
         hostPlacement,
         hostLabel: targetNodeId,
         status: "active",
@@ -1492,6 +1635,7 @@ export class OrchestrationRuntimeEngine {
       };
 
       const dispatch: PersistedWorkerDispatch = {
+        ...teamFields,
         dispatchId,
         runId: run.runId,
         taskId: task.taskId,
@@ -1533,6 +1677,7 @@ export class OrchestrationRuntimeEngine {
         Object.assign(task, assignment(dispatch), {
           preferredDialect: bot.dialect,
         });
+      if (task.reviewStatus === "approved") task.reviewStatus = "not_required";
       this.dispatches.set(dispatchId, dispatch);
       task.status = "dispatched";
       task.activeDispatchId = dispatchId;
@@ -1546,6 +1691,7 @@ export class OrchestrationRuntimeEngine {
         `Target: ${task.spec.target}`,
         `Deliverable: ${task.spec.deliverable}`,
         `Constraints: ${task.spec.constraints.join("; ")}`,
+        `Editable paths: ${task.spec.editablePaths.join(", ")}`,
         `Required Evidence: ${task.spec.requiredEvidence.join(", ")}`,
       ];
       if (project?.contextDocMd.trim())
@@ -1583,21 +1729,13 @@ export class OrchestrationRuntimeEngine {
         task.spec.requiredEvidence[0] ||
         "pnpm typecheck && pnpm build";
 
-      const mountedAssets =
-        effectiveMountedAssetIds && this.assetsStore
-          ? await this.assetsStore.resolveMountedAssets(
-              run.tenantId ?? DEFAULT_TENANT_ID,
-              effectiveMountedAssetIds,
-            )
-          : undefined;
-
       this.recordMail({
         runId: run.runId,
         taskId: task.taskId,
         dispatchId,
         from: "coordinator",
         to: `dispatch:${dispatchId}`,
-        type: "handoff",
+        type: "status",
         subject:
           effectiveReworkAttempt !== undefined
             ? `Rework #${effectiveReworkAttempt}: ${task.title} -> ${targetNodeId}`
@@ -1605,7 +1743,7 @@ export class OrchestrationRuntimeEngine {
         body: `Node: ${targetNodeId}\nPriority: ${effectivePriority}\nWorktree: ${lease.worktreePath}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
           extraPromptContext ? `\n\n${extraPromptContext}` : ""
         }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
-        wakesRecipient: true,
+        wakesRecipient: false,
       });
 
       this.recomputeDagAndRunStatus(run.runId);
@@ -1632,6 +1770,14 @@ export class OrchestrationRuntimeEngine {
             worktreePath: provisioned.worktreePath,
             dialect: agentDialect,
             prompt,
+            capabilityManifest,
+            teamRuntimeContext: {
+              gatewayHttpUrl: this.gatewayHttpUrl,
+              runId: run.runId,
+              taskId: task.taskId,
+              dispatchId,
+              nestedDepth: teamFields.nestedDepth,
+            },
             ...(mountedBotHome ? { mountedBotHome } : {}),
             ...(input.command ? { command: input.command } : {}),
             gateCommand,
@@ -1689,6 +1835,10 @@ export class OrchestrationRuntimeEngine {
         },
       });
 
+      if (previous && !previous.keepOpen && previous.nodeId === targetNodeId) {
+        await this.tryCleanupNodeWorktree(previous, "abandoned_cleaned", true);
+        await this.persistRun(run.runId);
+      }
       if (mountedAssets) {
         const mountedCount =
           mountedAssets.mcpServers.length + mountedAssets.skills.length;
@@ -1751,8 +1901,8 @@ export class OrchestrationRuntimeEngine {
     // Path B: Legacy OpenClaw or explicit simulated fallback (never silently fakes a commitSha)
     const canTryOpenClaw = Boolean(
       !input.allowSimulated &&
-        this.openClaw?.isEnabled() &&
-        agentDialect === "openclaw",
+      this.openClaw?.isEnabled() &&
+      agentDialect === "openclaw",
     );
     let runtimeMode: OrchestrationRuntimeMode = canTryOpenClaw
       ? "live"
@@ -1777,6 +1927,7 @@ export class OrchestrationRuntimeEngine {
     };
 
     const dispatch: PersistedWorkerDispatch = {
+      ...teamFields,
       dispatchId,
       runId: run.runId,
       taskId: task.taskId,
@@ -1825,6 +1976,7 @@ export class OrchestrationRuntimeEngine {
       }
     }
 
+    if (task.reviewStatus === "approved") task.reviewStatus = "not_required";
     this.dispatches.set(dispatchId, dispatch);
     task.status = "dispatched";
     task.activeDispatchId = dispatchId;
@@ -1838,7 +1990,7 @@ export class OrchestrationRuntimeEngine {
       dispatchId,
       from: "coordinator",
       to: `dispatch:${dispatchId}`,
-      type: "handoff",
+      type: "status",
       subject:
         effectiveReworkAttempt !== undefined
           ? `Rework #${effectiveReworkAttempt}: ${task.title}`
@@ -1846,7 +1998,7 @@ export class OrchestrationRuntimeEngine {
       body: `Mode: ${runtimeMode}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
         extraPromptContext ? `\n\n${extraPromptContext}` : ""
       }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
-      wakesRecipient: true,
+      wakesRecipient: false,
     });
 
     this.recomputeDagAndRunStatus(run.runId);
@@ -1934,6 +2086,11 @@ export class OrchestrationRuntimeEngine {
   async handleNodeEvent(nodeId: string, frame: NodeEventFrame): Promise<void> {
     const owner = this.dispatches.get(frame.data.dispatchId);
     if (owner?.nodeId && owner.nodeId !== nodeId) return;
+    if (
+      owner &&
+      this.tasks.get(owner.taskId)?.reviewStatus === "pending_review"
+    )
+      return;
     switch (frame.event) {
       case "dispatch.log": {
         const data = frame.data;
@@ -2026,7 +2183,11 @@ export class OrchestrationRuntimeEngine {
           dispatch.worktreeLease.mode !== "current" &&
           dispatch.worktreeLease.status === "active"
         ) {
-          await this.tryCleanupNodeWorktree(dispatch, "abandoned_cleaned", true);
+          await this.tryCleanupNodeWorktree(
+            dispatch,
+            "abandoned_cleaned",
+            true,
+          );
         }
 
         const task = this.tasks.get(dispatch.taskId);
@@ -2037,7 +2198,12 @@ export class OrchestrationRuntimeEngine {
           run?.maxReworkAttempts ??
           DEFAULT_MAX_REWORK_ATTEMPTS;
 
-        if (!isPolicyOrNonRetryable && task && run && currentRework < maxRework) {
+        if (
+          !isPolicyOrNonRetryable &&
+          task &&
+          run &&
+          currentRework < maxRework
+        ) {
           await this.triggerAutoRework({
             run,
             task,
@@ -2088,6 +2254,11 @@ export class OrchestrationRuntimeEngine {
     const run = this.runs.get(dispatch.runId);
     if (!task || !run) return undefined;
 
+    if (
+      task.reviewStatus === "pending_review" ||
+      task.activeDispatchId !== dispatch.dispatchId
+    )
+      return this.getRunSnapshot(run.runId);
     const effectiveNodeId = data.nodeId || dispatch.nodeId || nodeId;
     const now = data.ts || Date.now();
 
@@ -2194,6 +2365,7 @@ export class OrchestrationRuntimeEngine {
     const activeOnNode = [...this.dispatches.values()].filter(
       (d) =>
         d.nodeId === nodeId &&
+        d.liveness !== "confirmed_exited" &&
         (d.status === "working" || d.status === "waiting_reply"),
     );
     for (const dispatch of activeOnNode) {
@@ -2222,6 +2394,8 @@ export class OrchestrationRuntimeEngine {
     if (!run) throw new Error(`Run not found: ${dispatch.runId}`);
 
     const task = this.tasks.get(dispatch.taskId);
+    if (task?.reviewStatus === "pending_review")
+      throw new ProjectError(409, "Review pending");
     const targetLeaseStatus: WorktreeLeaseStatus =
       dispatch.status === "closed"
         ? task?.receipt?.merged === true
@@ -2295,6 +2469,259 @@ export class OrchestrationRuntimeEngine {
     return remoteCleaned;
   }
 
+  async spawnSubagent(
+    input: SubAgentSpawnInput,
+  ): Promise<SubAgentSpawnResponse> {
+    const parent = this.dispatches.get(input.parentDispatchId);
+    if (!parent) throw new ProjectError(404, "Parent dispatch not found");
+    const run = this.runs.get(parent.runId)!;
+    const upstream = this.tasks.get(parent.taskId)!;
+    if (input.runId !== undefined && input.runId !== run.runId)
+      throw new ProjectError(400, "Parent Run mismatch");
+    const nestedDepth = (parent.nestedDepth ?? 0) + 1;
+    if (nestedDepth > NESTED_SUBAGENT_MAX_DEPTH)
+      throw new TeamError(
+        400,
+        "MAX_NESTED_DEPTH_EXCEEDED",
+        "Subagents may nest at most two levels",
+      );
+    if (typeof input.title !== "string" || !input.title.trim())
+      throw new ProjectError(400, "Missing title");
+    if (
+      upstream.activeDispatchId !== parent.dispatchId ||
+      parent.liveness === "confirmed_exited" ||
+      !["working", "waiting_reply"].includes(parent.status)
+    )
+      throw new ProjectError(409, "Parent dispatch is inactive");
+    if (
+      (input.autoDispatch !== undefined &&
+        typeof input.autoDispatch !== "boolean") ||
+      (input.worktreeMode !== undefined &&
+        !["current", "new-child", "new-top-level"].includes(
+          input.worktreeMode,
+        )) ||
+      (input.dialect !== undefined &&
+        ![
+          "codex",
+          "gemini",
+          "claude-code",
+          "deepseek-harness",
+          "openclaw",
+        ].includes(input.dialect)) ||
+      (input.mountedAssetIds !== undefined &&
+        (!input.mountedAssetIds ||
+          typeof input.mountedAssetIds !== "object" ||
+          Array.isArray(input.mountedAssetIds) ||
+          [input.mountedAssetIds.mcpIds, input.mountedAssetIds.skillIds].some(
+            (ids) =>
+              ids !== undefined &&
+              (!Array.isArray(ids) ||
+                ids.some((id) => typeof id !== "string" || !id.trim())),
+          ))) ||
+      [input.target, input.gateCommand, input.command].some(
+        (v) => v !== undefined && typeof v !== "string",
+      )
+    )
+      throw new ProjectError(400, "Invalid spawn options");
+    const paths = input.editablePaths ?? upstream.spec.editablePaths;
+    if (
+      !Array.isArray(paths) ||
+      paths.some(
+        (path) =>
+          typeof path !== "string" ||
+          !path ||
+          path.startsWith("/") ||
+          path.includes("\\") ||
+          path.split("/").includes("..") ||
+          !upstream.spec.editablePaths.some(
+            (allowed) =>
+              allowed === "**" ||
+              allowed === path ||
+              (allowed.endsWith("/**") &&
+                path.startsWith(allowed.slice(0, -2))),
+          ),
+      )
+    )
+      throw new ProjectError(400, "Editable paths exceed parent scope");
+    const project = await this.activeProject(run.tenantId, run.projectId);
+    const bot = await this.resolveBot(run.tenantId, run.projectId, {
+      assignedBotAddress: input.assignedBotAddress,
+    });
+    const now = Date.now();
+    const task: OrchestrationTask = {
+      runId: run.runId,
+      taskId: "task-" + randomUUID(),
+      title: input.title.trim(),
+      nestedDepth,
+      parentTaskId: parent.taskId,
+      spawnedByDispatchId: parent.dispatchId,
+      reviewStatus: "not_required",
+      dependsOn: [],
+      status: "ready",
+      preferredDialect: bot?.dialect ?? input.dialect ?? parent.agentDialect,
+      ...(bot
+        ? {
+            assignedBotId: bot.botId,
+            assignedBotAddress: formatBotAddress(bot.slug),
+          }
+        : {}),
+      worktreeMode: input.worktreeMode ?? "new-child",
+      mountedAssetIds: input.mountedAssetIds,
+      maxReworkAttempts: upstream.maxReworkAttempts,
+      autoMerge: upstream.autoMerge,
+      autoSchedule: false,
+      spec: {
+        ...upstream.spec,
+        target: input.target ?? input.title,
+        deliverable: input.title,
+        editablePaths: paths,
+        gateCommand: input.gateCommand ?? upstream.spec.gateCommand,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.tasks.set(task.taskId, task);
+    this.recomputeDagAndRunStatus(run.runId);
+    await this.persistRun(run.runId);
+    let dispatch: WorkerDispatch | undefined;
+    if (input.autoDispatch !== false && this.nodeBridge) {
+      const best = pickBestNode(
+        task,
+        this.nodeBridge.listOnlineNodes({ tenantId: run.tenantId }),
+        {
+          project,
+          bot,
+          grantFor: (id) => this.nodeBridge?.getGrant(id),
+          repoRoot:
+            run.repository === "ai-future-city" ? undefined : run.repository,
+        },
+      );
+      if (best)
+        dispatch = await this.startDispatch({
+          runId: run.runId,
+          taskId: task.taskId,
+          nodeId: best.nodeId,
+          gateCommand: task.spec.gateCommand,
+          command: input.command,
+        });
+    }
+    if (!dispatch)
+      this.broadcastUpdate(
+        "orchestration.updated",
+        {
+          runId: run.runId,
+          reason: "subagent_spawned",
+          snapshot: this.getRunSnapshot(run.runId),
+        },
+        run.tenantId,
+      );
+    return {
+      ok: true,
+      runId: run.runId,
+      parentTaskId: parent.taskId,
+      nestedDepth,
+      task,
+      dispatch,
+    };
+  }
+
+  async requestToolApproval(
+    dispatchId: string,
+    input: ToolApprovalRequestInput,
+  ): Promise<ToolApprovalRequestResponse> {
+    const d = this.dispatches.get(dispatchId);
+    if (!d) throw new ProjectError(404, "Dispatch not found");
+    if (
+      d.status !== "working" ||
+      this.tasks.get(d.taskId)?.reviewStatus === "pending_review" ||
+      this.completing.has(d.dispatchId)
+    )
+      throw new ProjectError(409, "Dispatch not working");
+    if (!input.toolName?.trim() || !input.reason?.trim())
+      throw new ProjectError(400, "Missing tool name or reason");
+    const mail = await this.sendMail({
+      runId: d.runId,
+      dispatchId,
+      from: "dispatch:" + dispatchId,
+      to: "human-operator",
+      type: "question",
+      subject: "Approve tool " + redactBotMemorySecrets(input.toolName),
+      body: redactBotMemorySecrets(
+        [input.reason, input.argumentsSummary].filter(Boolean).join("\n"),
+      ),
+      options: ["approved", "rejected"],
+      policyGate: true,
+    });
+    const item = [...this.needsYou.values()].find(
+      (n) => n.mailId === mail.mailId,
+    )!;
+    return { ok: true, itemId: item.itemId, status: "pending" };
+  }
+
+  authorizeMail(
+    tenantId: string,
+    claims: Record<string, unknown> | undefined,
+    body: Record<string, unknown>,
+  ) {
+    const run = body.runId
+      ? this.getTargetRun("runs", String(body.runId))
+      : this.getTargetRun("mail", String(body.mailId));
+    if (!run || run.tenantId !== tenantId || (run.projectId && !claims))
+      throw new TeamError(404, "RUN_UNAVAILABLE", "Run unavailable");
+    const actor = claims?.botId;
+    const sender =
+      body.dispatchId ??
+      (typeof body.from === "string" && body.from.startsWith("dispatch:")
+        ? body.from.slice(9)
+        : undefined);
+    if (
+      actor &&
+      sender &&
+      this.dispatches.get(String(sender))?.assignedBotId !== actor
+    )
+      throw new TeamError(403, "SENDER_MISMATCH", "Dispatch sender mismatch");
+    if (claims?.dispatchId && sender && claims.dispatchId !== sender)
+      throw new TeamError(403, "SENDER_MISMATCH", "Dispatch sender mismatch");
+    const replyId = body.replyToMailId ?? body.mailId;
+    if (
+      replyId &&
+      [...this.needsYou.values()].some(
+        (n) =>
+          n.mailId === replyId &&
+          n.reason === "policy_gate" &&
+          n.options?.includes("approved"),
+      ) &&
+      (!claims ||
+        actor ||
+        claims.dispatchId ||
+        claims.role === "bot" ||
+        claims.role === "node")
+    )
+      throw new TeamError(403, "HUMAN_REQUIRED", "Human approval required");
+  }
+
+  private refreshHold(d: PersistedWorkerDispatch) {
+    const mails = this.mailbox.get(d.runId) ?? [];
+    const replies = new Set(mails.map((m) => m.replyToMailId));
+    const hold = mails
+      .slice()
+      .reverse()
+      .find(
+        (m) =>
+          m.dispatchId === d.dispatchId &&
+          doesTeamMailCreateHold(m.type) &&
+          !replies.has(m.mailId) &&
+          m.createdAt + TEAM_MAIL_HOLD_DURATION_MS > Date.now(),
+      );
+    d.holdMailId = hold?.mailId;
+    d.holdExpiresAt = hold
+      ? hold.createdAt + TEAM_MAIL_HOLD_DURATION_MS
+      : undefined;
+    if (d.status === "waiting_reply" || d.status === "working")
+      d.status = hold ? "waiting_reply" : "working";
+    d.updatedAt = Date.now();
+  }
+
   /**
    * Send typed mail in the Reactive Wakeup Mailbox.
    */
@@ -2307,25 +2734,102 @@ export class OrchestrationRuntimeEngine {
     subject: string;
     body: string;
     options?: string[];
+    replyToMailId?: string;
+    policyGate?: boolean;
   }): Promise<OrchestrationMail> {
     const run = this.runs.get(input.runId);
     if (!run) throw new Error(`Run not found: ${input.runId}`);
 
-    const dispatch = input.dispatchId
-      ? this.dispatches.get(input.dispatchId)
+    if (
+      ![
+        "status",
+        "question",
+        "handoff",
+        "review_request",
+        "reply",
+        "review_verdict",
+        "worker_done",
+        "escalation",
+      ].includes(input.type) ||
+      typeof input.body !== "string" ||
+      !input.body.trim() ||
+      typeof input.from !== "string" ||
+      typeof input.to !== "string"
+    )
+      throw new ProjectError(400, "Invalid mail");
+    const explicit =
+      input.dispatchId ??
+      (input.from.startsWith("dispatch:") ? input.from.slice(9) : undefined);
+    const target = input.to.startsWith("dispatch:")
+      ? input.to.slice(9)
       : undefined;
-    const now = Date.now();
-
+    const addressed = input.to.startsWith("bot:")
+      ? [...this.dispatches.values()].find(
+          (d) =>
+            d.runId === run.runId &&
+            d.assignedBotAddress === input.to &&
+            ["working", "waiting_reply"].includes(d.status),
+        )
+      : undefined;
+    const id = explicit ?? target ?? addressed?.dispatchId;
+    const dispatch = id ? this.dispatches.get(id) : undefined;
+    if (
+      (id && dispatch?.runId !== run.runId) ||
+      (target && this.dispatches.get(target)?.runId !== run.runId)
+    )
+      throw new ProjectError(404, "Dispatch not found in Run");
     if (
       dispatch &&
-      input.type === "status" &&
-      dispatch.status === "waiting_reply" &&
-      dispatch.holdExpiresAt &&
-      dispatch.holdExpiresAt > now
-    ) {
-      throw new Error(
-        `MAIL_HOLD_ACTIVE: Dispatch ${dispatch.dispatchId} is waiting on reply to ${dispatch.holdMailId}; status messages are refused until replied.`,
+      explicit &&
+      input.from !== "dispatch:" + explicit &&
+      input.from !== dispatch.assignedBotAddress &&
+      input.from !== "human-operator" &&
+      input.type !== "reply"
+    )
+      throw new ProjectError(403, "Dispatch sender mismatch");
+    if (input.type === "reply") {
+      if (
+        !input.replyToMailId ||
+        !this.mailbox
+          .get(run.runId)
+          ?.some((m) => m.mailId === input.replyToMailId)
+      )
+        throw new ProjectError(404, "Original mail not found in Run");
+      return (
+        await this.replyToMail({
+          mailId: input.replyToMailId,
+          body: input.body,
+          from: input.from,
+        })
+      ).mail;
+    }
+    if (input.type === "review_verdict" && input.replyToMailId)
+      throw new ProjectError(
+        409,
+        "Submit a verdict through the task review endpoint",
       );
+    const now = Date.now();
+    if (input.type === "status") {
+      const messages = this.mailbox.get(run.runId) ?? [];
+      const resolved = new Set(messages.map((m) => m.replyToMailId));
+      const held = messages.some(
+        (m) =>
+          doesTeamMailCreateHold(m.type) &&
+          !resolved.has(m.mailId) &&
+          now < m.createdAt + TEAM_MAIL_HOLD_DURATION_MS &&
+          ((id && m.dispatchId === id) ||
+            (target && m.dispatchId === target) ||
+            (m.to === input.to &&
+              (!id || !m.dispatchId || input.to.startsWith("bot:") || target))),
+      );
+      if (!canSendStatusDuringHold(held))
+        throw new TeamError(
+          409,
+          "HOLD_ACTIVE_REPLY_REQUIRED",
+          "Reply to the outstanding mail before sending status",
+        );
+      if (dispatch?.holdExpiresAt && dispatch.holdExpiresAt <= now)
+        this.refreshHold(dispatch);
     }
 
     // Closed-worker follow-up reopen (stateful follow-up task semantics)
@@ -2349,7 +2853,7 @@ export class OrchestrationRuntimeEngine {
       }
     }
 
-    const wakesRecipient = input.type !== "status";
+    const wakesRecipient = doesTeamMailWakeRecipient(input.type);
     const mail = this.recordMail({
       runId: run.runId,
       taskId: dispatch?.taskId,
@@ -2368,16 +2872,15 @@ export class OrchestrationRuntimeEngine {
     }
 
     let createdNeedsYou: NeedsYouItem | undefined;
+    if (dispatch && doesTeamMailCreateHold(input.type))
+      this.refreshHold(dispatch);
     if (
       dispatch &&
-      input.type === "question" &&
-      input.from.startsWith("dispatch:")
+      ((input.type === "question" &&
+        input.from.startsWith("dispatch:") &&
+        ["human-operator", "coordinator"].includes(input.to)) ||
+        (input.type === "review_request" && input.to === "human-operator"))
     ) {
-      dispatch.status = "waiting_reply";
-      dispatch.holdMailId = mail.mailId;
-      dispatch.holdExpiresAt = now + TWENTY_FOUR_HOURS_MS;
-      dispatch.updatedAt = now;
-
       const task = this.tasks.get(dispatch.taskId);
       if (task) {
         task.status = "needs_you";
@@ -2390,7 +2893,7 @@ export class OrchestrationRuntimeEngine {
         taskId: dispatch.taskId,
         dispatchId: dispatch.dispatchId,
         mailId: mail.mailId,
-        reason: "decision_question",
+        reason: input.policyGate ? "policy_gate" : "decision_question",
         title: input.subject,
         question: input.body,
         options: input.options,
@@ -2451,29 +2954,32 @@ export class OrchestrationRuntimeEngine {
       throw new Error(`Mail not found: ${input.mailId}`);
     }
 
+    if (typeof input.body !== "string" || !input.body.trim())
+      throw new ProjectError(400, "Missing reply");
     const run = this.runs.get(targetMail.runId);
     const now = Date.now();
     const dispatch = targetMail.dispatchId
       ? this.dispatches.get(targetMail.dispatchId)
       : undefined;
 
-    if (dispatch) {
-      dispatch.status = "working";
-      dispatch.liveness = "verified_alive";
-      dispatch.holdMailId = undefined;
-      dispatch.holdExpiresAt = undefined;
-      dispatch.lastOutputSnippet = `Resumed on decision reply: ${input.body.slice(0, 120)}`;
-      dispatch.updatedAt = now;
-
-      const task = this.tasks.get(dispatch.taskId);
-      if (task && task.status === "needs_you") {
-        task.status = "dispatched";
-        task.updatedAt = now;
-      }
-    }
-
     for (const item of this.needsYou.values()) {
       if (item.mailId === targetMail.mailId && item.status === "open") {
+        if (
+          item.reason === "policy_gate" &&
+          item.options?.includes("approved")
+        ) {
+          if (
+            input.from?.startsWith("dispatch:") ||
+            input.from?.startsWith("bot:")
+          )
+            throw new ProjectError(403, "Human approval required");
+          if (
+            !/^(approved?|rejected?|allow|deny|批准|同意|拒绝)$/i.test(
+              input.body.trim(),
+            )
+          )
+            throw new ProjectError(400, "Reply approved or rejected");
+        }
         item.status = "resolved";
         item.resolution = input.body;
         item.resolvedAt = now;
@@ -2493,6 +2999,19 @@ export class OrchestrationRuntimeEngine {
       replyToMailId: targetMail.mailId,
     });
 
+    if (dispatch && doesTeamMailCreateHold(targetMail.type)) {
+      this.refreshHold(dispatch);
+      const task = this.tasks.get(dispatch.taskId);
+      if (
+        task?.status === "needs_you" &&
+        ![...this.needsYou.values()].some(
+          (n) => n.dispatchId === dispatch.dispatchId && n.status === "open",
+        )
+      ) {
+        task.status = "dispatched";
+        task.updatedAt = now;
+      }
+    }
     this.recomputeDagAndRunStatus(targetMail.runId);
     await this.persistRun(targetMail.runId);
     const snapshot = this.getPersistedRunSnapshot(targetMail.runId)!;
@@ -2595,7 +3114,10 @@ export class OrchestrationRuntimeEngine {
         gateCommand: params.gateCommand,
         exitCode: params.exitCode,
         summary: params.summary,
-        reason: "gate_failed",
+        reason:
+          task.reviewStatus === "changes_requested"
+            ? "changes_requested"
+            : "gate_failed",
       },
       run.tenantId,
     );
@@ -2629,15 +3151,27 @@ export class OrchestrationRuntimeEngine {
     }
 
     if (!targetNodeId && this.nodeBridge) {
-      const best = pickBestNode(
+      const bot = await this.resolveBot(
+        run.tenantId,
+        run.projectId,
         task,
-        this.nodeBridge.listOnlineNodes({ tenantId: run.tenantId }),
-        {
-          project,
-          grantFor: (id) => this.nodeBridge?.getGrant(id),
-          repoRoot: failedDispatch.repoRoot || run.repository,
-        },
-      );
+      ).catch((error) => {
+        if (error instanceof ProjectError) return undefined;
+        throw error;
+      });
+      const best =
+        task.assignedBotId && !bot
+          ? undefined
+          : pickBestNode(
+              task,
+              this.nodeBridge.listOnlineNodes({ tenantId: run.tenantId }),
+              {
+                project,
+                bot,
+                grantFor: (id) => this.nodeBridge?.getGrant(id),
+                repoRoot: failedDispatch.repoRoot || run.repository,
+              },
+            );
       targetNodeId = best?.nodeId;
     }
 
@@ -2656,10 +3190,7 @@ export class OrchestrationRuntimeEngine {
         agentDialect: failedDispatch.agentDialect,
         effort: failedDispatch.effort,
         priority: failedDispatch.priority ?? task.priority,
-        mountedAssetIds:
-          failedDispatch.mountedAssetIds ??
-          task.mountedAssetIds ??
-          run.mountedAssetIds,
+        mountedAssetIds: task.mountedAssetIds ?? run.mountedAssetIds,
         disableExperienceInjection:
           failedDispatch.disableExperienceInjection ??
           task.disableExperienceInjection ??
@@ -2695,29 +3226,48 @@ export class OrchestrationRuntimeEngine {
     return snapshot;
   }
 
+  async completeDispatch(
+    input: DispatchCompletion,
+  ): Promise<PersistedRunSnapshot> {
+    if (this.completing.has(input.dispatchId))
+      throw new ProjectError(409, "Receipt already processing");
+    this.completing.add(input.dispatchId);
+    try {
+      return await this.processReceipt(input);
+    } finally {
+      this.completing.delete(input.dispatchId);
+    }
+  }
+
   /**
    * Settle a dispatch (`worker_done`) with a VerificationReceipt.
    * Enforces AIFutureCity's hard completion rule: never mark a reported gate failure settled!
    */
-  async completeDispatch(input: {
-    dispatchId: string;
-    commitSha: string;
-    changedFiles?: string[];
-    gateCommand: string;
-    gatePassed: boolean;
-    exitCode?: number;
-    backgroundVerification?: string;
-    openBlockers?: string[];
-    summary: string;
-    memoryRuleExtracted?: string;
-  }): Promise<PersistedRunSnapshot> {
+  private async processReceipt(
+    input: DispatchCompletion,
+  ): Promise<PersistedRunSnapshot> {
     const dispatch = this.dispatches.get(input.dispatchId);
     if (!dispatch) throw new Error(`Dispatch not found: ${input.dispatchId}`);
     const task = this.tasks.get(dispatch.taskId);
     const run = this.runs.get(dispatch.runId);
     if (!task || !run) throw new Error(`Orphan dispatch: ${input.dispatchId}`);
-    if (dispatch.status === "closed")
+    if (
+      dispatch.status === "closed" ||
+      task.reviewStatus === "pending_review" ||
+      task.reviewStatus === "approved" ||
+      task.activeDispatchId !== dispatch.dispatchId ||
+      dispatch.status === "exited"
+    )
       return this.getPersistedRunSnapshot(run.runId)!;
+    if (
+      [...this.needsYou.values()].some(
+        (n) =>
+          n.dispatchId === dispatch.dispatchId &&
+          n.reason === "policy_gate" &&
+          n.status === "open",
+      )
+    )
+      throw new ProjectError(409, "Tool approval pending");
     if (input.exitCode !== undefined && input.exitCode !== 0)
       input = { ...input, gatePassed: false };
 
@@ -2859,12 +3409,226 @@ export class OrchestrationRuntimeEngine {
       return snapshot;
     }
 
+    const project = run.projectId
+      ? await this.projectSpaceStore?.getProject(
+          run.tenantId ?? DEFAULT_TENANT_ID,
+          run.projectId,
+        )
+      : undefined;
+    const roster =
+      project?.requireQaReview && this.botStore
+        ? await this.buildProjectRoster(project.tenantId, project.projectId)
+        : [];
+    const assignedReviewer = roster.some(
+      (b) => b.botId === dispatch.assignedBotId && b.teamRole === "qa_reviewer",
+    );
+    if (project?.requireQaReview && !(assignedReviewer && isReviewTask(task))) {
+      const reviewer = roster.find(
+        (b) =>
+          b.isPrimaryQaReviewer &&
+          b.teamRole === "qa_reviewer" &&
+          !b.paused &&
+          b.botId !== dispatch.assignedBotId &&
+          b.dialect !== dispatch.agentDialect,
+      );
+      task.reviewStatus = "pending_review";
+      task.reviewerBotId = reviewer?.botId;
+      task.reviewerBotAddress = reviewer?.address;
+      task.reviewerDispatchId = reviewer
+        ? [...this.dispatches.values()].find(
+            (candidate) =>
+              candidate.runId === run.runId &&
+              candidate.assignedBotId === reviewer.botId &&
+              candidate.status === "working" &&
+              this.tasks.get(candidate.taskId)?.activeDispatchId ===
+                candidate.dispatchId,
+          )?.dispatchId
+        : undefined;
+      dispatch.liveness = "confirmed_exited";
+      await this.sendMail({
+        runId: run.runId,
+        dispatchId: dispatch.dispatchId,
+        from: "dispatch:" + dispatch.dispatchId,
+        to: reviewer?.address ?? "human-operator",
+        type: "review_request",
+        subject: "Review " + task.title,
+        body: [
+          reviewer
+            ? "Review the verified changes."
+            : "No eligible independent QA reviewer. Assign a reviewer or review manually.",
+          "Task: " + task.taskId,
+          "Commit: " + receipt.commitSha,
+          receipt.summary,
+          ...receipt.changedFiles,
+        ].join("\n"),
+      });
+      return this.getPersistedRunSnapshot(run.runId)!;
+    }
+    task.reviewStatus = "not_required";
+    return this.settleVerified(run, task, dispatch, receipt);
+  }
+
+  async submitReviewVerdict(
+    taskId: string,
+    input: SubmitReviewVerdictInput,
+    actorBotId?: string,
+  ): Promise<SubmitReviewVerdictResponse> {
+    if (
+      !isReviewVerdictValue(input.verdict) ||
+      !input.summary?.trim() ||
+      (input.blockingIssues !== undefined &&
+        (!Array.isArray(input.blockingIssues) ||
+          input.blockingIssues.some((i) => typeof i !== "string")))
+    )
+      throw new ProjectError(400, "Invalid verdict");
+    const task = this.tasks.get(taskId);
+    if (!task) throw new ProjectError(404, "Task not found");
+    const d =
+      task.activeDispatchId && this.dispatches.get(task.activeDispatchId);
+    if (
+      !d ||
+      task.reviewStatus !== "pending_review" ||
+      !task.receipt?.gatePassed
+    )
+      throw new ProjectError(409, "No pending review");
+    const run = this.runs.get(task.runId)!;
+    const receipt = task.receipt;
+    if (
+      (actorBotId && actorBotId !== task.reviewerBotId) ||
+      (input.reviewerBotId !== undefined &&
+        input.reviewerBotId !== task.reviewerBotId) ||
+      (task.reviewerBotId && task.reviewerBotId === d.assignedBotId)
+    )
+      throw new ProjectError(403, "Reviewer mismatch");
+    if (task.reviewerBotId && run.projectId) {
+      const roster = await this.buildProjectRoster(
+        run.tenantId ?? DEFAULT_TENANT_ID,
+        run.projectId,
+      );
+      if (
+        task.reviewStatus !== "pending_review" ||
+        task.activeDispatchId !== d.dispatchId ||
+        !roster.some(
+          (b) =>
+            b.botId === task.reviewerBotId &&
+            b.isPrimaryQaReviewer &&
+            !b.paused &&
+            b.dialect !== d.agentDialect,
+        )
+      )
+        throw new ProjectError(409, "Review assignment changed");
+    }
+    const reviewerDispatchId =
+      input.reviewerDispatchId ?? task.reviewerDispatchId;
+    if (reviewerDispatchId !== undefined) {
+      const reviewer = this.dispatches.get(reviewerDispatchId);
+      if (
+        !reviewer ||
+        reviewer.runId !== task.runId ||
+        !task.reviewerBotId ||
+        reviewer.assignedBotId !== task.reviewerBotId ||
+        reviewer.agentDialect === d.agentDialect ||
+        this.tasks.get(reviewer.taskId)?.activeDispatchId !==
+          reviewer.dispatchId ||
+        !["working", "waiting_reply"].includes(reviewer.status) ||
+        (task.reviewerDispatchId &&
+          task.reviewerDispatchId !== reviewer.dispatchId)
+      )
+        throw new ProjectError(409, "Stale reviewer dispatch");
+      task.reviewerDispatchId = reviewer.dispatchId;
+    }
+    const request = this.mailbox
+      .get(task.runId)
+      ?.slice()
+      .reverse()
+      .find(
+        (m) =>
+          m.type === "review_request" &&
+          m.dispatchId === d.dispatchId &&
+          m.to === (task.reviewerBotAddress ?? "human-operator"),
+      );
+    if (!request) throw new ProjectError(409, "Missing review request");
+    for (const item of this.needsYou.values()) {
+      if (item.mailId === request.mailId && item.status === "open") {
+        item.status = "resolved";
+        item.resolvedAt = Date.now();
+        item.resolution = input.verdict;
+      }
+    }
+    const feedback = [input.summary, ...(input.blockingIssues ?? [])].join(
+      "\n",
+    );
+    task.reviewFeedback = feedback;
+    task.reviewStatus = input.verdict;
+    task.updatedAt = Date.now();
+    const mail = this.recordMail({
+      type: "review_verdict",
+      runId: task.runId,
+      taskId,
+      dispatchId: d.dispatchId,
+      replyToMailId: request.mailId,
+      from: request.to,
+      to: request.from,
+      subject: input.verdict,
+      body: feedback,
+      wakesRecipient: true,
+    });
+    this.refreshHold(d);
+    this.broadcastUpdate(
+      "orchestration.wakeup",
+      { runId: task.runId, dispatchId: d.dispatchId, mail },
+      run.tenantId,
+    );
+    if (input.verdict === "approved") {
+      await this.settleVerified(run, task, d, receipt);
+      return { ok: true, task, reworkTriggered: false };
+    }
+    if (
+      (task.reworkCount ?? 0) >=
+      (task.maxReworkAttempts ??
+        run.maxReworkAttempts ??
+        DEFAULT_MAX_REWORK_ATTEMPTS)
+    ) {
+      await this.escalateDispatch(
+        {
+          dispatchId: d.dispatchId,
+          stopReason: "policy_blocked",
+          detail: feedback,
+        },
+        "rework_exhausted",
+      );
+      return { ok: true, task, reworkTriggered: false };
+    }
+    await this.triggerAutoRework({
+      run,
+      task,
+      failedDispatch: d,
+      gateCommand: receipt.gateCommand,
+      exitCode: 1,
+      summary:
+        "QA changes requested for " + receipt.commitSha + ": " + input.summary,
+      openBlockers: input.blockingIssues,
+    });
+    const reworkDispatch = task.activeDispatchId
+      ? this.dispatches.get(task.activeDispatchId)
+      : undefined;
+    return { ok: true, task, reworkTriggered: true, reworkDispatch };
+  }
+
+  private async settleVerified(
+    run: PersistedOrchestrationRun,
+    task: OrchestrationTask,
+    dispatch: PersistedWorkerDispatch,
+    receipt: VerificationReceipt,
+  ) {
+    const now = Date.now();
+    const currentRework = task.reworkCount ?? 0;
     if (dispatch.assignedBotId && this.botStore) {
       try {
         await this.botStore.appendBotMemoryFact(
           run.tenantId ?? DEFAULT_TENANT_ID,
           dispatch.assignedBotId,
-          input.summary,
+          receipt.summary,
           run.runId,
         );
       } catch {
@@ -2899,7 +3663,7 @@ export class OrchestrationRuntimeEngine {
       run.publishBranch;
     if (
       !shouldAutoMerge &&
-      input.gatePassed === true &&
+      receipt.gatePassed === true &&
       publish === true &&
       dispatch.nodeId &&
       dispatch.worktreeLease.mode !== "current" &&
@@ -2929,7 +3693,7 @@ export class OrchestrationRuntimeEngine {
             baseRef,
             remoteBranch,
             title: task.title,
-            summary: input.summary,
+            summary: receipt.summary,
           },
         );
         if (result.pushed !== true || result.remoteBranch !== remoteBranch)
@@ -2965,7 +3729,7 @@ export class OrchestrationRuntimeEngine {
             receipt.publishedBranch,
             run.baseBranch || project.defaultBranch,
             receipt.prTitle ?? task.title,
-            receipt.prBody ?? input.summary,
+            receipt.prBody ?? receipt.summary,
           );
           Object.assign(receipt, result);
           await this.persistRun(run.runId);
@@ -3055,7 +3819,7 @@ export class OrchestrationRuntimeEngine {
           mailId: conflictMail.mailId,
           reason: "merge_conflict",
           title: `Auto-merge conflict: ${task.title}`,
-          question: `Gate passed at ${input.commitSha}, but merging ${dispatch.worktreeLease.branchName} into ${run.baseBranch} hit conflicts in [${conflictSummary}]. Worktree is preserved at ${dispatch.worktreeLease.worktreePath} for manual resolution.`,
+          question: `Gate passed at ${receipt.commitSha}, but merging ${dispatch.worktreeLease.branchName} into ${run.baseBranch} hit conflicts in [${conflictSummary}]. Worktree is preserved at ${dispatch.worktreeLease.worktreePath} for manual resolution.`,
           retryAllowed: true,
           status: "open",
           createdAt: Date.now(),
@@ -3105,7 +3869,7 @@ export class OrchestrationRuntimeEngine {
       }
 
       receipt.merged = true;
-      receipt.mergeCommitSha = mergeCommitSha || input.commitSha;
+      receipt.mergeCommitSha = mergeCommitSha || receipt.commitSha;
 
       await this.emitAudit({
         tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
@@ -3155,10 +3919,10 @@ export class OrchestrationRuntimeEngine {
       taskId: task.taskId,
       dispatchId: dispatch.dispatchId,
       nodeId: dispatch.nodeId,
-      summary: `Task "${task.title}" passed verification gate (${input.gateCommand}) after ${currentRework} rework(s)`,
+      summary: `Task "${task.title}" passed verification gate (${receipt.gateCommand}) after ${currentRework} rework(s)`,
       metadata: {
-        commitSha: receipt.mergeCommitSha ?? input.commitSha,
-        gateCommand: input.gateCommand,
+        commitSha: receipt.mergeCommitSha ?? receipt.commitSha,
+        gateCommand: receipt.gateCommand,
         reworkCount: currentRework,
         leaseStatus: dispatch.worktreeLease.status,
       },
@@ -3199,14 +3963,14 @@ export class OrchestrationRuntimeEngine {
           dialect: dispatch.agentDialect,
           taskTitle: task.title,
           taskTarget: task.spec.target,
-          summary: input.summary,
-          changedFiles: input.changedFiles ?? [],
-          gateCommand: input.gateCommand,
+          summary: receipt.summary,
+          changedFiles: receipt.changedFiles ?? [],
+          gateCommand: receipt.gateCommand,
           gatePassed: true,
-          commitSha: receipt.mergeCommitSha ?? input.commitSha,
+          commitSha: receipt.mergeCommitSha ?? receipt.commitSha,
           reworkCount: currentRework,
           previousFailureSummary,
-          memoryRuleExtracted: input.memoryRuleExtracted,
+          memoryRuleExtracted: receipt.memoryRuleExtracted,
         });
         receipt.distilledExperienceId = distilledEntry.entry.id;
         task.distilledExperienceId = distilledEntry.entry.id;
@@ -3223,9 +3987,7 @@ export class OrchestrationRuntimeEngine {
           dispatchId: dispatch.dispatchId,
           nodeId: dispatch.nodeId,
           summary: `Auto-distilled ${
-            distilledEntry.entry.reworkRecovered
-              ? "rework-recovered "
-              : ""
+            distilledEntry.entry.reworkRecovered ? "rework-recovered " : ""
           }experience "${distilledEntry.entry.title}" (${distilledEntry.entry.id})`,
           metadata: {
             experienceId: distilledEntry.entry.id,
@@ -3243,8 +4005,8 @@ export class OrchestrationRuntimeEngine {
     }
 
     dispatch.lastOutputSnippet = receipt.merged
-      ? `Settled & merged (${receipt.mergeCommitSha}) · ${input.gateCommand} passed`
-      : `Settled (${input.commitSha}) · ${input.gateCommand} passed`;
+      ? `Settled & merged (${receipt.mergeCommitSha}) · ${receipt.gateCommand} passed`
+      : `Settled (${receipt.commitSha}) · ${receipt.gateCommand} passed`;
 
     for (const item of this.needsYou.values()) {
       if (
@@ -3253,7 +4015,7 @@ export class OrchestrationRuntimeEngine {
         item.status === "open"
       ) {
         item.status = "resolved";
-        item.resolution = `Settled at ${receipt.mergeCommitSha ?? input.commitSha}`;
+        item.resolution = `Settled at ${receipt.mergeCommitSha ?? receipt.commitSha}`;
         item.resolvedAt = now;
       }
     }
@@ -3265,8 +4027,8 @@ export class OrchestrationRuntimeEngine {
       from: `dispatch:${dispatch.dispatchId}`,
       to: "coordinator",
       type: "worker_done",
-      subject: `Settled: ${task.title} (${receipt.mergeCommitSha ?? input.commitSha})`,
-      body: `${input.summary}\nGate: ${input.gateCommand} (PASS)${
+      subject: `Settled: ${task.title} (${receipt.mergeCommitSha ?? receipt.commitSha})`,
+      body: `${receipt.summary}\nGate: ${receipt.gateCommand} (PASS)${
         receipt.merged ? `\nAuto-Merge SHA: ${receipt.mergeCommitSha}` : ""
       }\nWorktree: ${
         dispatch.worktreeLease.status === "merged_cleaned"
@@ -3280,7 +4042,7 @@ export class OrchestrationRuntimeEngine {
 
     if (
       this.assistantConfig &&
-      (input.memoryRuleExtracted || input.summary)
+      (receipt.memoryRuleExtracted || receipt.summary)
     ) {
       this.assistantConfig.appendMemoryEntry(
         dispatch.assistantId,
@@ -3288,9 +4050,9 @@ export class OrchestrationRuntimeEngine {
         {
           id: `mem-${randomUUID().slice(0, 8)}`,
           runId: run.runId,
-          summary: input.summary,
-          ruleExtracted: input.memoryRuleExtracted,
-          commitSha: receipt.mergeCommitSha ?? input.commitSha,
+          summary: receipt.summary,
+          ruleExtracted: receipt.memoryRuleExtracted,
+          commitSha: receipt.mergeCommitSha ?? receipt.commitSha,
           createdAt: now,
         },
       );
@@ -3352,17 +4114,22 @@ export class OrchestrationRuntimeEngine {
   /**
    * Liveness-aware escalation (`lost` vs `exited` vs `policy_blocked`).
    */
-  async escalateDispatch(input: {
-    dispatchId: string;
-    stopReason: "exited" | "lost" | "policy_blocked";
-    detail: string;
-  }): Promise<PersistedRunSnapshot> {
+  async escalateDispatch(
+    input: {
+      dispatchId: string;
+      stopReason: "exited" | "lost" | "policy_blocked";
+      detail: string;
+    },
+    reasonOverride?: "rework_exhausted",
+  ): Promise<PersistedRunSnapshot> {
     const dispatch = this.dispatches.get(input.dispatchId);
     if (!dispatch) throw new Error(`Dispatch not found: ${input.dispatchId}`);
     const task = this.tasks.get(dispatch.taskId);
     const run = this.runs.get(dispatch.runId);
     if (!task) throw new Error(`Task not found: ${dispatch.taskId}`);
 
+    if (task.reviewStatus === "pending_review")
+      throw new ProjectError(409, "Review pending");
     if (dispatch.nodeId) {
       this.nodeBridge?.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
     }
@@ -3400,11 +4167,13 @@ export class OrchestrationRuntimeEngine {
       taskId: dispatch.taskId,
       dispatchId: dispatch.dispatchId,
       mailId: mail.mailId,
-      reason: isLost
-        ? "liveness_unverifiable"
-        : input.stopReason === "policy_blocked"
-          ? "policy_gate"
-          : "worker_exited",
+      reason:
+        reasonOverride ??
+        (isLost
+          ? "liveness_unverifiable"
+          : input.stopReason === "policy_blocked"
+            ? "policy_gate"
+            : "worker_exited"),
       title: isLost
         ? `Liveness Unverifiable: ${dispatch.dispatchId}`
         : `Worker Exited Without worker_done: ${dispatch.dispatchId}`,
@@ -3455,6 +4224,8 @@ export class OrchestrationRuntimeEngine {
     }
 
     const now = Date.now();
+    if (this.tasks.get(prev.taskId)?.reviewStatus === "pending_review")
+      throw new ProjectError(409, "Review pending");
     await this.tryCleanupNodeWorktree(prev, "abandoned_cleaned", true);
     prev.worktreeLease.status = "abandoned_cleaned";
     prev.worktreeLease.cleanedAt = now;
@@ -3492,7 +4263,7 @@ export class OrchestrationRuntimeEngine {
       agentDialect: prev.agentDialect,
       effort: prev.effort,
       priority: prev.priority,
-      mountedAssetIds: prev.mountedAssetIds,
+      mountedAssetIds: this.tasks.get(prev.taskId)?.mountedAssetIds,
       disableExperienceInjection: prev.disableExperienceInjection,
       worktreeMode: prev.worktreeLease.mode,
       hostPlacement: prev.worktreeLease.hostPlacement,
@@ -3781,7 +4552,7 @@ export class OrchestrationRuntimeEngine {
       status: "waiting_reply",
       liveness: "verified_alive",
       holdMailId,
-      holdExpiresAt: Date.now() + TWENTY_FOUR_HOURS_MS,
+      holdExpiresAt: Date.now() + TEAM_MAIL_HOLD_DURATION_MS,
       keepOpen: false,
       followUpCount: 0,
       lastOutputSnippet:

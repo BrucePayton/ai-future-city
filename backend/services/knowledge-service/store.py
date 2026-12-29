@@ -11,6 +11,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -875,6 +876,7 @@ class KnowledgeExperienceStore:
         return top_hits
 
 
+_STORE_LOCK = threading.Lock()
 _ACTIVE_STORE: KnowledgeExperienceStore | None = None
 _ACTIVE_STORE_PATH: str | None = None
 
@@ -885,12 +887,14 @@ def get_store() -> KnowledgeExperienceStore:
     env_path = os.environ.get("AIFC_KNOWLEDGE_DB_PATH")
     base_dir = Path(__file__).resolve().parent
     target_path = env_path or str(base_dir / "data" / "knowledge.sqlite")
-    if _ACTIVE_STORE is None or _ACTIVE_STORE_PATH != target_path:
-        if _ACTIVE_STORE is not None:
-            try:
-                _ACTIVE_STORE.close()
-            except Exception:
-                pass
-        _ACTIVE_STORE = KnowledgeExperienceStore(target_path)
-        _ACTIVE_STORE_PATH = target_path
-    return _ACTIVE_STORE
+    # Concurrent first requests must not open two WAL connections during setup.
+    with _STORE_LOCK:
+        if _ACTIVE_STORE is None or _ACTIVE_STORE_PATH != target_path:
+            if _ACTIVE_STORE is not None:
+                try:
+                    _ACTIVE_STORE.close()
+                except Exception:
+                    pass
+            _ACTIVE_STORE = KnowledgeExperienceStore(target_path)
+            _ACTIVE_STORE_PATH = target_path
+        return _ACTIVE_STORE

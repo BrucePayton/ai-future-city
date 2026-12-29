@@ -28,6 +28,25 @@ class KnowledgeServiceTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
 
+    def test_crystallize(self) -> None:
+        data = {"title": "Cache: stale", "rootCause": "missing key",
+                "solution": "add key", "pitfalls": ["avoid reuse"], "tags": ["cache"],
+                "repoPattern": "orders", "dialect": "codex"}
+        entry = self.client.post("/experience", json=data).json()["entry"]
+        path = f"/experience/{entry['id']}/crystallize"
+        response = self.client.post(path)
+        self.assertEqual(response.status_code, 200)
+        md = response.json()["contentMd"]
+        for token in ["---", "name:", 'version: "1.0.0"', 'description: "Cache: stale"',
+                      'tags: ["cache"]', "## When to Use", "## Root Cause & Anti-Pitfalls",
+                      "## Step-by-Step Procedure", "## Verification Checklist",
+                      "orders", "codex", "missing key", "add key", "avoid reuse"]:
+            self.assertIn(token, md)
+        self.assertEqual(self.client.post(path + "?tenantId=other").status_code, 404)
+
+    def test_crystallize_missing(self) -> None:
+        self.assertEqual(self.client.post("/experience/missing/crystallize").status_code, 404)
+
     def test_healthz(self) -> None:
         resp = self.client.get("/healthz")
         self.assertEqual(resp.status_code, 200)

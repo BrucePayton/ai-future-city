@@ -258,6 +258,7 @@ const persistAssistantsData = pgPool
     : () => saveAssistantsState(snapshotAssistantsState(), assistantsDataPath);
 
 const orchestration = new OrchestrationRuntimeEngine({
+  gatewayHttpUrl: env.publicGatewayUrl || `http://127.0.0.1:${env.port}`,
   botStore,
   projectSpaceStore,
   openClaw,

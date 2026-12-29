@@ -686,6 +686,7 @@ CREATE TABLE IF NOT EXISTS project_spaces (
   git_provider TEXT NOT NULL DEFAULT 'none', git_api_base_url TEXT NOT NULL DEFAULT '',
   git_repo_path TEXT NOT NULL DEFAULT '', git_token_env_ref TEXT NOT NULL DEFAULT '',
   auto_create_pr BOOLEAN NOT NULL DEFAULT FALSE,
+  require_qa_review BOOLEAN NOT NULL DEFAULT FALSE,
   allow_auto_merge BOOLEAN NOT NULL, publish_pr_branch_prefix TEXT NOT NULL,
   status TEXT NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   UNIQUE (tenant_id, slug)

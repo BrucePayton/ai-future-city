@@ -174,7 +174,39 @@ function normalizePriority(raw: unknown): DispatchPriority {
   return "normal";
 }
 
-type DispatchExtraMetadata = {
+// Keep the optional team fields in existing JSON columns on both databases.
+function taskTeam(t: Partial<OrchestrationTask>) {
+  const {
+    parentTaskId,
+    spawnedByDispatchId,
+    nestedDepth,
+    reviewStatus,
+    reviewerBotId,
+    reviewerBotAddress,
+    reviewerDispatchId,
+    reviewFeedback,
+  } = t;
+  return {
+    parentTaskId,
+    spawnedByDispatchId,
+    nestedDepth,
+    reviewStatus,
+    reviewerBotId,
+    reviewerBotAddress,
+    reviewerDispatchId,
+    reviewFeedback,
+  };
+}
+
+function dispatchTeam({
+  parentDispatchId,
+  nestedDepth,
+  capabilityManifest,
+}: PersistedWorkerDispatch) {
+  return { parentDispatchId, nestedDepth, capabilityManifest };
+}
+
+type DispatchExtraMetadata = Partial<ReturnType<typeof dispatchTeam>> & {
   repoRoot?: string;
   runtimeMode?: OrchestrationRuntimeMode;
   sessionId?: string;
@@ -262,6 +294,9 @@ function mapRunRow(row: Record<string, unknown>): PersistedOrchestrationRun {
 }
 
 function mapTaskRow(row: Record<string, unknown>): OrchestrationTask {
+  const { team, ...spec } = parseJsonValue<
+    TaskSpec & { team?: Partial<OrchestrationTask> }
+  >(row.spec_json, DEFAULT_TASK_SPEC);
   const receipt = parseJsonValue<VerificationReceipt | null>(
     row.receipt_json,
     null,
@@ -279,7 +314,8 @@ function mapTaskRow(row: Record<string, unknown>): OrchestrationTask {
     runId: String(row.run_id),
     title: String(row.title || ""),
     dependsOn: parseJsonValue<string[]>(row.depends_on_json, []),
-    spec: parseJsonValue<TaskSpec>(row.spec_json, DEFAULT_TASK_SPEC),
+    spec,
+    ...taskTeam(team ?? {}),
     preferredDialect: String(
       row.preferred_dialect || "openclaw",
     ) as AgentDialectId,
@@ -316,6 +352,11 @@ function mapDispatchRow(row: Record<string, unknown>): PersistedWorkerDispatch {
   const meta = parseJsonValue<DispatchExtraMetadata>(row.metadata_json, {});
   const holdExpiresAt = toOptionalNumber(row.hold_expires_at);
   return {
+    ...(meta.parentDispatchId
+      ? { parentDispatchId: meta.parentDispatchId }
+      : {}),
+    nestedDepth: meta.nestedDepth ?? 0,
+    capabilityManifest: meta.capabilityManifest,
     dispatchId: String(row.dispatch_id),
     runId: String(row.run_id),
     taskId: String(row.task_id),
@@ -342,9 +383,7 @@ function mapDispatchRow(row: Record<string, unknown>): PersistedWorkerDispatch {
       DEFAULT_WORKTREE_LEASE,
     ),
     status: String(row.status || "working") as WorkerDispatchStatus,
-    liveness: String(
-      row.liveness || "verified_alive",
-    ) as WorkerLivenessState,
+    liveness: String(row.liveness || "verified_alive") as WorkerLivenessState,
     ...(row.hold_mail_id ? { holdMailId: String(row.hold_mail_id) } : {}),
     ...(holdExpiresAt !== undefined ? { holdExpiresAt } : {}),
     keepOpen: Boolean(row.keep_open),
@@ -399,8 +438,7 @@ function mapNeedsYouRow(row: Record<string, unknown>): NeedsYouItem {
     ...(options && Array.isArray(options) ? { options } : {}),
     retryAllowed: Boolean(row.retry_allowed),
     status: (row.status === "resolved" ? "resolved" : "open") as
-      | "open"
-      | "resolved",
+      "open" | "resolved",
     ...(row.resolution !== null && row.resolution !== undefined
       ? { resolution: String(row.resolution) }
       : {}),
@@ -559,7 +597,9 @@ function ensureSqliteColumn(
     name?: string;
   }>;
   if (!rows.some((r) => r.name === columnName)) {
-    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition}`);
+    db.exec(
+      `ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDefinition}`,
+    );
   }
 }
 
@@ -825,7 +865,7 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
           t.runId,
           t.title,
           JSON.stringify(t.dependsOn ?? []),
-          JSON.stringify(t.spec),
+          JSON.stringify({ ...t.spec, team: taskTeam(t) }),
           t.preferredDialect,
           t.worktreeMode,
           t.status,
@@ -838,7 +878,9 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
           t.requeueCount ?? 0,
           t.priority ?? "normal",
           t.mountedAssetIds ? JSON.stringify(t.mountedAssetIds) : null,
-          t.injectedExperienceIds ? JSON.stringify(t.injectedExperienceIds) : null,
+          t.injectedExperienceIds
+            ? JSON.stringify(t.injectedExperienceIds)
+            : null,
           t.distilledExperienceId ?? null,
           t.disableExperienceInjection ? 1 : 0,
           t.createdAt,
@@ -928,6 +970,7 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
 
   private runUpsertDispatchStmt(d: PersistedWorkerDispatch): void {
     const meta: DispatchExtraMetadata = {
+      ...dispatchTeam(d),
       ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
       ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
       ...(d.sessionId ? { sessionId: d.sessionId } : {}),
@@ -1386,7 +1429,7 @@ export class PgOrchestrationStore implements IOrchestrationStore {
             t.runId,
             t.title,
             JSON.stringify(t.dependsOn ?? []),
-            JSON.stringify(t.spec),
+            JSON.stringify({ ...t.spec, team: taskTeam(t) }),
             t.preferredDialect,
             t.worktreeMode,
             t.status,
@@ -1412,6 +1455,7 @@ export class PgOrchestrationStore implements IOrchestrationStore {
 
       for (const d of dispatches) {
         const meta: DispatchExtraMetadata = {
+          ...dispatchTeam(d),
           ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
           ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
           ...(d.sessionId ? { sessionId: d.sessionId } : {}),
@@ -1546,6 +1590,7 @@ export class PgOrchestrationStore implements IOrchestrationStore {
 
   async upsertDispatch(d: PersistedWorkerDispatch): Promise<void> {
     const meta: DispatchExtraMetadata = {
+      ...dispatchTeam(d),
       ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
       ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
       ...(d.sessionId ? { sessionId: d.sessionId } : {}),

@@ -40,6 +40,7 @@ const defaults = {
   gitRepoPath: "",
   gitTokenEnvRef: "",
   autoCreatePr: false,
+  requireQaReview: false,
   allowAutoMerge: false,
   publishPrBranchPrefix: "aifc/",
   status: "active",
@@ -149,6 +150,7 @@ export class ProjectSpaceStore {
       "git_repo_path",
       "git_token_env_ref",
       "auto_create_pr",
+      "require_qa_review",
     ]) {
       const definition = ddl
         .split(/[,\n]/)

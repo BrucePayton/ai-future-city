@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -289,3 +290,36 @@ def record_experience_hit(
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Experience not found: {entry_id}")
     return {"ok": True, "entry": updated}
+
+
+@router.post("/{entry_id}/crystallize")
+def crystallize(entry_id: str, tenantId: str | None = None,
+                name: str | None = None, version: str = "1.0.0") -> dict[str, object]:
+    entry = get_store().get_entry(entry_id)
+    if entry is None or (tenantId is not None and entry["tenantId"] != tenantId):
+        raise HTTPException(status_code=404, detail="Experience not found")
+    fields = {"name": name or f"experience-{entry_id}", "version": version,
+              "description": entry["title"], "tags": entry["tags"]}
+    header = "\n".join(f"{k}: {json.dumps(v, ensure_ascii=False, separators=(',', ':'))}"
+                       for k, v in fields.items())
+    pitfalls = "".join(f"\n- {p}" for p in entry["pitfalls"])
+    content = f"""---
+{header}
+---
+
+## When to Use
+{entry['title']} (repo: {entry['repoPattern']}, dialect: {entry['dialect']})
+
+## Root Cause & Anti-Pitfalls
+{entry['rootCause']}
+{pitfalls}
+
+## Step-by-Step Procedure
+1. Reproduce the issue in an isolated workspace.
+2. {entry['solution']}
+
+## Verification Checklist
+- [ ] Confirm the original failure no longer reproduces.
+- [ ] Run the repository checks and record the results.
+"""
+    return {"ok": True, "sourceExperienceId": entry_id, "contentMd": content}

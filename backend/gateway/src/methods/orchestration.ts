@@ -285,6 +285,7 @@ export function createOrchestrationMethods(deps: {
         from?: string;
         to?: string;
         type?: OrchestrationMailType;
+        replyToMailId?: string;
         subject?: string;
         body?: string;
         options?: string[];
@@ -295,10 +296,17 @@ export function createOrchestrationMethods(deps: {
       const mail = await orchestration.sendMail({
         runId: p.runId,
         dispatchId: p.dispatchId,
-        from: p.from || "human-operator",
+        replyToMailId: p.replyToMailId,
+        from:
+          p.from ||
+          (p.dispatchId && p.type !== "reply"
+            ? "dispatch:" + p.dispatchId
+            : "human-operator"),
         to:
           p.to ||
-          (p.dispatchId ? `dispatch:${p.dispatchId}` : "coordinator"),
+          (p.from === "human-operator" && p.dispatchId
+            ? `dispatch:${p.dispatchId}`
+            : "coordinator"),
         type: p.type ?? "handoff",
         subject: p.subject || "Workspace steering message",
         body: p.body,

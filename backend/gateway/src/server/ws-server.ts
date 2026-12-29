@@ -1,3 +1,5 @@
+import { DEFAULT_TENANT_ID } from "../tenant-context.js";
+import { TeamError } from "../collaboration/orchestrator.js";
 import type http from "node:http";
 
 import { WebSocketServer } from "ws";
@@ -74,6 +76,11 @@ export function attachGatewayWebSocketServer(params: {
   const clientSubscriptions = new Map<any, { tenantId?: string; userId?: string }>();
 
   wss.on("connection", (socket, req) => {
+    const token = extractWsToken(req);
+    const verified = token
+      ? verifyJwtHs256(token, authConfig.jwtSecret)
+      : undefined;
+    const claims = verified?.ok ? verified.claims : undefined;
     if (authConfig.mode === "enforce") {
       const originHeader =
         typeof req?.headers.origin === "string"
@@ -92,11 +99,7 @@ export function attachGatewayWebSocketServer(params: {
         }
       }
 
-      const token = extractWsToken(req);
-      const verified = token
-        ? verifyJwtHs256(token, authConfig.jwtSecret)
-        : { ok: false as const, error: "Missing token" };
-      if (!verified.ok) {
+      if (!claims) {
         socket.close(4401, "Unauthorized");
         return;
       }
@@ -244,6 +247,19 @@ export function attachGatewayWebSocketServer(params: {
           return;
         }
 
+        if (
+          frame.method === "orchestration.mail.send" ||
+          frame.method === "orchestration.mail.reply"
+        ) {
+          const body = (frame.params ?? {}) as Record<string, unknown>;
+          params.orchestration?.authorizeMail(
+            claims?.tenantId ?? DEFAULT_TENANT_ID,
+            claims,
+            frame.method === "orchestration.mail.reply"
+              ? { mailId: body.mailId }
+              : body,
+          );
+        }
         const result = await router.handle(frame.method, frame.params);
         socket.send(
           JSON.stringify({
@@ -260,7 +276,7 @@ export function attachGatewayWebSocketServer(params: {
             id: frame.id,
             ok: false,
             error: {
-              code: "METHOD_ERROR",
+              code: error instanceof TeamError ? error.code : "METHOD_ERROR",
               message: error instanceof Error ? error.message : String(error),
             },
           } satisfies GatewayResponseFrame),

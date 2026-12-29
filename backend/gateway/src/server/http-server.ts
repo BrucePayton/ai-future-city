@@ -1,3 +1,11 @@
+import { TeamError } from "../collaboration/orchestrator.js";
+import { tidyUpBotMemory } from "../collaboration/memory-tidyup.js";
+import { crystallizeSkill } from "../collaboration/crystallize-skill.js";
+import type {
+  SubAgentSpawnInput,
+  SubmitReviewVerdictInput,
+  ToolApprovalRequestInput,
+} from "@aifc/protocol";
 import { BotStore } from "../db/bot-store.js";
 import { ProjectSpaceStore, ProjectError } from "../db/project-space-store.js";
 import http from "node:http";
@@ -251,6 +259,7 @@ export function createHttpServer(deps: {
   const orchestrationEngine =
     deps.orchestration ??
     new OrchestrationRuntimeEngine({
+      gatewayHttpUrl: deps.publicGatewayUrl,
       openClaw: deps.openClaw,
       assistantConfig: deps.assistantConfig,
       persistAssistantsData: deps.persistAssistantsData,
@@ -399,7 +408,7 @@ export function createHttpServer(deps: {
     const revokeRoute = pathname.match(/^\/api\/nodes\/([^/]+)\/revoke$/);
     const pairing = pathname === "/api/nodes/pair" && req.method === "POST";
     const botRoute = pathname.match(
-      /^\/api\/bots(?:\/([^/]+)(?:\/(home|sync))?)?$/,
+      /^\/api\/bots(?:\/([^/]+)(?:\/(home|sync|tidy-up))?)?$/,
     );
     const teamRoute = pathname.match(
       /^\/api\/projects\/([^/]+)\/(bots|roster)(?:\/([^/]+))?$/,
@@ -462,6 +471,8 @@ export function createHttpServer(deps: {
           const method = req.method;
           if (botRoute) {
             const [, id, action] = botRoute;
+            if (action === "tidy-up" && method === "POST")
+              return tidyUpBotMemory(bots, id, { ...body, tenantId: tenant });
             if (action === "home" && method === "GET")
               return { ok: true, bundle: await bots.getBotHome(tenant, id) };
             if (action === "sync" && method === "POST") {
@@ -2509,7 +2520,7 @@ export function createHttpServer(deps: {
     // ========================================
     if (pathname.startsWith("/api/orchestration")) {
       const target = pathname.match(
-        /^\/api\/orchestration\/(runs|dispatches)\/([^/]+)/,
+        /^\/api\/orchestration\/(runs|dispatches|tasks|mail)\/([^/]+)/,
       );
       const targetRun = !target
         ? undefined
@@ -2519,6 +2530,67 @@ export function createHttpServer(deps: {
         (!authCtx.authenticated || targetRun.tenantId !== authCtx.tenantId)
       ) {
         writeError(res, authCtx.authenticated ? 404 : 401, "Run unavailable");
+        return;
+      }
+      const teamPath = pathname.match(
+        /^\/api\/orchestration\/(?:runs\/([^/]+)\/mail|tasks\/([^/]+)\/review-verdict|dispatches\/([^/]+)\/tool-approval|subagents\/spawn)$/,
+      );
+      if (req.method === "POST" && teamPath) {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            const [, runId, taskId, dispatchId] = teamPath;
+            const run = target
+              ? targetRun
+              : orchestrationEngine.getTargetRun(
+                  "dispatches",
+                  String(body.parentDispatchId),
+                );
+            if (!run || run.tenantId !== authCtx.tenantId)
+              throw new ProjectError(404, "Run unavailable");
+            if (run.projectId && !authCtx.authenticated)
+              throw new ProjectError(401, "Authentication required");
+            if (runId) {
+              orchestrationEngine.authorizeMail(
+                authCtx.tenantId,
+                authCtx.claims,
+                { ...body, runId },
+              );
+              return {
+                ok: true,
+                ...(await orchestrationHandlers["orchestration.mail.send"]({
+                  ...body,
+                  runId,
+                })),
+              };
+            }
+            if (taskId) {
+              const actor =
+                authCtx.claims?.botId ??
+                (authCtx.role === "admin" ? undefined : authCtx.sub);
+              const reviewerDispatch = authCtx.claims?.dispatchId;
+              if (
+                reviewerDispatch &&
+                reviewerDispatch !== body.reviewerDispatchId
+              )
+                throw new ProjectError(403, "Reviewer dispatch mismatch");
+              return orchestrationEngine.submitReviewVerdict(
+                taskId,
+                body as unknown as SubmitReviewVerdictInput,
+                typeof actor === "string" ? actor : undefined,
+              );
+            }
+            if (dispatchId)
+              return orchestrationEngine.requestToolApproval(
+                dispatchId,
+                body as unknown as ToolApprovalRequestInput,
+              );
+            return orchestrationEngine.spawnSubagent(
+              body as unknown as SubAgentSpawnInput,
+            );
+          },
+          res,
+        );
         return;
       }
       if (req.method === "GET" && pathname === "/api/orchestration/queue") {
@@ -2709,7 +2781,14 @@ export function createHttpServer(deps: {
       if (req.method === "POST" && pathname === "/api/orchestration/mail") {
         void handleJsonBody(
           req,
-          async (body) => orchestrationHandlers["orchestration.mail.send"](body),
+          async (body) => {
+            orchestrationEngine.authorizeMail(
+              authCtx.tenantId,
+              authCtx.claims,
+              body,
+            );
+            return orchestrationHandlers["orchestration.mail.send"](body);
+          },
           res,
         );
         return;
@@ -2721,11 +2800,18 @@ export function createHttpServer(deps: {
       if (mailReplyMatch && req.method === "POST") {
         void handleJsonBody(
           req,
-          async (body) =>
-            orchestrationHandlers["orchestration.mail.reply"]({
-              ...(body && typeof body === "object" ? body : {}),
-              mailId: mailReplyMatch[1],
-            }),
+          async (body) => {
+            const mailId = mailReplyMatch[1];
+            orchestrationEngine.authorizeMail(
+              authCtx.tenantId,
+              authCtx.claims,
+              { mailId },
+            );
+            return orchestrationHandlers["orchestration.mail.reply"]({
+              ...body,
+              mailId,
+            });
+          },
           res,
         );
         return;
@@ -2759,6 +2845,29 @@ export function createHttpServer(deps: {
     // P2 Experience Compounding Flywheel API (`/api/experiences/*`)
     // ========================================
     if (pathname.startsWith("/api/experiences")) {
+      const crystallize = pathname.match(
+        /^\/api\/experiences\/([^/]+)\/crystallize-skill$/,
+      );
+      if (crystallize && req.method === "POST") {
+        void handleJsonBody(
+          req,
+          async (body) => {
+            await botsReady;
+            if (!authCtx.authenticated && body.autoBindBotIds)
+              throw new ProjectError(401, "Authentication required");
+            return crystallizeSkill(
+              experienceStore,
+              assetsStore,
+              bots,
+              authCtx.tenantId,
+              decodeURIComponent(crystallize[1]),
+              body,
+            );
+          },
+          res,
+        );
+        return;
+      }
       const respondExperienceResult = async (
         statusCode: number,
         fn: () => Promise<unknown>,
@@ -3413,6 +3522,16 @@ async function handleJsonBody(
     res.end(JSON.stringify(result));
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    if (error instanceof TeamError) {
+      res.writeHead(error.status, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: { code: error.code, message: msg },
+        }),
+      );
+      return;
+    }
     if (error instanceof ProjectError)
       return writeError(res, error.status, msg);
     console.error("[gateway] API error:", msg);

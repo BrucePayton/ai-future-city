@@ -303,6 +303,20 @@ export class BotStore {
       ).map(bot),
     );
   }
+  bindSkill(tenant: string, ids: string[], skillId: string) {
+    return this.transaction(async (q) => {
+      for (const id of [...ids].sort()) {
+        const prior = await this.read(q, tenant, id, true);
+        const skillIds = [...new Set([...prior.skillIds, skillId])];
+        await q(
+          "UPDATE expert_bots SET settings_json=?,updated_at=? WHERE bot_id=?",
+          settings({ ...prior, skillIds }),
+          Date.now(),
+          id,
+        );
+      }
+    }, true);
+  }
   updateBot(tenant: string, id: string, i: UpdateExpertBotInput) {
     return this.transaction(async (q) => {
       check(Object.keys(i).every((k) => settingsKeys.some((key) => key === k)));
