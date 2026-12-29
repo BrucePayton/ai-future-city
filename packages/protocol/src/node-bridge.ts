@@ -1,4 +1,5 @@
 import type { MountedDispatchAssets } from "./assets.js";
+import type { DetectedAgentInfo } from "./project-space.js";
 import type { MountedExperienceItem } from "./experience.js";
 import type {
   AgentDialectId,
@@ -124,6 +125,10 @@ export interface NodeCapabilities {
   supportsWorktree: boolean;
   sandboxBackends: SandboxBackend[];
   maxConcurrentSlots: number;
+  supportsEphemeralMirror?: boolean;
+  detectedAgents?: DetectedAgentInfo[];
+  os?: string;
+  arch?: string;
 }
 
 export type NodeActiveStatus = "idle" | "busy" | "draining";
@@ -239,6 +244,9 @@ export interface NodeSummary {
   repoRoots: string[];
   lastHeartbeatAt: number;
   connected?: boolean;
+  credentialRevoked?: boolean;
+  os?: string;
+  arch?: string;
   updatedAt?: number;
 }
 
@@ -257,6 +265,7 @@ export type NodeRpcMethod =
   | "dispatch.cancel"
   | "dispatch.probe"
   | "worktree.merge"
+  | "worktree.publish_branch"
   | "worktree.cleanup";
 
 export const NODE_RPC_METHODS: readonly NodeRpcMethod[] = [
@@ -265,16 +274,20 @@ export const NODE_RPC_METHODS: readonly NodeRpcMethod[] = [
   "dispatch.cancel",
   "dispatch.probe",
   "worktree.merge",
+  "worktree.publish_branch",
   "worktree.cleanup",
 ] as const;
 
-export interface WorktreeProvisionParams {
+export type WorktreeProvisionParams = {
   dispatchId: string;
-  repoRoot: string;
+  projectId?: string;
   baseRef: string;
   branchName: string;
   mode: WorktreeIsolationMode;
-}
+} & (
+  | { repoRoot: string; repoUrl?: never }
+  | { repoUrl: string; repoRoot?: never }
+);
 
 export interface WorktreeProvisionResult {
   worktreePath: string;
@@ -341,6 +354,27 @@ export interface WorktreeMergeResult {
   conflictFiles?: string[];
 }
 
+export interface WorktreePublishBranchParams {
+  projectId?: string;
+  repoRoot?: string;
+  repoUrl?: string;
+  worktreePath: string;
+  branchName: string;
+  remoteBranch: string;
+  baseRef?: string;
+  title?: string;
+  summary?: string;
+}
+
+export interface WorktreePublishBranchResult {
+  pushed: boolean;
+  remoteBranch: string;
+  headSha: string;
+  prTitle?: string;
+  prBody?: string;
+  error?: string;
+}
+
 export interface WorktreeCleanupParams {
   repoRoot: string;
   worktreePath: string;
@@ -358,6 +392,7 @@ export interface NodeRpcParamsMap {
   "dispatch.cancel": DispatchCancelParams;
   "dispatch.probe": DispatchProbeParams;
   "worktree.merge": WorktreeMergeParams;
+  "worktree.publish_branch": WorktreePublishBranchParams;
   "worktree.cleanup": WorktreeCleanupParams;
 }
 
@@ -367,6 +402,7 @@ export interface NodeRpcResultMap {
   "dispatch.cancel": DispatchCancelResult;
   "dispatch.probe": DispatchProbeResult;
   "worktree.merge": WorktreeMergeResult;
+  "worktree.publish_branch": WorktreePublishBranchResult;
   "worktree.cleanup": WorktreeCleanupResult;
 }
 
@@ -598,6 +634,21 @@ export function isNodeRegisterFrame(frame: unknown): frame is NodeRegisterFrame 
     Array.isArray(caps.sandboxBackends) &&
     caps.sandboxBackends.every(isSandboxBackend) &&
     typeof caps.maxConcurrentSlots === "number" &&
+    (caps.supportsEphemeralMirror === undefined ||
+      typeof caps.supportsEphemeralMirror === "boolean") &&
+    (caps.os === undefined || typeof caps.os === "string") &&
+    (caps.arch === undefined || typeof caps.arch === "string") &&
+    (caps.detectedAgents === undefined ||
+      (Array.isArray(caps.detectedAgents) &&
+        caps.detectedAgents.every(
+          (agent) =>
+            isRecord(agent) &&
+            typeof agent.dialect === "string" &&
+            typeof agent.binary === "string" &&
+            (agent.version === undefined || typeof agent.version === "string") &&
+            typeof agent.available === "boolean" &&
+            typeof agent.supportsNonInteractive === "boolean",
+        ))) &&
     (frame.availability === undefined ||
       isNodeAvailability(frame.availability)) &&
     (frame.telemetry === undefined || isNodeIdleTelemetry(frame.telemetry))
@@ -650,13 +701,23 @@ export function isNodeHeartbeatFrame(
 export function isNodeRpcRequestFrame(
   frame: unknown,
 ): frame is NodeRpcRequestFrame {
-  return (
-    isRecord(frame) &&
-    frame.type === "req" &&
-    typeof frame.id === "string" &&
-    isNodeRpcMethod(frame.method) &&
-    isRecord(frame.params)
-  );
+  if (
+    !isRecord(frame) ||
+    frame.type !== "req" ||
+    typeof frame.id !== "string" ||
+    !isNodeRpcMethod(frame.method) ||
+    !isRecord(frame.params)
+  ) {
+    return false;
+  }
+  if (frame.method === "worktree.provision") {
+    const { repoRoot, repoUrl } = frame.params;
+    return (
+      (typeof repoRoot === "string" && !!repoRoot.trim() && repoUrl === undefined) ||
+      (typeof repoUrl === "string" && !!repoUrl.trim() && repoRoot === undefined)
+    );
+  }
+  return true;
 }
 
 export function isNodeRpcResponseFrame(

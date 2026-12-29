@@ -241,10 +241,10 @@ const detail = oc.platformConnected && oc.platformUrl
 | `openclaw.chat.send` | 发送聊天 | `{ sessionKey?, message?, idempotencyKey?, usePlatformPersona?, assistantId?, taskPrice? }` | 流式结果通过 event 回传。`sessionKey` 以 `training-` 开头时从后缀解析 `assistantId`；亦可显式传 `assistantId`。若配置了 Persona，会前缀到 message。策略拒绝时同 `openclaw.tasks.dispatch`。传 `usePlatformPersona: true` 或 `sessionKey` 以 `training-` 开头时，使用平台人格 OpenClaw（18790）；否则使用主连接（18789）。 |
 | `workspace.list` | 工作区列表 | `{}` | `{ workspaces: [...] }` |
 | `tools.list` | 平台工具列表 | `{}` | `{ tools: [...] }` |
-| `orchestration.runs.list` | 编排批次列表（Run + Task DAG + Dispatch + Mailbox + NeedsYou） | `{ workspaceId? }` | `{ runs: OrchestrationRunSnapshot[] }`（同 `GET /api/orchestration/runs`） |
+| `orchestration.runs.list` | 编排批次列表（Run + Task DAG + Dispatch + Mailbox + NeedsYou） | `{ workspaceId?, projectId? }` | `{ runs: OrchestrationRunSnapshot[] }`（同 `GET /api/orchestration/runs`） |
 | `orchestration.runs.get` | 获取单次编排快照 | `{ runId }` | `OrchestrationRunSnapshot`（同 `GET /api/orchestration/runs/:runId`） |
-| `orchestration.runs.create` | 新建 DAG 编排批次 | `{ title, goal?, workspaceId?, repository?, baseBranch?, autoMerge?, autoSchedule?, maxReworkAttempts?, mountedAssetIds?, tasks? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/runs`） |
-| `orchestration.runs.plan` | 自动拆单生成结构化多阶段 DAG 任务图 | `{ runId, goal, repoRoot, baseRef, defaultGateCommand?, autoRework?, maxReworkAttempts?, autoMerge?, autoSchedule?, mountedAssetIds? }` | `OrchestrationPlanResponse`（同 `POST /api/orchestration/runs/:runId/plan`） |
+| `orchestration.runs.create` | 新建 DAG 编排批次 | `CreateOrchestrationRunInput`（含可选 `projectId, projectName, repoUrl, publishBranch`） | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/runs`） |
+| `orchestration.runs.plan` | 自动拆单生成结构化多阶段 DAG 任务图 | `OrchestrationPlanRequest & { runId: string }`（项目模式可省略 `repoRoot, baseRef`） | `OrchestrationPlanResponse`（同 `POST /api/orchestration/runs/:runId/plan`） |
 | `orchestration.dispatches.start` | 分配 Worktree 租约并启动异构 Worker | `{ runId, taskId, nodeId?, agentDialect?, effort?, priority?, mountedAssetIds?, worktreeMode?, hostPlacement?, keepOpen? }` | `{ dispatch, snapshot }`（同 `POST /api/orchestration/runs/:runId/dispatches`） |
 | `orchestration.dispatches.done` | 提交自证回执结算任务（门禁失败触发 Auto-QA 返修或阻塞，通过则可选自动合并并蒸馏 `MEMORY.md`） | `{ dispatchId, commitSha, gateCommand, gatePassed, summary, memoryRuleExtracted? }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/done`） |
 | `orchestration.dispatches.escalate` | 存活感知异常升级（区分 `lost` 存活未知防双写 vs `exited` 确认退出） | `{ dispatchId, stopReason: "exited" \| "lost" \| "policy_blocked", detail }` | `OrchestrationRunSnapshot`（同 `POST /api/orchestration/dispatches/:dispatchId/escalate`） |
@@ -259,7 +259,7 @@ const detail = oc.platformConnected && oc.platformUrl
 
 ## P0 锁定契约：统一鉴权、多租户与 CORS
 
-> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts`、`packages/protocol/src/node-bridge.ts`、`packages/protocol/src/orchestration.ts`、`packages/protocol/src/assets.ts`、`packages/protocol/src/experience.ts` 及 `packages/protocol/src/metrics.ts`）导出，供 `@aifc/backend-gateway`、AIFutureCity Execution Node（`aifc-bridge` / `aifc-node`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
+> **单一事实源（SSOT）**：跨仓协议类型统一由 `@aifc/protocol`（`packages/protocol/src/index.ts`、`packages/protocol/src/project-space.ts`、`packages/protocol/src/node-bridge.ts`、`packages/protocol/src/orchestration.ts`、`packages/protocol/src/assets.ts`、`packages/protocol/src/experience.ts` 及 `packages/protocol/src/metrics.ts`）导出，供 `@aifc/backend-gateway`、AIFutureCity Execution Node（`aifc-bridge` / `aifc-node`）与主前端 `AIFutureCity-Web/Aifuturecity` 共享对齐。
 
 ### 1. 网关鉴权与 CORS 环境变量
 
@@ -441,11 +441,12 @@ const query = urlObj.searchParams;
 
 | `method` (`NodeRpcMethod`) | `params` 核心字段 | `result` 返回结构 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `worktree.provision` | `{ dispatchId, repoRoot, baseRef, branchName, mode }` | `{ worktreePath, branchName, headSha }` | 校验 `repoRoot` 在节点白名单内并创建物理 Git Worktree |
+| `worktree.provision` | `{ dispatchId, projectId?, repoRoot?, repoUrl?, baseRef, branchName, mode }` | `{ worktreePath, branchName, headSha }` | 白名单内的 `repoRoot` 与按需镜像的 `repoUrl` 必须二选一 |
 | `dispatch.execute` | `{ dispatchId, runId, taskId, worktreePath, dialect, prompt, command?, gateCommand?, effort?, priority?, mountedAssets?, mountedExperiences?, sandboxPolicy }` | `{ accepted: true, sessionId }` | 在 `SandboxPolicy`（默认禁止读 `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`，仅允许写 `[worktreePath, "/tmp"]`，拦截高危命令，超时 `900000ms`）下启动受控子进程，并在 `.aifc-runtime/` 下按单零残留挂载 `mountedAssets` 与 `mountedExperiences`（`EXPERIENCE.md` / `AIFC_EXPERIENCE_PATH`） |
 | `dispatch.cancel` | `{ dispatchId, reason }` | `{ cancelled: boolean }` | 终止指定 Dispatch 的正在运行进程组 |
 | `dispatch.probe` | `{ dispatchId }` | `{ liveness: "verified_alive" \| "confirmed_exited" \| "unverifiable" }` | 存活探测，支撑安全重派防双写 |
 | `worktree.merge` | `{ repoRoot, worktreePath, branchName, baseRef, strategy?: "ff-only" \| "squash", commitMessage? }` | `{ merged: boolean, mergeCommitSha?: string, conflictFiles?: string[] }` | P1 新增：在 `gatePassed === true` 且开启 `autoMerge` 时将任务分支合入 `baseRef`，冲突时返回 `merged: false` 与 `conflictFiles` |
+| `worktree.publish_branch` | `{ projectId?, repoRoot?, repoUrl?, worktreePath, branchName, remoteBranch, baseRef?, title?, summary? }` | `{ pushed, remoteBranch, headSha, prTitle?, prBody?, error? }` | P3-A 门禁通过后发布特性分支并返回 PR 草稿 |
 | `worktree.cleanup` | `{ repoRoot, worktreePath, branchName, force? }` | `{ cleaned: boolean }` | 任务结算、合并或放弃后物理清理 Worktree（含 `.aifc-runtime/` 临时挂载目录）与临时分支 |
 
 #### 节点 → 网关异步执行事件（`NodeEventFrame`）
@@ -994,3 +995,81 @@ const query = urlObj.searchParams;
 - [ ] 若使用 `packages/shared` 的 `AssistantRecord`，注意 `provider` 在本网关为 `openclaw` | `sdk` | `pc` | `custom`；与 `native` / `hybrid` 的映射在前端完成。
 
 更多接入步骤见 [onboarding-manual.md](./onboarding-manual.md)。
+
+## P3-A 锁定契约：项目空间、终端配对与特性分支发布
+
+本节定义 Stage 1 共享接口，供后续网关、执行节点和门户实现。字段以 `@aifc/protocol` 根导出为准。时间均为 Unix 毫秒。以下新增 REST 接口使用 JSON，成功返回 HTTP 200。除 **仅限 POST /api/nodes/pair 免 JWT** 外，均要求登录 Bearer JWT，租户由鉴权上下文确定。
+
+失败返回 `{ ok: false, error: string, code?: string }`。参数错误为 400，缺失或无效凭证为 401，权限不足为 403，资源不存在或跨租户访问为 404，租户内 slug 重复、节点 ID 冲突或项目已归档导致的写入冲突为 409。配对尝试超限返回 429。
+
+### 1. 项目空间 REST
+
+| 方法与路径 | 请求 | 成功响应 |
+| :--- | :--- | :--- |
+| `GET /api/projects` | 可选查询 `status=active` 或 `status=archived`，省略时列出本租户全部可见项目 | `ListProjectSpacesResponse` 即 `{ ok: true, projects: ProjectSpace[] }` |
+| `POST /api/projects` | `CreateProjectSpaceInput` | `{ ok: true, project: ProjectSpace }` |
+| `GET /api/projects/:id` | `:id` 为 projectId | `{ ok: true, project: ProjectSpace }` |
+| `PATCH /api/projects/:id` | `UpdateProjectSpaceInput`，仅更新提交的字段，数组整体替换 | `{ ok: true, project: ProjectSpace }` |
+| `DELETE /api/projects/:id` | 无请求体，幂等归档，保留历史 Run | `{ ok: true, project: ProjectSpace }`，status 为 archived |
+
+`ProjectSpace` 由以下字段组成，创建时仅要求 `slug, name, repoUrl`。PATCH 可修改创建参数和 `status`。
+
+| 字段 | 类型与默认值 |
+| :--- | :--- |
+| `projectId, tenantId` / `createdAt, updatedAt` | 服务端生成的字符串 ID / 数字时间戳，只读 |
+| `slug, name, repoUrl` | 非空字符串，slug 在租户内唯一。仓库支持 HTTPS、`git@`、本地测试用 `file://` 或可解析的逻辑地址，禁止内嵌凭证 |
+| `description, defaultGateCommand, contextDocMd` | 字符串，默认空串，空门禁命令沿用平台默认门禁 |
+| `defaultBranch, publishPrBranchPrefix` | 字符串，分别默认 `main`、`aifc/` |
+| `defaultMcpIds, defaultSkillIds, allowedNodeIds` | `string[]`，默认空数组 |
+| `accessPolicy` | `ProjectAccessPolicy`，默认 `tenant_open`（同租户），`team_only` 限所属团队节点，`allowlist` 限 allowedNodeIds 中的节点 |
+| `allowAutoMerge` | boolean，默认 false，仅授权 Run 显式开启自动合入 |
+| `status` | `ProjectSpaceStatus`，新建为 `active`，`archived` 禁止新建 Run、拆单和新派单 |
+
+### 2. 配对、吊销与节点注册
+
+| 方法与路径 | 请求 | 成功响应 |
+| :--- | :--- | :--- |
+| `POST /api/nodes/pairing-codes` | `CreatePairingCodeInput` 即 `{ label?: string, allowedProjectIds?: string[] }` | `CreatePairingCodeResponse` 即 `{ ok: true, code: string, expiresAt: number, joinCommand: string }` |
+| `POST /api/nodes/pair` | `NodePairRequest` 即 `{ code: string, hostname: string, nodeId?: string, hostType?: NodeHostType, os?: string, arch?: string, capabilities?: Partial<NodeCapabilities> }` | `NodePairResponse` 即 `{ ok: true, nodeId: string, tenantId: string, nodeToken: string, gatewayWsUrl: string, expiresAt?: number }` |
+| `POST /api/nodes/:nodeId/revoke` | 无请求体，幂等吊销并立即断开该节点连接 | `{ ok: true, credential: NodeCredentialSummary }` |
+
+- 配对码为保留前导零的 6 位数字字符串，默认有效期 5 分钟。门户按 `expiresAt` 倒计时，展示可复制的 `joinCommand`，例如 `aifc-node join --server https://gateway.example.com --code 012345`。项目范围只能包含本租户授权项目，省略表示不额外限制，空数组表示不授权任何项目。派单取凭证范围与项目准入策略的交集。
+- 交换时由 `PairingCodeRecord` 确定租户，缺省 nodeId 由网关生成，hostType 默认 `aifc-node`。原子校验有效期与未使用状态、记录 `usedAt/usedByNodeId` 并签发高熵专属凭证。并发兑换至多一次成功。无效、过期、已消费的码统一返回 401。响应的可选 `expiresAt` 指节点凭证过期时间。
+- `nodeToken` 明文仅返回一次，数据库仅保存 SHA-256 摘要 `token_hash`。日志不得记录配对码或令牌。`NodeCredentialSummary` 仅含 `{ nodeId, tenantId, label?, revoked: boolean, revokedAt?, createdAt, lastUsedAt? }`。
+- 连接 `gatewayWsUrl`（`/ws/node-bridge`），收到 `node.bridge.ready` 后使用 `node.register.token = nodeToken` 和配对返回的 nodeId、tenantId 注册。网关先核验专属凭证的哈希、节点、租户、有效期及吊销状态。仅无专属凭证记录的旧节点可回退到 `AIFC_NODE_TOKENS`。吊销后拒绝再次注册，返回 `node.register_error`（`UNAUTHORIZED`）并关闭连接。
+- 注册帧 `NodeCapabilities` 新增可选 `supportsEphemeralMirror?: boolean, os?: string, arch?: string, detectedAgents?: DetectedAgentInfo[]`。每项为 `{ dialect: AgentDialectId | string, binary: string, version?: string, available: boolean, supportsNonInteractive: boolean }`。探测结果仅供展示，调度仍以支持的 dialects 为准。`GET /api/nodes` 的 `nodes[]` 透传 capabilities，顶层新增可选 `credentialRevoked?: boolean, os?: string, arch?: string`。旧节点省略镜像能力时按不支持处理。
+
+### 3. Run 与节点 RPC
+
+- `GET /api/orchestration/runs?projectId=<id>` 与 `/ws` 的 `orchestration.runs.list` 支持按项目筛选，可叠加 workspaceId。创建 `POST /api/orchestration/runs`（`orchestration.runs.create`）及拆单 `POST /api/orchestration/runs/:runId/plan`（`orchestration.runs.plan`）与返回的 `OrchestrationRun` 共享可选字段 `projectId?: string, projectName?: string, repoUrl?: string, publishBranch?: boolean`，响应沿用上文快照和拆单结构。
+- 创建示例 `{"title":"订单导出","projectId":"proj_orders","publishBranch":true}`，拆单示例 `{"goal":"补充 CSV 导出和单测","projectId":"proj_orders"}`。绑定项目后以服务端名称及仓库地址为准，继承 defaultBranch、defaultGateCommand 和 defaultMcpIds/defaultSkillIds，显式分支、门禁和挂载列表覆盖对应默认项。将 contextDocMd 注入派单 prompt。未绑定项目时保留原有本地路径流程。
+- `worktree.provision` 参数见上表。仅对准入通过且 `supportsEphemeralMirror === true` 的节点下发 repoUrl，此时允许 `repoRoots: []`。节点在 `<cacheDir>/mirrors/<projectId>.git` 创建裸镜像或执行 `git fetch --prune`，从 baseRef 创建隔离工作树。缺少 projectId 时按租户与仓库地址隔离缓存。本地模式仍校验 repoRoot 白名单。
+- `publishBranch` 默认 false。开启后仅在门禁通过、清理前调用 `worktree.publish_branch`。节点校验工作树、分支与项目归属，仅向 origin 推送符合 publishPrBranchPrefix 的特性分支，禁止强推或覆盖 main、默认分支及 baseRef。PR 标题与正文为草稿，不自动创建 PR。
+
+`WorktreePublishBranchParams` 请求与 `WorktreePublishBranchResult` 成功响应示例（同一请求 ID）：
+
+```json
+{"type":"req","id":"pub-1","method":"worktree.publish_branch","params":{"projectId":"proj_orders","worktreePath":"/work/task-1","branchName":"task-1","remoteBranch":"aifc/task-1","baseRef":"main","title":"订单导出","summary":"增加 CSV 导出"}}
+```
+
+```json
+{"type":"res","id":"pub-1","ok":true,"result":{"pushed":true,"remoteBranch":"aifc/task-1","headSha":"1234567890abcdef1234567890abcdef12345678","prTitle":"订单导出","prBody":"增加 CSV 导出"}}
+```
+
+推送失败返回 `{ pushed: false, remoteBranch, headSha, error }`，协议错误沿用 `ok: false` 帧。仅推送成功时将 remoteBranch 写入 `VerificationReceipt.publishedBranch` 并透传可选字符串 `prTitle, prBody`。发布与合入分别记录，未合入且已清理仍为 `cleaned_unmerged`。
+
+### 4. 独立执行节点 `@aifc/node-cli`
+
+支持 Node.js 22+，适用于 macOS、Linux 与 Windows WSL2。
+
+```text
+aifc-node join --server <http-url> --code <6位码> [--node-id <id>] [--work-dir <dir>]
+aifc-node start [--server <ws-url>] [--idle-threshold-sec <n>] [--active-window <HH:MM-HH:MM>] [--no-preempt] [--repo <local-path>]
+aifc-node doctor
+aifc-node service print-launchd
+aifc-node service print-systemd
+```
+
+- `join` 调用配对接口，将凭证及连接信息保存到 `~/.aifuturecity/node-credentials.json`，文件权限 `0600`。可指定工作目录。
+- `start` 加载凭证，默认连接 gatewayWsUrl，注册时上报探测结果，按协商心跳周期上报闲忙与槽位。空闲阈值单位为秒，活动窗口按本地时间计算，`--no-preempt` 关闭用户回归抢占，`--repo` 声明本地白名单路径。按 dispatch.execute 的 dialect / command 选择非交互驱动，沿用沙箱和临时挂载清理规则。
+- `doctor` 扫描 PATH 中的 `claude, codex, gemini, agy, openclaw, aider`，输出版本、可用性、非交互能力与沙箱后端状态。`service` 输出对应平台的守护配置。

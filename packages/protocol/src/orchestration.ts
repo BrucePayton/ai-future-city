@@ -89,6 +89,9 @@ export type VerificationReceipt = {
   memoryRuleExtracted?: string;
   merged?: boolean;
   mergeCommitSha?: string;
+  publishedBranch?: string;
+  prTitle?: string;
+  prBody?: string;
   reworkAttempt?: number;
   distilledExperienceId?: string;
   verifiedAt: number;
@@ -233,7 +236,42 @@ export type OrchestrationRunStatus =
   | "completed"
   | "failed";
 
-export type OrchestrationRun = {
+type RunProjectOptions = {
+  projectId?: string;
+  projectName?: string;
+  repoUrl?: string;
+  publishBranch?: boolean;
+};
+
+export type CreateOrchestrationRunInput = RunProjectOptions & {
+  title: string;
+  goal?: string;
+  workspaceId?: string;
+  repository?: string;
+  baseBranch?: string;
+  maxReworkAttempts?: number;
+  autoMerge?: boolean;
+  autoSchedule?: boolean;
+  priority?: DispatchPriority;
+  mountedAssetIds?: MountedAssetIds;
+  disableExperienceInjection?: boolean;
+  tasks?: Array<{
+    key?: string;
+    title: string;
+    dependsOnKeys?: string[];
+    preferredDialect?: AgentDialectId;
+    worktreeMode?: WorktreeIsolationMode;
+    priority?: DispatchPriority;
+    maxReworkAttempts?: number;
+    autoMerge?: boolean;
+    autoSchedule?: boolean;
+    mountedAssetIds?: MountedAssetIds;
+    disableExperienceInjection?: boolean;
+    spec?: Partial<TaskSpec>;
+  }>;
+};
+
+export type OrchestrationRun = RunProjectOptions & {
   runId: string;
   workspaceId: string;
   title: string;
@@ -259,10 +297,11 @@ export type OrchestrationRunSnapshot = {
   needsYou: NeedsYouItem[];
 };
 
-export type OrchestrationPlanRequest = {
+export type OrchestrationPlanRequest = RunProjectOptions & (
+  | { projectId: string; repoRoot?: string; baseRef?: string }
+  | { projectId?: never; repoRoot: string; baseRef: string }
+) & {
   goal: string;
-  repoRoot: string;
-  baseRef: string;
   defaultGateCommand?: string;
   autoRework?: boolean;
   maxReworkAttempts?: number;
