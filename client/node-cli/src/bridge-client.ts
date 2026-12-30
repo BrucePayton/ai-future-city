@@ -10,6 +10,9 @@ import {
   isAgentDialectId,
   isNodeEventAckFrame,
   isNodeRpcRequestFrame,
+  isProviderAppType,
+  type DetectedAgentInfo,
+  type LocalCcSwitchDiscovery,
   type NodeCapabilities,
   type NodeToGatewayFrame,
   type NodeRpcRequestFrame,
@@ -20,6 +23,7 @@ import {
   type DispatchLogStream,
   type NodeEventFrame,
   type NodeRegisterActiveDispatch,
+  type ProviderAppType,
 } from "@aifc/protocol";
 import { Worktrees } from "./mirror-worktree.js";
 import { detectInstalledAgents, resolveDriverCommand } from "./drivers/index.js";
@@ -33,6 +37,15 @@ import {
 } from "./sandbox.js";
 import { mountAssets } from "./asset-mounter.js";
 import { inWindow, createIdleSampler, type IdleReader } from "./idle-sensor.js";
+import {
+  detectLocalCcSwitch,
+  type DetectCcSwitchOptions,
+} from "./cc-switch-detector.js";
+import {
+  prepareDispatchProviderSession,
+  ProviderHealthTracker,
+  type DispatchProviderSession,
+} from "./provider-proxy.js";
 
 export function validateMaxSlots(value: number): number {
   if (!Number.isSafeInteger(value) || value < 1 || value > MAX_NODE_SLOTS)
@@ -47,15 +60,74 @@ export function parseMaxSlots(raw?: string): number {
   return validateMaxSlots(Number(raw));
 }
 
-export async function capabilities(maxSlots = 1): Promise<NodeCapabilities> {
+export function deriveSupportedProviderAppTypes(
+  detectedAgents: readonly DetectedAgentInfo[],
+  ccSwitch?: LocalCcSwitchDiscovery,
+): ProviderAppType[] {
+  const supported = new Set<ProviderAppType>();
+  for (const { dialect, available } of detectedAgents) {
+    if (!available) continue;
+    switch (dialect) {
+      case "claude-code":
+        supported.add("claude");
+        break;
+      case "codex":
+        supported.add("codex");
+        supported.add("openai-compatible");
+        break;
+      case "gemini":
+        supported.add("gemini");
+        break;
+      case "antigravity":
+        supported.add("antigravity");
+        break;
+      case "openclaw":
+        supported.add("openclaw");
+        break;
+      case "aider":
+        supported.add("aider");
+        supported.add("openai-compatible");
+        break;
+    }
+  }
+  if (ccSwitch?.detected) {
+    for (const key of Object.keys(ccSwitch.activeByAppType)) {
+      if (isProviderAppType(key)) {
+        supported.add(key);
+      }
+    }
+  }
+  return [...supported];
+}
+
+export async function capabilities(
+  maxSlotsOrOptions?: number | (DetectCcSwitchOptions & { maxSlots?: number }),
+  ccSwitchOptions?: DetectCcSwitchOptions,
+): Promise<NodeCapabilities> {
+  const maxSlots =
+    typeof maxSlotsOrOptions === "number"
+      ? maxSlotsOrOptions
+      : (maxSlotsOrOptions?.maxSlots ?? 1);
+  const resolvedCcOpts =
+    typeof maxSlotsOrOptions === "object" && maxSlotsOrOptions !== null
+      ? maxSlotsOrOptions
+      : ccSwitchOptions;
   validateMaxSlots(maxSlots);
-  const detectedAgents = await detectInstalledAgents();
+  const [detectedAgents, ccSwitch] = await Promise.all([
+    detectInstalledAgents(),
+    detectLocalCcSwitch(resolvedCcOpts),
+  ]);
   const dialects: NodeCapabilities["dialects"] = [];
   for (const { dialect, available } of detectedAgents)
     if (available && isAgentDialectId(dialect)) dialects.push(dialect);
   return {
     dialects,
     detectedAgents,
+    ccSwitch,
+    supportedProviderAppTypes: deriveSupportedProviderAppTypes(
+      detectedAgents,
+      ccSwitch,
+    ),
     os: process.platform,
     arch: process.arch,
     sandboxBackends: detectAvailableSandboxBackends(),
@@ -77,6 +149,8 @@ export interface BridgeOptions {
   window?: string;
   preempt: boolean;
   maxSlots?: number;
+  useCcSwitch?: boolean;
+  healthTracker?: ProviderHealthTracker;
   readIdle?: IdleReader;
   maxBufferedBytes?: number;
   maxLogFramesPerSec?: number;
@@ -154,6 +228,8 @@ export function startBridge(o: BridgeOptions, caps: NodeCapabilities) {
 
   const daily = new DailyUsage();
   const trees = new Worktrees(o.home, o.repos, o.tenantId ?? o.nodeId);
+  const healthTracker = o.healthTracker ?? new ProviderHealthTracker();
+  healthTracker.seedFromCcSwitch(nodeCaps.ccSwitch);
   const idleSampler = createIdleSampler(o.readIdle);
   const jobs = new Map<string, ActiveJob>();
   const busyWorktrees = new Set<string>();
@@ -411,7 +487,6 @@ export function startBridge(o: BridgeOptions, caps: NodeCapabilities) {
               : "idle_ready";
     return { telemetry, availability };
   }
-
   async function beat(target = socket) {
     const epoch = sessionEpoch;
     if (
@@ -443,6 +518,7 @@ export function startBridge(o: BridgeOptions, caps: NodeCapabilities) {
             : jobs.size > 0
               ? "busy"
               : "idle",
+        providerHealth: healthTracker.listSnapshots(),
         timestamp: Date.now(),
         ...s,
       });
@@ -475,6 +551,7 @@ export function startBridge(o: BridgeOptions, caps: NodeCapabilities) {
     const backend = selectedBackend(sandboxPolicy);
     let timeout: NodeJS.Timeout | undefined;
     let result: TerminalEventFrame | undefined;
+    let providerSession: DispatchProviderSession | undefined;
 
     const log = (stream: DispatchLogStream, rawChunk: string) => {
       if (!rawChunk) return;
@@ -550,9 +627,19 @@ export function startBridge(o: BridgeOptions, caps: NodeCapabilities) {
         });
         if (process.env.AIFC_AUTH_TOKEN === o.token)
           Object.assign(mounted.env, { AIFC_AUTH_TOKEN: undefined });
-        const run = (script?: string) =>
+        providerSession = await prepareDispatchProviderSession({
+          dialect,
+          providerRoute: p.providerRoute,
+          useCcSwitch: o.useCcSwitch,
+          ccSwitch: caps.ccSwitch,
+          healthTracker,
+        });
+        const run = (
+          script?: string,
+          driverExtraEnv?: Record<string, string | undefined>,
+        ) =>
           runGuarded(
-            resolveDriverCommand(dialect, prompt, script),
+            resolveDriverCommand(dialect, prompt, script, driverExtraEnv),
             worktreePath,
             mounted.env,
             sandboxPolicy,
@@ -560,10 +647,11 @@ export function startBridge(o: BridgeOptions, caps: NodeCapabilities) {
             log,
             tracker,
           );
-        exitCode = await run(p.command);
+        exitCode = await run(p.command, providerSession?.env);
         if (exitCode !== 0) throw Error("Agent exited with code " + exitCode);
         if (gateCommand.trim()) exitCode = await run(gateCommand);
       } finally {
+        await providerSession?.close();
         mounted.cleanup();
       }
       job.state = "finishing";
@@ -594,13 +682,15 @@ export function startBridge(o: BridgeOptions, caps: NodeCapabilities) {
         signal.reason ??
         (e instanceof ResourceExceeded
           ? e.reason
-          : e instanceof OutboundBlockedError
-            ? "network_blocked"
-            : e instanceof Blocked
-              ? "sandbox_blocked"
-              : exitCode
-                ? "process_exited"
-                : "internal_error");
+          : providerSession?.terminalFailureReason
+            ? providerSession.terminalFailureReason
+            : e instanceof OutboundBlockedError
+              ? "network_blocked"
+              : e instanceof Blocked
+                ? "sandbox_blocked"
+                : exitCode
+                  ? "process_exited"
+                  : "internal_error");
       if (reason === "preempted") {
         preemptCount++;
         const wip = await trees.captureWipPatch(worktreePath).catch((err) => {

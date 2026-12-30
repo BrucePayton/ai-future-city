@@ -24,7 +24,7 @@ const usage = [
   "  aifc-node join --server <http-url> --code <6 digits> [--node-id <id>] [--max-slots <1..8>] [--home <dir>]",
   "  aifc-node start [--server <ws-url>] [--token <token>] [--node-id <id>] [--repo <path>]",
   "                  [--max-slots <1..8>] [--idle-threshold-sec <n>] [--active-window HH:MM-HH:MM]",
-  "                  [--no-preempt | --preempt-on-user-active] [--home <dir>]",
+  "                  [--no-preempt | --preempt-on-user-active] [--use-cc-switch] [--home <dir>]",
   "  aifc-node bot register --slug <slug> --name <name> [--role specialist|super_agent|qa_reviewer|sub_agent_template]",
   "                         [--dialect <d>] [--soul <file>]",
   "  aifc-node bot sync [--slug <slug>]",
@@ -215,6 +215,7 @@ async function main() {
         "active-window": { type: "string" },
         "no-preempt": { type: "boolean" },
         "preempt-on-user-active": { type: "boolean" },
+        "use-cc-switch": { type: "boolean" },
         help: { type: "boolean" },
       },
     });
@@ -349,7 +350,25 @@ async function main() {
     } catch {
       credentials = "invalid";
     }
-    return console.log(JSON.stringify({ ...(await capabilities(maxSlots)), credentials }, null, 2));
+    const caps = await capabilities(maxSlots);
+    return console.log(
+      JSON.stringify(
+        {
+          ...caps,
+          credentials,
+          providerSummary: {
+            supportedProviderAppTypes: caps.supportedProviderAppTypes ?? [],
+            ccSwitchDetected: Boolean(caps.ccSwitch?.detected),
+            ccSwitchDbReadable: Boolean(caps.ccSwitch?.dbReadable),
+            ccSwitchProxyReachable: Boolean(caps.ccSwitch?.proxyReachable),
+            ccSwitchProxyUrl: caps.ccSwitch?.proxyUrl ?? null,
+            activeProvidersByAppType: caps.ccSwitch?.activeByAppType ?? {},
+          },
+        },
+        null,
+        2,
+      ),
+    );
   }
   if (cmd !== "start" || sub !== undefined) throw Error(usage);
   const runtime = parseRuntimeOptions(v);
@@ -373,6 +392,7 @@ async function main() {
       window: runtime.window,
       preempt: !runtime.noPreempt,
       maxSlots,
+      useCcSwitch: Boolean(v["use-cc-switch"]),
     },
     await capabilities(maxSlots),
   );

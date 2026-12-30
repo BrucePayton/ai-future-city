@@ -56,8 +56,17 @@ export async function detectInstalledAgents(check: Probe = probe): Promise<Detec
   );
 }
 
-export function resolveDriverCommand(dialect: string, prompt: string, explicitCommand?: string) {
-  const env = { AIFC_AGENT_DIALECT: dialect, AIFC_PROMPT: prompt };
+export function resolveDriverCommand(
+  dialect: string,
+  prompt: string,
+  explicitCommand?: string,
+  extraEnv?: Record<string, string | undefined>,
+) {
+  const env: Record<string, string | undefined> = {
+    ...extraEnv,
+    AIFC_AGENT_DIALECT: dialect,
+    AIFC_PROMPT: prompt,
+  };
   const script = explicitCommand?.trim() || process.env.AIFC_AGENT_COMMAND?.trim();
   if (script)
     return process.platform === "win32"
