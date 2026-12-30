@@ -11,12 +11,14 @@
 
 import {
   MAX_NODE_SLOTS,
+  mapDialectToProviderAppType,
   type AgentDialectId,
   type DispatchPriority,
   type ExpertBot,
   type NodeAvailability,
   type NodeSummary,
   type OrchestrationTask,
+  type ProviderAppType,
   type WorktreeIsolationMode,
 } from "@aifc/protocol";
 
@@ -43,6 +45,11 @@ export interface PickBestNodeOptions {
   repoRoot?: string;
   /** Node IDs excluded for this placement attempt (e.g. a node that just preempted the task). */
   excludeNodeIds?: string[];
+  /** Optional provider cost multiplier override resolver for cost-aware placement. */
+  providerCostMultiplierForNode?: (
+    node: NodeSummary,
+    appType: ProviderAppType,
+  ) => number | undefined;
 }
 
 function clampMaxSlots(raw: number): number {
@@ -206,16 +213,63 @@ export function isNodeEligibleForTask(
   return true;
 }
 
+function evaluateNodeProviderRouting(
+  task: OrchestrationTask | SchedulableTaskDescriptor,
+  node: NodeSummary,
+  options?: PickBestNodeOptions,
+): { healthTier: -1 | 0 | 1; costMultiplier: number } {
+  const appType = mapDialectToProviderAppType(task.preferredDialect);
+  const matching = (node.providerHealth ?? []).filter(
+    (snap) => snap.appType === appType,
+  );
+
+  let healthTier: -1 | 0 | 1 = 0;
+  if (matching.length > 0) {
+    if (
+      matching.some(
+        (snap) => snap.circuitStatus === "closed" && !snap.budgetExceeded,
+      )
+    ) {
+      healthTier = 1;
+    } else if (
+      matching.every(
+        (snap) => snap.circuitStatus === "open" || Boolean(snap.budgetExceeded),
+      )
+    ) {
+      healthTier = -1;
+    }
+  }
+
+  const rawCost =
+    options?.providerCostMultiplierForNode?.(node, appType) ??
+    node.capabilities.ccSwitch?.activeByAppType?.[appType]?.costMultiplier ??
+    1.0;
+  const costMultiplier =
+    Number.isFinite(rawCost) && rawCost > 0 ? rawCost : 1.0;
+
+  return { healthTier, costMultiplier };
+}
+
 /**
  * Computes a composite placement score reflecting:
- * `idle_ready` weight > remaining slot ratio > `100 - cpuLoad1m * 10` > `hidIdleSec`.
+ * `idle_ready` weight > provider circuit health & budget > remaining slot ratio > `costMultiplier` > `100 - cpuLoad1m * 10` > `hidIdleSec`.
  */
 export function scoreNodeForTask(
-  _task: OrchestrationTask | SchedulableTaskDescriptor,
+  task: OrchestrationTask | SchedulableTaskDescriptor,
   node: NodeSummary,
+  options?: PickBestNodeOptions,
 ): number {
   const availability = resolveEffectiveAvailability(node);
   const idleReadyWeight = availability === "idle_ready" ? 1_000_000 : 0;
+
+  const { healthTier, costMultiplier } = evaluateNodeProviderRouting(
+    task,
+    node,
+    options,
+  );
+  const providerHealthWeight =
+    healthTier === 1 ? 50_000 : healthTier === -1 ? -200_000 : 0;
+  const costBonus = Math.max(-500, Math.min(500, (1.0 - costMultiplier) * 500));
 
   const maxSlots = clampMaxSlots(node.maxSlots);
   const freeSlots = Math.max(0, maxSlots - node.activeSlots);
@@ -228,17 +282,30 @@ export function scoreNodeForTask(
 
   return (
     idleReadyWeight +
+    providerHealthWeight +
     freeSlotRatio * 10_000 +
+    costBonus +
     cpuHealth * 10 +
     Math.min(9.999, hidIdleSec / 100_000)
   );
 }
 
-function compareCandidateNodes(a: NodeSummary, b: NodeSummary): number {
+function compareCandidateNodes(
+  task: OrchestrationTask | SchedulableTaskDescriptor,
+  a: NodeSummary,
+  b: NodeSummary,
+  options?: PickBestNodeOptions,
+): number {
   const aIdle = resolveEffectiveAvailability(a) === "idle_ready" ? 1 : 0;
   const bIdle = resolveEffectiveAvailability(b) === "idle_ready" ? 1 : 0;
   if (aIdle !== bIdle) {
     return bIdle - aIdle;
+  }
+
+  const aProv = evaluateNodeProviderRouting(task, a, options);
+  const bProv = evaluateNodeProviderRouting(task, b, options);
+  if (aProv.healthTier !== bProv.healthTier) {
+    return bProv.healthTier - aProv.healthTier;
   }
 
   const aMax = clampMaxSlots(a.maxSlots);
@@ -249,6 +316,10 @@ function compareCandidateNodes(a: NodeSummary, b: NodeSummary): number {
   const bRatio = bFree / bMax;
   if (Math.abs(bRatio - aRatio) > 1e-9) {
     return bRatio - aRatio;
+  }
+
+  if (Math.abs(aProv.costMultiplier - bProv.costMultiplier) > 1e-9) {
+    return aProv.costMultiplier - bProv.costMultiplier;
   }
 
   const aCpuScore = 100 - (a.telemetry?.cpuLoad1m ?? 0) * 10;
@@ -295,7 +366,7 @@ export function pickBestNode(
       if (preferred) return preferred;
     }
   }
-  eligible.sort(compareCandidateNodes);
+  eligible.sort((a, b) => compareCandidateNodes(task, a, b, options));
   return eligible[0];
 }
 

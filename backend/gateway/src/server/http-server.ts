@@ -10,11 +10,25 @@ import {
   writeUnauthorized,
 } from "./auth-middleware.js";
 import { ArtifactStore } from "../db/artifact-store.js";
+import { ImChannelStore } from "../db/im-channel-store.js";
+import { ProviderStore } from "../db/provider-store.js";
+import { ImChannelManager } from "../im/manager.js";
+import { ProviderRouterService } from "../services/provider-router.js";
 import { HostedWorkspaceManager } from "../services/hosted-workspace.js";
 import { WorkspaceMcpServer } from "../services/workspace-mcp-server.js";
 import { ExternalConnector } from "../connectors/external-connector.js";
 import { mintScopedGitAuth } from "../services/git-credential-service.js";
-import { isProjectArtifactKind } from "@aifc/protocol";
+import {
+  isImPlatform,
+  isProjectArtifactKind,
+  isProviderAppType,
+  type CreateAgentProviderInput,
+  type CreateImChannelInput,
+  type NodeProvidersInspectionResponse,
+  type UpdateAgentProviderInput,
+  type UpdateFailoverQueueInput,
+  type UpdateImChannelInput,
+} from "@aifc/protocol";
 import { TeamError } from "../collaboration/orchestrator.js";
 import { tidyUpBotMemory } from "../collaboration/memory-tidyup.js";
 import { crystallizeSkill } from "../collaboration/crystallize-skill.js";
@@ -264,6 +278,10 @@ function parseStateGraphQuery(
 export function createHttpServer(deps: {
   botStore?: BotStore;
   projectSpaceStore?: ProjectSpaceStore;
+  imChannelStore?: ImChannelStore;
+  imChannelManager?: ImChannelManager;
+  providerStore?: ProviderStore;
+  providerRouter?: ProviderRouterService;
   publicGatewayUrl?: string;
   nodeBridgeWsPath?: string;
   devices: DeviceManager;
@@ -388,10 +406,63 @@ export function createHttpServer(deps: {
   const artifacts = new ArtifactStore(projects.source);
   const artifactsReady = artifacts.init();
   orchestrationEngine.artifactStore = artifacts;
+
+  const ownedImStore = !deps.imChannelStore && !deps.imChannelManager;
+  const imStore =
+    deps.imChannelStore ??
+    deps.imChannelManager?.store ??
+    new ImChannelStore(projects.source);
+  const imStoreReady = deps.imChannelStore ? Promise.resolve() : imStore.init();
+
+  const ownedProviderStore = !deps.providerStore && !deps.providerRouter;
+  const providerStore =
+    deps.providerStore ??
+    deps.providerRouter?.store ??
+    new ProviderStore(projects.source);
+  const providerStoreReady = deps.providerStore
+    ? Promise.resolve()
+    : providerStore.init();
+
+  const providerRouter =
+    deps.providerRouter ?? new ProviderRouterService({ store: providerStore });
+  orchestrationEngine.providerRouter = providerRouter;
+
+  const unbindProviderHealth = deps.nodeBridge?.onNodeProviderHealth(
+    (nodeId, nodeTenantId, snapshots) => {
+      providerRouter.recordNodeProviderHealth(nodeId, nodeTenantId, snapshots);
+    },
+  );
+  const unbindProviderNodeOffline = deps.nodeBridge?.onNodeOffline((nodeId) => {
+    providerRouter.clearNodeProviderHealth(nodeId);
+  });
+
+  const ownedImManager = !deps.imChannelManager;
+  const imManager =
+    deps.imChannelManager ??
+    new ImChannelManager({
+      store: imStore,
+      engine: orchestrationEngine,
+      projectSpaceStore: projects,
+      botStore: bots,
+      nodeBridge: deps.nodeBridge,
+    });
+  imManager.attachBotStore(bots);
+  const imManagerReady = Promise.all([
+    projectsReady,
+    botsReady,
+    imStoreReady,
+    providerStoreReady,
+  ]).then(() => (ownedImManager ? imManager.init() : Promise.resolve()));
+
   const budget = orchestrationEngine.budgetService;
   const hosted = new HostedWorkspaceManager(authConfig.nodeEnv);
   const mcp = new WorkspaceMcpServer(hosted, authConfig.jwtSecret);
-  const connector = new ExternalConnector(projects, orchestrationEngine);
+  const connector = new ExternalConnector(
+    projects,
+    orchestrationEngine,
+    imStore,
+    deps.nodeBridge,
+  );
   let requests = 0;
   const server = http.createServer((req, res) => {
     requests++;
@@ -558,11 +629,321 @@ export function createHttpServer(deps: {
       /^\/api\/projects\/([^/]+)\/(artifacts|hosted-workspaces|git-credentials\/mint)(?:\/([^/]+))?$/,
     );
     const mcpRoute = pathname.match(/^\/api\/mcp\/workspaces\/([^/]+)$/);
+    const imWebhookRoute = pathname.match(/^\/api\/im\/webhooks\/([^/]+)$/);
+    const imChannelRoute = pathname.match(
+      /^\/api\/im\/channels(?:\/([^/]+)(?:\/(test|reconnect))?)?$/,
+    );
+    const imSessionsRoute = pathname === "/api/im/sessions";
+    const providerProxyConfigRoute = pathname.match(
+      /^\/api\/providers\/proxy-config\/([^/]+)$/,
+    );
+    const providerFailoverRoute = pathname === "/api/providers/failover-queue";
+    const providerRoute =
+      !providerProxyConfigRoute && !providerFailoverRoute
+        ? pathname.match(
+            /^\/api\/providers(?:\/([^/]+)(?:\/(activate|health-check))?)?$/,
+          )
+        : null;
+    const nodeProvidersRoute = pathname.match(
+      /^\/api\/nodes\/([^/]+)\/providers$/,
+    );
     const usageRoute = "/api/metrics/resource-usage";
     const dispatchRoute = "/api/orchestration/dispatches";
     const permission = routePermission(method, pathname);
     if (permission && !requirePermission(authCtx, res, authConfig, permission))
       return;
+    if (imWebhookRoute && (method === "GET" || method === "POST")) {
+      const channelId = decodeURIComponent(imWebhookRoute[1]);
+      res.setHeader("Cache-Control", "no-store");
+      void (async () => {
+        try {
+          await imManagerReady;
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of req) {
+            size += chunk.length;
+            if (size > 10 * 1024 * 1024)
+              throw new ProjectError(413, "Body too large");
+            chunks.push(chunk);
+          }
+          const rawBody = Buffer.concat(chunks);
+          const headers: Record<string, string | undefined> = {};
+          for (const [k, v] of Object.entries(req.headers)) {
+            headers[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
+          }
+          const webhookResult = await imManager.handleWebhook(channelId, {
+            method,
+            query,
+            headers,
+            rawBody,
+          });
+          const status = webhookResult.statusCode ?? 200;
+          const contentType =
+            webhookResult.contentType ?? "application/json; charset=utf-8";
+          res.writeHead(status, { "Content-Type": contentType });
+          if (typeof webhookResult.body === "string" && !contentType.includes("application/json")) {
+            res.end(webhookResult.body);
+          } else {
+            res.end(JSON.stringify(webhookResult.body));
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (error instanceof TeamError) {
+            res.writeHead(error.status, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: { code: error.code, message: msg },
+              }),
+            );
+            return;
+          }
+          if (error instanceof ProjectError) {
+            writeError(res, error.status, msg);
+            return;
+          }
+          writeError(res, 500, msg, "IM_WEBHOOK_ERROR");
+        }
+      })();
+      return;
+    }
+    if (
+      imChannelRoute ||
+      imSessionsRoute ||
+      providerProxyConfigRoute ||
+      providerFailoverRoute ||
+      providerRoute ||
+      nodeProvidersRoute
+    ) {
+      res.setHeader("Cache-Control", "no-store");
+      void respondJson(res, 200, async () => {
+        await imManagerReady;
+
+        if (imSessionsRoute && method === "GET") {
+          return {
+            ok: true,
+            sessions: await imManager.listSessions(tenant, {
+              channelId: query.get("channelId") ?? undefined,
+              runId: query.get("runId") ?? undefined,
+            }),
+          };
+        }
+
+        if (imChannelRoute) {
+          const [, rawId, action] = imChannelRoute;
+          const channelId = rawId ? decodeURIComponent(rawId) : undefined;
+          if (!channelId && !action && method === "GET") {
+            const rawPlatform = query.get("platform");
+            if (rawPlatform !== null && !isImPlatform(rawPlatform)) {
+              throw new ProjectError(400, "Invalid IM platform filter");
+            }
+            return {
+              ok: true,
+              channels: await imManager.listChannels(tenant, {
+                platform: rawPlatform ?? undefined,
+                projectId: query.get("projectId") ?? undefined,
+              }),
+            };
+          }
+          const raw = await readRequestBody(req);
+          const body = raw ? JSON.parse(raw) : {};
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            throw new ProjectError(400, "Expected JSON object");
+          }
+          if (!channelId && !action && method === "POST") {
+            return {
+              ok: true,
+              channel: await imManager.createChannel(
+                tenant,
+                body as CreateImChannelInput,
+              ),
+            };
+          }
+          if (channelId && !action && method === "PATCH") {
+            return {
+              ok: true,
+              channel: await imManager.updateChannel(
+                tenant,
+                channelId,
+                body as UpdateImChannelInput,
+              ),
+            };
+          }
+          if (channelId && !action && method === "DELETE") {
+            await imManager.deleteChannel(tenant, channelId);
+            return { ok: true, channelId };
+          }
+          if (channelId && action === "test" && method === "POST") {
+            return imManager.testChannel(tenant, channelId);
+          }
+          if (channelId && action === "reconnect" && method === "POST") {
+            return imManager.reconnectChannel(tenant, channelId);
+          }
+          throw new ProjectError(404, "Unknown IM channel endpoint");
+        }
+
+        if (nodeProvidersRoute && method === "GET") {
+          const nodeId = decodeURIComponent(nodeProvidersRoute[1]);
+          const nodes = deps.nodeBridge
+            ? await deps.nodeBridge.listMergedNodes({ tenantId: tenant })
+            : deps.orchestrationStore
+              ? await deps.orchestrationStore.listNodes({ tenantId: tenant })
+              : [];
+          const found = nodes.find((n) => n.nodeId === nodeId);
+          if (!found) {
+            throw new ProjectError(404, `Execution node not found: ${nodeId}`);
+          }
+          return {
+            ok: true,
+            nodeId: found.nodeId,
+            ...(found.capabilities.ccSwitch
+              ? { ccSwitch: found.capabilities.ccSwitch }
+              : {}),
+            supportedProviderAppTypes:
+              found.capabilities.supportedProviderAppTypes ?? [],
+            providerHealth:
+              found.providerHealth ??
+              providerRouter.getNodeProviderHealth(found.nodeId),
+          } satisfies NodeProvidersInspectionResponse;
+        }
+
+        if (providerProxyConfigRoute) {
+          const appTypeRaw = decodeURIComponent(providerProxyConfigRoute[1]);
+          if (!isProviderAppType(appTypeRaw)) {
+            throw new ProjectError(400, `Invalid provider appType "${appTypeRaw}"`);
+          }
+          if (method === "GET") {
+            return {
+              ok: true,
+              config: await providerStore.getProxyConfig(tenant, appTypeRaw),
+            };
+          }
+          if (method === "PUT") {
+            const raw = await readRequestBody(req);
+            const body = raw ? JSON.parse(raw) : {};
+            if (!body || typeof body !== "object" || Array.isArray(body)) {
+              throw new ProjectError(400, "Expected JSON object");
+            }
+            return {
+              ok: true,
+              config: await providerStore.upsertProxyConfig(
+                tenant,
+                appTypeRaw,
+                body,
+              ),
+            };
+          }
+          throw new ProjectError(404, "Unknown proxy-config endpoint");
+        }
+
+        if (providerFailoverRoute && method === "PUT") {
+          const raw = await readRequestBody(req);
+          const body = raw ? JSON.parse(raw) : {};
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            throw new ProjectError(400, "Expected JSON object");
+          }
+          const input = body as UpdateFailoverQueueInput;
+          const updated = await providerStore.updateFailoverQueue(
+            tenant,
+            input,
+          );
+          return {
+            ok: true,
+            appType: input.appType,
+            providers: updated,
+          };
+        }
+
+        if (providerRoute) {
+          const [, rawId, action] = providerRoute;
+          const providerId = rawId ? decodeURIComponent(rawId) : undefined;
+          if (!providerId && !action && method === "GET") {
+            const rawAppType = query.get("appType");
+            if (rawAppType !== null && !isProviderAppType(rawAppType)) {
+              throw new ProjectError(400, "Invalid provider appType filter");
+            }
+            const list = await providerStore.listProviders(tenant, {
+              appType: rawAppType ?? undefined,
+            });
+            return {
+              ok: true,
+              providers: list,
+              healthByProviderId: providerRouter.getHealthMapForTenant(
+                tenant,
+                list,
+              ),
+            };
+          }
+
+          const raw = await readRequestBody(req);
+          const body = raw ? JSON.parse(raw) : {};
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            throw new ProjectError(400, "Expected JSON object");
+          }
+
+          if (!providerId && !action && method === "POST") {
+            const created = await providerStore.createProvider(
+              tenant,
+              body as CreateAgentProviderInput,
+            );
+            const health = providerRouter.getProviderHealthSnapshot(
+              tenant,
+              created,
+            );
+            return {
+              ok: true,
+              provider: created,
+              ...(health ? { health } : {}),
+            };
+          }
+          if (providerId && !action && method === "PATCH") {
+            const updated = await providerStore.updateProvider(
+              tenant,
+              providerId,
+              body as UpdateAgentProviderInput,
+            );
+            const health = providerRouter.getProviderHealthSnapshot(
+              tenant,
+              updated,
+            );
+            return {
+              ok: true,
+              provider: updated,
+              ...(health ? { health } : {}),
+            };
+          }
+          if (providerId && !action && method === "DELETE") {
+            await providerStore.deleteProvider(tenant, providerId);
+            return { ok: true, providerId };
+          }
+          if (providerId && action === "activate" && method === "POST") {
+            const activated = await providerStore.activateProvider(
+              tenant,
+              providerId,
+            );
+            const health = providerRouter.getProviderHealthSnapshot(
+              tenant,
+              activated,
+            );
+            return {
+              ok: true,
+              provider: activated,
+              ...(health ? { health } : {}),
+            };
+          }
+          if (providerId && action === "health-check" && method === "POST") {
+            const health = await providerRouter.probeProviderHealth(
+              tenant,
+              providerId,
+            );
+            return { ok: true, providerId, health };
+          }
+        }
+
+        throw new ProjectError(404, "Resource not found");
+      });
+      return;
+    }
     if (method === "GET" && pathname === "/metrics") {
       if (
         process.env.AIFC_METRICS_TOKEN &&
@@ -631,7 +1012,7 @@ export function createHttpServer(deps: {
           pathname.startsWith("/api/connectors/") &&
           isAuthWhitelistedRoute(method, pathname)
         ) {
-          await Promise.all([projectsReady, botsReady]);
+          await Promise.all([projectsReady, botsReady, imStoreReady]);
           if (pathname.includes("/webhook/")) res.statusCode = 201;
           return connector.handle(
             pathname,
@@ -3480,12 +3861,27 @@ export function createHttpServer(deps: {
     writeError(res, 404, "Not Found", "NOT_FOUND");
   });
   server.once("close", () => {
+    unbindProviderHealth?.();
+    unbindProviderNodeOffline?.();
     artifacts.close();
+    void imManager
+      .shutdown()
+      .catch(() => console.warn("IM channel manager shutdown failed"))
+      .finally(() => {
+        if (ownedImStore) imStore.close();
+        if (ownedProviderStore) providerStore.close();
+      });
     void hosted
       .disposeAll()
       .catch(() => console.warn("Workspace cleanup failed"));
   });
   if (ownedBots) server.once("close", () => bots.close());
+  Object.assign(server, {
+    imChannelManager: imManager,
+    imChannelStore: imStore,
+    providerStore,
+    providerRouter,
+  });
   return server;
 }
 

@@ -821,3 +821,88 @@ CREATE TABLE IF NOT EXISTS project_artifacts (
 );
 CREATE INDEX IF NOT EXISTS project_artifacts_lookup ON project_artifacts(tenant_id,project_id,created_at);
 -- END R3 ARTIFACTS
+
+-- BEGIN R4 IM_PROVIDER
+CREATE TABLE IF NOT EXISTS im_channels (
+  channel_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  project_id TEXT,
+  platform TEXT NOT NULL,
+  name TEXT NOT NULL,
+  connection_mode TEXT NOT NULL DEFAULT 'webhook',
+  session_mode TEXT NOT NULL DEFAULT 'thread',
+  region TEXT DEFAULT 'cn',
+  api_base_url TEXT,
+  app_id TEXT NOT NULL,
+  app_secret_env_ref TEXT,
+  verification_token_env_ref TEXT,
+  encrypt_key_env_ref TEXT,
+  corp_id TEXT,
+  agent_id TEXT,
+  ws_endpoint TEXT,
+  default_bot_slug TEXT,
+  stream_output_enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'active',
+  last_connected_at BIGINT,
+  last_error TEXT,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_im_channels_tenant ON im_channels(tenant_id, platform);
+
+CREATE TABLE IF NOT EXISTS im_sessions (
+  session_key TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  bot_slug TEXT,
+  active_stream_card_id TEXT,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_im_sessions_run ON im_sessions(run_id);
+CREATE INDEX IF NOT EXISTS idx_im_sessions_tenant_channel ON im_sessions(tenant_id, channel_id);
+
+CREATE TABLE IF NOT EXISTS im_message_dedup (
+  dedup_key TEXT PRIMARY KEY,
+  expires_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_im_message_dedup_expires ON im_message_dedup(expires_at);
+
+CREATE TABLE IF NOT EXISTS agent_providers (
+  provider_id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  app_type TEXT NOT NULL,
+  dialect TEXT NOT NULL,
+  name TEXT NOT NULL,
+  provider_type TEXT NOT NULL DEFAULT 'official',
+  base_url TEXT NOT NULL,
+  api_key_env_ref TEXT,
+  default_model TEXT,
+  extra_env_json TEXT NOT NULL DEFAULT '{}',
+  is_current INTEGER NOT NULL DEFAULT 0,
+  in_failover_queue INTEGER NOT NULL DEFAULT 0,
+  sort_index INTEGER NOT NULL DEFAULT 0,
+  cost_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+  limit_daily_usd DOUBLE PRECISION,
+  limit_monthly_usd DOUBLE PRECISION,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_providers_failover
+  ON agent_providers(tenant_id, app_type, in_failover_queue, sort_index);
+
+CREATE TABLE IF NOT EXISTS provider_proxy_configs (
+  tenant_id TEXT NOT NULL,
+  app_type TEXT NOT NULL,
+  config_json TEXT NOT NULL,
+  updated_at BIGINT NOT NULL,
+  PRIMARY KEY (tenant_id, app_type)
+);
+-- END R4 IM_PROVIDER

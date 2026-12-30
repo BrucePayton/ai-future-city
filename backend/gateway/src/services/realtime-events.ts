@@ -41,6 +41,12 @@ export interface RealtimeEvent {
   timestamp: number;
 }
 
+export type RealtimeEventListener = (
+  event: RealtimeEventType,
+  payload: Record<string, unknown>,
+  tenantId?: string,
+) => void | Promise<void>;
+
 /**
  * 实时事件服务
  */
@@ -48,9 +54,20 @@ export class RealtimeEventsService {
   private wss: WebSocketServer | null = null;
   private tenantClients = new Map<string, Set<AnyWebSocket>>();
   private globalClients = new Set<AnyWebSocket>();
+  private eventListeners = new Set<RealtimeEventListener>();
 
   setWebSocketServer(wss: WebSocketServer): void {
     this.wss = wss;
+  }
+
+  /**
+   * 订阅进程内实时事件（供 IM 渠道出站分发器等内部服务消费）
+   */
+  onEvent(listener: RealtimeEventListener): () => void {
+    this.eventListeners.add(listener);
+    return () => {
+      this.eventListeners.delete(listener);
+    };
   }
 
   /**
@@ -111,6 +128,13 @@ export class RealtimeEventsService {
     // 发送给全局订阅者
     for (const ws of this.globalClients) {
       this.send(ws, message);
+    }
+
+    // 触发进程内事件监听器
+    for (const listener of this.eventListeners) {
+      void Promise.resolve(listener(event, payload, tenantId)).catch((error) => {
+        console.error("[RealtimeEvents] In-process listener error:", error);
+      });
     }
   }
 

@@ -365,6 +365,11 @@ export function isAuthWhitelistedRoute(
   if (upper === "GET" && ["/metrics", "/api/auth/providers"].includes(pathname))
     return true;
   if (
+    (upper === "GET" || upper === "POST") &&
+    /^\/api\/im\/webhooks\/[^/]+$/.test(pathname)
+  )
+    return true;
+  if (
     upper === "POST" &&
     (/^\/api\/(?:mcp\/workspaces\/[^/]+|connectors\/(?:webhook\/[^/]+|feishu\/(?:events|card-action)))$/.test(
       pathname,
@@ -655,13 +660,29 @@ export function routePermission(
   method: string | undefined,
   path: string,
 ): EnterprisePermission | undefined {
-  if (
-    method === "GET" &&
-    /^\/api\/orchestration\/runs\/[^/]+\/(?:analysis|state-graph)$/.test(path)
-  )
-    return "metrics:read";
+  if (method === "GET") {
+    if (
+      /^\/api\/orchestration\/runs\/[^/]+\/(?:analysis|state-graph)$/.test(path)
+    )
+      return "metrics:read";
+    if (
+      path === "/api/im/channels" ||
+      path === "/api/im/sessions" ||
+      path === "/api/providers" ||
+      /^\/api\/providers\/proxy-config\/[^/]+$/.test(path) ||
+      /^\/api\/nodes\/[^/]+\/providers$/.test(path)
+    )
+      return "project:read";
+  }
   if (method === "POST") {
     if (path === "/api/projects") return "project:write";
+    if (
+      path === "/api/im/channels" ||
+      /^\/api\/im\/channels\/[^/]+\/(?:test|reconnect)$/.test(path) ||
+      path === "/api/providers" ||
+      /^\/api\/providers\/[^/]+\/(?:activate|health-check)$/.test(path)
+    )
+      return "project:write";
     if (path === "/api/nodes/pairing-codes") return "node:pair";
     if (/^\/api\/nodes\/[^/]+\/revoke$/.test(path)) return "node:revoke";
     if (
@@ -676,12 +697,23 @@ export function routePermission(
   }
   if (
     ((method === "PATCH" || method === "PUT") &&
-      /^\/api\/projects\/[^/]+$/.test(path)) ||
-    (method === "PUT" && path === "/api/metrics/resource-usage/budget")
+      (/^\/api\/projects\/[^/]+$/.test(path) ||
+        /^\/api\/im\/channels\/[^/]+$/.test(path) ||
+        /^\/api\/providers\/[^/]+$/.test(path))) ||
+    (method === "PUT" &&
+      (path === "/api/metrics/resource-usage/budget" ||
+        path === "/api/providers/failover-queue" ||
+        /^\/api\/providers\/proxy-config\/[^/]+$/.test(path)))
   )
     return "project:write";
-  if (method === "DELETE" && /^\/api\/projects\/[^/]+$/.test(path))
-    return "project:delete";
+  if (method === "DELETE") {
+    if (/^\/api\/projects\/[^/]+$/.test(path)) return "project:delete";
+    if (
+      /^\/api\/im\/channels\/[^/]+$/.test(path) ||
+      /^\/api\/providers\/[^/]+$/.test(path)
+    )
+      return "project:write";
+  }
   if (method === "POST" || method === "DELETE") {
     if (/^\/api\/projects\/[^/]+\/artifacts(?:\/|$)/.test(path))
       return "artifact:write";

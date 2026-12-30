@@ -3,36 +3,58 @@ import {
   TeamError,
   type OrchestrationRuntimeEngine,
 } from "../collaboration/orchestrator.js";
+import type { ImChannelStore } from "../db/im-channel-store.js";
 import {
   ProjectError,
   type ProjectSpaceStore,
 } from "../db/project-space-store.js";
+import { decryptFeishuPayload } from "../im/feishu-adapter.js";
+import type { NodeBridgeRegistry } from "../server/node-bridge-ws.js";
 import type {
   ExternalTriggerRunReceipt,
   ExternalWebhookTriggerInput,
   FeishuCardActionPayload,
 } from "@aifc/protocol";
 
-type Event = Partial<ExternalWebhookTriggerInput & FeishuCardActionPayload> & {
+type CardValue = FeishuCardActionPayload & {
+  command?: string;
+  runId?: string;
+};
+
+type Event = Partial<ExternalWebhookTriggerInput & CardValue> & {
+  encrypt?: string;
   type?: string;
   challenge?: string;
   projectId?: string;
-  header?: { token?: string };
+  uuid?: string;
+  header?: { token?: string; event_id?: string };
   token?: string;
-  action?: { value?: FeishuCardActionPayload };
+  action?: { value?: CardValue };
   event?: {
-    message?: { content?: string };
-    action?: { value?: FeishuCardActionPayload };
+    message?: { message_id?: string; content?: string };
+    action?: { value?: CardValue };
   };
 };
 export class ExternalConnector {
   constructor(
     private projects: ProjectSpaceStore,
     private engine: OrchestrationRuntimeEngine,
+    private imStore?: ImChannelStore,
+    private nodeBridge?: NodeBridgeRegistry,
   ) {}
   async handle(path: string, raw: Buffer, signature?: string) {
-    const body: Event = JSON.parse(raw.toString("utf8"));
+    let body: Event = JSON.parse(raw.toString("utf8"));
     const webhook = path.startsWith("/api/connectors/webhook/");
+    if (!webhook && typeof body.encrypt === "string" && body.encrypt.trim()) {
+      const encryptKey = process.env.AIFC_FEISHU_ENCRYPT_KEY?.trim();
+      if (!encryptKey)
+        throw new TeamError(
+          401,
+          "FEISHU_ENCRYPT_KEY_MISSING",
+          "Missing AIFC_FEISHU_ENCRYPT_KEY",
+        );
+      body = JSON.parse(decryptFeishuPayload(body.encrypt.trim(), encryptKey));
+    }
     let id = webhook ? path.split("/").pop() : body.projectId,
       slug = body.botSlug,
       goal = body.goal;
@@ -50,8 +72,36 @@ export class ExternalConnector {
           "Invalid verification token",
         );
       if (path.endsWith("/card-action")) {
-        const { itemId, resolution, retry } =
+        const val =
           body.event?.action?.value ?? body.action?.value ?? body;
+        if (val.command === "stop" && val.runId) {
+          const snap = this.engine.getRunSnapshot(val.runId);
+          if (!snap) throw new ProjectError(404, "Run not found");
+          const active = snap.dispatches.filter(
+            (d) =>
+              d.liveness !== "confirmed_exited" &&
+              (d.status === "working" || d.status === "waiting_reply"),
+          );
+          for (const disp of active) {
+            if (disp.nodeId && this.nodeBridge?.isConnected(disp.nodeId)) {
+              await this.nodeBridge
+                .request(disp.nodeId, "dispatch.cancel", {
+                  dispatchId: disp.dispatchId,
+                  reason: "Stopped via Feishu card action",
+                })
+                .catch(() => undefined);
+            }
+            await this.engine
+              .escalateDispatch({
+                dispatchId: disp.dispatchId,
+                stopReason: "exited",
+                detail: "Stopped via Feishu card action",
+              })
+              .catch(() => undefined);
+          }
+          return { ok: true, stoppedCount: active.length };
+        }
+        const { itemId, resolution, retry } = val;
         const item = this.engine
           .listNeedsYou("open")
           .find((i) => i.itemId === itemId);
@@ -66,6 +116,17 @@ export class ExternalConnector {
         if (retry === true && item.retryAllowed)
           await this.engine.retryDispatch({ dispatchId: item.dispatchId });
         return { ok: true, item };
+      }
+      const dedupId =
+        body.header?.event_id || body.uuid || body.event?.message?.message_id;
+      if (dedupId && this.imStore) {
+        const first = await this.imStore.claimMessageDedup(
+          "legacy_feishu_connector",
+          dedupId,
+        );
+        if (!first) {
+          return { ok: true, deduplicated: true };
+        }
       }
       const content = body.event?.message?.content || goal || "";
       let text = content;

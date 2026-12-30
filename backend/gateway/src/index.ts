@@ -1,5 +1,9 @@
 import { BotStore } from "./db/bot-store.js";
+import { ImChannelStore } from "./db/im-channel-store.js";
 import { ProjectSpaceStore } from "./db/project-space-store.js";
+import { ProviderStore } from "./db/provider-store.js";
+import { ImChannelManager } from "./im/manager.js";
+import { ProviderRouterService } from "./services/provider-router.js";
 import { AssistantConfigStore } from "./assistants/assistant-config.js";
 import {
   DelistedAssistantIds,
@@ -230,6 +234,11 @@ const projectSpaceStore = new ProjectSpaceStore(pgPool ?? env.orchestrationSqlit
 await projectSpaceStore.init();
 const botStore = new BotStore(pgPool ?? env.orchestrationSqlitePath);
 await botStore.init();
+const imChannelStore = new ImChannelStore(pgPool ?? env.orchestrationSqlitePath);
+await imChannelStore.init();
+const providerStore = new ProviderStore(pgPool ?? env.orchestrationSqlitePath);
+await providerStore.init();
+const providerRouter = new ProviderRouterService({ store: providerStore });
 const nodeBridge = new NodeBridgeRegistry({
   projectSpaceStore,
   validTokens: inboundTokens,
@@ -237,6 +246,12 @@ const nodeBridge = new NodeBridgeRegistry({
   store: orchestrationStore,
   metricsStore,
   devices,
+});
+nodeBridge.onNodeProviderHealth((nodeId, tenantId, snapshots) => {
+  providerRouter.recordNodeProviderHealth(nodeId, tenantId, snapshots);
+});
+nodeBridge.onNodeOffline((nodeId) => {
+  providerRouter.clearNodeProviderHealth(nodeId);
 });
 
 const openClaw = new OpenClawGatewayService({
@@ -261,6 +276,7 @@ const orchestration = new OrchestrationRuntimeEngine({
   gatewayHttpUrl: env.publicGatewayUrl || `http://127.0.0.1:${env.port}`,
   botStore,
   projectSpaceStore,
+  providerRouter,
   openClaw,
   assistantConfig,
   persistAssistantsData,
@@ -274,9 +290,22 @@ const orchestration = new OrchestrationRuntimeEngine({
 });
 await orchestration.init();
 
+const imChannelManager = new ImChannelManager({
+  store: imChannelStore,
+  engine: orchestration,
+  projectSpaceStore,
+  botStore,
+  nodeBridge,
+});
+await imChannelManager.init();
+
 const server = createHttpServer({
   botStore,
   projectSpaceStore,
+  imChannelStore,
+  imChannelManager,
+  providerStore,
+  providerRouter,
   publicGatewayUrl: env.publicGatewayUrl,
   nodeBridgeWsPath: env.nodeBridgeWsPath,
   devices,
@@ -356,11 +385,14 @@ let shuttingDown = false;
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  await imChannelManager.shutdown();
   orchestration.dispose();
   nodeBridge.closeAll();
   openClawInboundRegistry.closeAll();
   await openClaw.disconnect();
   await orchestrationStore.close();
+  imChannelStore.close();
+  providerStore.close();
   botStore.close();
   projectSpaceStore.close();
   await assetsStore.close();

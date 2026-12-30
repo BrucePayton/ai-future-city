@@ -1,4 +1,5 @@
 import type { ArtifactStore } from "../db/artifact-store.js";
+import type { ProviderRouterService } from "../services/provider-router.js";
 import { ResourceBudgetService } from "../services/resource-budget.js";
 import { mintScopedGitAuth } from "../services/git-credential-service.js";
 import {
@@ -403,6 +404,7 @@ export class OrchestrationRuntimeEngine {
 
   botStore?: BotStore;
   artifactStore?: ArtifactStore;
+  providerRouter?: ProviderRouterService;
   readonly budgetService = new ResourceBudgetService();
   projectSpaceStore?: ProjectSpaceStore;
 
@@ -531,6 +533,7 @@ export class OrchestrationRuntimeEngine {
     assetsStore?: IAssetsStore;
     experienceStore?: IExperienceStore;
     metricsStore?: IMetricsStore;
+    providerRouter?: ProviderRouterService;
     nodeBridge?: NodeBridgeRegistry;
     seedDefaultRun?: boolean;
     autoStartScheduler?: boolean;
@@ -556,6 +559,7 @@ export class OrchestrationRuntimeEngine {
     this.assetsStore = deps?.assetsStore;
     this.experienceStore = deps?.experienceStore;
     this.metricsStore = deps?.metricsStore;
+    this.providerRouter = deps?.providerRouter;
     this.llmPlanner = deps?.llmPlanner;
     this.seedDefaultRun = deps?.seedDefaultRun !== false;
     this.reconnectGraceMs = deps?.reconnectGraceMs;
@@ -2591,6 +2595,13 @@ export class OrchestrationRuntimeEngine {
                 task.pendingWipArtifactId,
               )
             : null;
+          const providerRoute = await this.providerRouter
+            ?.resolveDispatchRoute({
+              tenantId: tenant,
+              dialect: agentDialect,
+              node: nodeSummary,
+            })
+            .catch(() => undefined);
           const execRes = await this.nodeBridge.request(
             targetNodeId,
             "dispatch.execute",
@@ -2618,6 +2629,7 @@ export class OrchestrationRuntimeEngine {
               ...(mountedAssets ? { mountedAssets } : {}),
               ...(mountedExperiences ? { mountedExperiences } : {}),
               sandboxPolicy,
+              ...(providerRoute ? { providerRoute } : {}),
               resumeWipPatch: art
                 ? {
                     artifactId: art.artifactId,

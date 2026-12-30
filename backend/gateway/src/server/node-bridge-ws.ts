@@ -13,6 +13,7 @@ import {
   isNodeIdleTelemetry,
   isNodeRegisterFrame,
   isNodeRpcResponseFrame,
+  isProviderHealthSnapshot,
   MAX_NODE_SLOTS,
   NODE_BRIDGE_WS_PATH,
   NODE_HEARTBEAT_INTERVAL_MS,
@@ -39,6 +40,7 @@ import {
   type NodeRpcResultMap,
   type NodeStatus,
   type NodeSummary,
+  type ProviderHealthSnapshot,
 } from "@aifc/protocol";
 import { WebSocketServer, type WebSocket } from "ws";
 
@@ -119,6 +121,7 @@ export interface ManagedNodeConnection {
   status: NodeActiveStatus;
   reportedAvailability?: NodeAvailability;
   telemetry?: NodeIdleTelemetry;
+  providerHealth?: ProviderHealthSnapshot[];
   activeSlots: number;
   maxSlots: number;
   allocatedDispatches: Set<string>;
@@ -240,6 +243,13 @@ export class NodeBridgeRegistry {
   >();
   private readonly reconcileListeners = new Set<
     (ctx: NodeReconnectReconcileContext) => void | Promise<void>
+  >();
+  private readonly providerHealthListeners = new Set<
+    (
+      nodeId: string,
+      tenantId: string,
+      snapshots: ProviderHealthSnapshot[],
+    ) => void | Promise<void>
   >();
 
   projectSpaceStore?: ProjectSpaceStore;
@@ -1088,6 +1098,23 @@ export class NodeBridgeRegistry {
     if (frame.telemetry !== undefined && isNodeIdleTelemetry(frame.telemetry)) {
       conn.telemetry = { ...frame.telemetry };
     }
+    if (
+      frame.providerHealth !== undefined &&
+      Array.isArray(frame.providerHealth) &&
+      frame.providerHealth.every(isProviderHealthSnapshot)
+    ) {
+      conn.providerHealth = frame.providerHealth.map((snap) => ({ ...snap }));
+      for (const listener of this.providerHealthListeners) {
+        void Promise.resolve(
+          listener(nodeId, conn.tenantId, conn.providerHealth),
+        ).catch((err) => {
+          console.error(
+            `[gateway:node-bridge] Error in providerHealth listener for ${nodeId}:`,
+            err,
+          );
+        });
+      }
+    }
     conn.lastHeartbeatAt = Date.now();
 
     const summary = this.toNodeSummary(conn, true);
@@ -1236,6 +1263,17 @@ export class NodeBridgeRegistry {
   ): () => void {
     this.reconcileListeners.add(listener);
     return () => this.reconcileListeners.delete(listener);
+  }
+
+  onNodeProviderHealth(
+    listener: (
+      nodeId: string,
+      tenantId: string,
+      snapshots: ProviderHealthSnapshot[],
+    ) => void | Promise<void>,
+  ): () => void {
+    this.providerHealthListeners.add(listener);
+    return () => this.providerHealthListeners.delete(listener);
   }
 
   closeAll(): void {
@@ -1628,6 +1666,9 @@ export class NodeBridgeRegistry {
       status: connected ? conn.status : "offline",
       availability: deriveAvailability(conn, connected),
       ...(conn.telemetry ? { telemetry: { ...conn.telemetry } } : {}),
+      ...(conn.providerHealth
+        ? { providerHealth: conn.providerHealth.map((s) => ({ ...s })) }
+        : {}),
       activeSlots: connected ? conn.activeSlots : 0,
       maxSlots: conn.maxSlots,
       capabilities: conn.capabilities,
