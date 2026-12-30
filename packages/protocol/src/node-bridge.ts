@@ -17,6 +17,16 @@ import {
   type WorkerLivenessState,
   type WorktreeIsolationMode,
 } from "./orchestration.js";
+import {
+  isDispatchProviderRoute,
+  isLocalCcSwitchDiscovery,
+  isProviderAppType,
+  isProviderHealthSnapshot,
+  type DispatchProviderRoute,
+  type LocalCcSwitchDiscovery,
+  type ProviderAppType,
+  type ProviderHealthSnapshot,
+} from "./provider-switch.js";
 
 /**
  * AIFutureCity Multi-Connection Execution Node Bridge Protocol (`/ws/node-bridge`)
@@ -145,6 +155,8 @@ export interface NodeCapabilities {
   harnessVersion?: 1;
   supportsEphemeralMirror?: boolean;
   detectedAgents?: DetectedAgentInfo[];
+  ccSwitch?: LocalCcSwitchDiscovery;
+  supportedProviderAppTypes?: ProviderAppType[];
   os?: string;
   arch?: string;
 }
@@ -256,6 +268,7 @@ export interface NodeHeartbeatFrame {
   status: NodeActiveStatus;
   availability?: NodeAvailability;
   telemetry?: NodeIdleTelemetry;
+  providerHealth?: ProviderHealthSnapshot[];
   timestamp: number;
 }
 
@@ -270,6 +283,7 @@ export interface NodeSummary {
   status: NodeStatus;
   availability?: NodeAvailability;
   telemetry?: NodeIdleTelemetry;
+  providerHealth?: ProviderHealthSnapshot[];
   activeSlots: number;
   maxSlots: number;
   capabilities: NodeCapabilities;
@@ -367,6 +381,7 @@ export interface DispatchExecuteParams {
   mountedExperiences?: MountedExperienceItem[];
   sandboxPolicy: SandboxPolicy;
   resumeWipPatch?: ResumeWipPatchDescriptor;
+  providerRoute?: DispatchProviderRoute;
 }
 
 export interface DispatchExecuteResult {
@@ -808,6 +823,10 @@ export function isNodeRegisterFrame(frame: unknown): frame is NodeRegisterFrame 
             typeof agent.available === "boolean" &&
             typeof agent.supportsNonInteractive === "boolean",
         ))) &&
+    (caps.ccSwitch === undefined || isLocalCcSwitchDiscovery(caps.ccSwitch)) &&
+    (caps.supportedProviderAppTypes === undefined ||
+      (Array.isArray(caps.supportedProviderAppTypes) &&
+        caps.supportedProviderAppTypes.every(isProviderAppType))) &&
     (frame.availability === undefined ||
       isNodeAvailability(frame.availability)) &&
     (frame.telemetry === undefined || isNodeIdleTelemetry(frame.telemetry)) &&
@@ -857,6 +876,9 @@ export function isNodeHeartbeatFrame(
     (frame.availability === undefined ||
       isNodeAvailability(frame.availability)) &&
     (frame.telemetry === undefined || isNodeIdleTelemetry(frame.telemetry)) &&
+    (frame.providerHealth === undefined ||
+      (Array.isArray(frame.providerHealth) &&
+        frame.providerHealth.every(isProviderHealthSnapshot))) &&
     typeof frame.timestamp === "number"
   );
 }
@@ -879,6 +901,12 @@ export function isNodeRpcRequestFrame(
       (typeof repoRoot === "string" && !!repoRoot.trim() && repoUrl === undefined) ||
       (typeof repoUrl === "string" && !!repoUrl.trim() && repoRoot === undefined)
     );
+  }
+  if (
+    frame.method === "dispatch.execute" &&
+    frame.params.providerRoute !== undefined
+  ) {
+    return isDispatchProviderRoute(frame.params.providerRoute);
   }
   return true;
 }

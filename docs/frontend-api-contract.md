@@ -1362,3 +1362,313 @@ Stage 1 锁定共享类型和接口语义。以下为后续实现与联调的验
 故障记录区分 `active` 和 `recovered`，提供分类、置信度、直接任务、传递影响、可验证证据与处置建议。展示时应区分“无活动故障”和“全部任务已完成”。日志摘要提供字节数、块数、白名单信号及序号。若有 `missingChunks` 或 `truncatedChunks`，提示观测不完整。诊断响应不包含邮件正文、原始日志、命令、补丁、凭据或自由文本执行摘要。
 
 依赖边 `depends_on` 从依赖方指向前置任务，展示数据流时应反向绘制。委派边 `delegated` 从父任务指向子任务，`retry` 从旧派单指向新派单。图与分析为只读查询。参数错误返回 400 和 `INVALID_QUERY`，查无运行时返回 404 和 `RUN_NOT_FOUND`，这两种错误体为 `{ ok: false, error: string, code: string }`。
+
+## Round 4（R4）：统一 IM 渠道管理（飞书/企业微信）与多供应商切换/熔断代理
+
+Step 1 锁定共享类型、HTTP 契约与 `/ws/node-bridge` 增量字段，作为网关（`@aifc/backend-gateway`）、执行节点（`@aifc/node-cli`）与主前端（`AIFutureCity-Web/Aifuturecity`）的唯一事实来源（SSOT）。所有类型均由 `@aifc/protocol` 导出，时间戳统一为 Unix 毫秒。
+
+### 1. 安全与零侵入红线
+
+1. **零明文密钥入库与回传**：所有密钥字段（`appSecretEnvRef`、`verificationTokenEnvRef`、`encryptKeyEnvRef`、`apiKeyEnvRef`）**仅允许存储合法环境变量名**（匹配 `^[A-Za-z_][A-Za-z0-9_]*$`，可使用 `isValidEnvRefName` 校验）。严禁传入、落库或在任何 HTTP/WS 响应中回传真实 `appSecret`、`encryptKey`、`EncodingAESKey` 或 `apiKey`；接口仅通过布尔标记（`hasAppSecret`、`hasVerificationToken`、`hasEncryptKey`、`hasApiKey`）提示服务端是否已解析到非空凭据。
+2. **SSRF 强制校验**：自定义 `apiBaseUrl`、`wsEndpoint`（`wss://` 掩码为 `https://` 校验）及供应商 `baseUrl` 均须通过服务端主机与私网/元数据地址（如 `169.254.169.254`）防护校验；本地供应商仅在 `providerType === "local" | "cc-switch-mirror"` 时允许显式白名单回环地址。
+3. **本机零侵入**：`aifc-node` 对 `~/.cc-switch/cc-switch.db` 严格采用 `readOnly: true` 只读打开，绝不读取 `settings_config` 中的敏感密钥、绝不改写本地库或 `~/.openclaw`；按单代理环境变量（`ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `GEMINI_API_BASE`）仅注入本次 CLI 子进程，任务结束立即销毁。
+
+### 2. 统一 IM 渠道管理与多平台回调 HTTP API
+
+管理端点统一走租户 JWT 鉴权（`enforce` / `compat`）与 RBAC 权限校验；回调端点加入免 JWT 白名单，按对应平台签名/Token 与加密规则核验。
+
+| Method | Path | 权限 / 鉴权 | 请求体 / 查询参数 | 成功响应 |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/im/channels` | `project:read` | 可选 `?platform=feishu\|lark\|wecom&projectId=<id>` | `ListImChannelsResponse`（`{ ok: true, channels: ImChannelConfig[] }`） |
+| `POST` | `/api/im/channels` | `org:manage` 或 `project:write` | `CreateImChannelInput` | `ImChannelResponse`（`{ ok: true, channel: ImChannelConfig }`） |
+| `PATCH` | `/api/im/channels/:channelId` | `project:write` | `UpdateImChannelInput`（可传 `null` 清空可选绑定） | `ImChannelResponse`（`{ ok: true, channel: ImChannelConfig }`） |
+| `DELETE` | `/api/im/channels/:channelId` | `project:write` | 无请求体（自动停止活跃 `longconn` 长连接） | `DeleteImChannelResponse`（`{ ok: true, channelId: string }`） |
+| `POST` | `/api/im/channels/:channelId/test` | `project:write` | 无请求体 | `ImChannelTestResult` |
+| `POST` | `/api/im/channels/:channelId/reconnect` | `project:write` | 无请求体（仅 `connectionMode === "longconn"`） | `ImChannelReconnectResponse`（`{ ok: true, channel, connected }`） |
+| `GET` | `/api/im/sessions` | `project:read` | 可选 `?channelId=<id>&runId=<id>` | `ListImSessionsResponse`（`{ ok: true, sessions: ImSessionBinding[] }`） |
+| `POST` / `GET` | `/api/im/webhooks/:channelId` | 平台签名/加密校验（免 JWT 白名单） | 飞书 `url_verification`/加密事件/卡片回调；企微 `GET echostr` 验签或 `POST` AES-256-CBC 报文/`msgtype="stream"` 拉流 | 按平台协议原样返回 challenge / 明文或加密响应（`< 200ms` 异步 ACK，5 分钟 `eventId \|\| messageId` 幂等去重） |
+| `POST` | `/api/connectors/feishu/events` | Token/签名校验（向后兼容白名单） | 飞书事件回调载荷 | 内部委托默认飞书 `ImChannelAdapter` 处理 |
+| `POST` | `/api/connectors/feishu/card-action` | Token/签名校验（向后兼容白名单） | 飞书交互卡片动作回调载荷 | 支持 `needs_you` 审批、`/stop` 中止与重试按钮回调 |
+
+#### 2.1 创建飞书长连接渠道请求与响应示例（`POST /api/im/channels`）
+
+```json
+{
+  "platform": "feishu",
+  "name": "研发协同飞书机器人",
+  "projectId": "proj_orders",
+  "connectionMode": "longconn",
+  "sessionMode": "thread",
+  "region": "cn",
+  "appId": "cli_a6f01234567890ab",
+  "appSecretEnvRef": "AIFC_FEISHU_APP_SECRET",
+  "defaultBotSlug": "backend-lead",
+  "streamOutputEnabled": true,
+  "status": "active"
+}
+```
+
+```json
+{
+  "ok": true,
+  "channel": {
+    "channelId": "imch_feishu_01",
+    "tenantId": "tenant_default",
+    "projectId": "proj_orders",
+    "platform": "feishu",
+    "name": "研发协同飞书机器人",
+    "connectionMode": "longconn",
+    "sessionMode": "thread",
+    "region": "cn",
+    "appId": "cli_a6f01234567890ab",
+    "appSecretEnvRef": "AIFC_FEISHU_APP_SECRET",
+    "hasAppSecret": true,
+    "hasVerificationToken": false,
+    "hasEncryptKey": false,
+    "defaultBotSlug": "backend-lead",
+    "streamOutputEnabled": true,
+    "status": "active",
+    "lastConnectedAt": 1767075000000,
+    "createdAt": 1767075000000,
+    "updatedAt": 1767075000000
+  }
+}
+```
+
+#### 2.2 创建企业微信（WeCom）渠道请求示例（`POST /api/im/channels`）
+
+企业微信支持智能机器人长连接（`connectionMode: "longconn"`）与加密 Webhook（`connectionMode: "webhook"`）双模式；无原生嵌套话题时 `sessionMode` 默认使用 `"user"`（按 `${channelId}:${chatId}:${userId}` 绑定 Run）：
+
+```json
+{
+  "platform": "wecom",
+  "name": "企微研发智能助手",
+  "projectId": "proj_orders",
+  "connectionMode": "webhook",
+  "sessionMode": "user",
+  "appId": "wecom_bot_orders",
+  "corpId": "ww1234567890abcdef",
+  "agentId": "1000012",
+  "appSecretEnvRef": "AIFC_WECOM_BOT_SECRET",
+  "verificationTokenEnvRef": "AIFC_WECOM_TOKEN",
+  "encryptKeyEnvRef": "AIFC_WECOM_ENCODING_AES_KEY",
+  "streamOutputEnabled": true
+}
+```
+
+#### 2.3 连通性探测响应示例（`POST /api/im/channels/:channelId/test`）
+
+```json
+{
+  "ok": true,
+  "channelId": "imch_feishu_01",
+  "platform": "feishu",
+  "connectionMode": "longconn",
+  "reachable": true,
+  "authenticated": true,
+  "botOpenId": "ou_8899aabbccddeeff",
+  "botName": "研发协同飞书机器人",
+  "latencyMs": 142,
+  "checkedAt": 1767075010000
+}
+```
+
+#### 2.4 会话绑定与内置斜杠指令约定
+
+- `ImSessionBinding.sessionKey` 在 `thread` 模式下为 `${channelId}:${threadId}`，在 `user` 模式下为 `${channelId}:${chatId}:${userId}`。
+- 全平台统一支持内置斜杠指令：
+  - `/stop`：中止当前会话绑定 Run 下正在执行的 Dispatch；
+  - `/status`：返回当前 Run 任务进度、执行节点与门禁摘要；
+  - `/bot <slug>`：切换当前会话默认指派的专家 Bot；
+  - `/clear`：解绑当前会话与旧 Run，下一条消息开启全新 Run。
+
+### 3. 多供应商档案、故障转移队列与熔断代理 HTTP API
+
+`ProviderAppType` 支持 `"claude" | "codex" | "gemini" | "antigravity" | "openclaw" | "aider" | "openai-compatible"`。
+
+| Method | Path | 权限 / 鉴权 | 请求体 / 查询参数 | 成功响应 |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/providers` | `project:read` | 可选 `?appType=<ProviderAppType>` | `ListAgentProvidersResponse`（`{ ok: true, providers, healthByProviderId? }`） |
+| `POST` | `/api/providers` | `org:manage` 或 `project:write` | `CreateAgentProviderInput` | `AgentProviderResponse`（`{ ok: true, provider, health? }`） |
+| `PATCH` | `/api/providers/:providerId` | `project:write` | `UpdateAgentProviderInput` | `AgentProviderResponse`（`{ ok: true, provider, health? }`） |
+| `DELETE` | `/api/providers/:providerId` | `project:write` | 无请求体（若 `isCurrent === true` 须先激活备用项，否则返回 `409`） | `DeleteAgentProviderResponse`（`{ ok: true, providerId }`） |
+| `POST` | `/api/providers/:providerId/activate` | `project:write` | 无请求体（原子将该项设为同 `appType` 下唯一 `isCurrent: true`） | `AgentProviderResponse`（`{ ok: true, provider, health? }`） |
+| `PUT` | `/api/providers/failover-queue` | `project:write` | `UpdateFailoverQueueInput`（`{ appType, providerIds }`） | `UpdateFailoverQueueResponse`（`{ ok: true, appType, providers }`） |
+| `POST` | `/api/providers/:providerId/health-check` | `project:write` | 无请求体 | `ProviderHealthCheckResponse`（`{ ok: true, providerId, health }`） |
+| `GET` | `/api/providers/proxy-config/:appType` | `project:read` | 路径参数 `:appType` | `ProviderProxyConfigResponse`（`{ ok: true, config }`） |
+| `PUT` | `/api/providers/proxy-config/:appType` | `project:write` | `Partial<Omit<ProviderProxyConfig, "appType">>` | `ProviderProxyConfigResponse`（`{ ok: true, config }`） |
+| `GET` | `/api/nodes/:nodeId/providers` | `project:read` | 路径参数 `:nodeId` | `NodeProvidersInspectionResponse` |
+
+#### 3.1 新增供应商请求与响应示例（`POST /api/providers`）
+
+```json
+{
+  "appType": "claude",
+  "name": "Anthropic Enterprise Primary",
+  "providerType": "official",
+  "baseUrl": "https://api.anthropic.com",
+  "apiKeyEnvRef": "AIFC_ANTHROPIC_PRIMARY_KEY",
+  "defaultModel": "claude-sonnet-4-20250514",
+  "extraEnv": {
+    "ANTHROPIC_SMALL_FAST_MODEL": "claude-3-5-haiku-latest"
+  },
+  "isCurrent": true,
+  "inFailoverQueue": true,
+  "sortIndex": 0,
+  "costMultiplier": 1.0,
+  "limitDailyUsd": 50,
+  "limitMonthlyUsd": 1000,
+  "enabled": true
+}
+```
+
+```json
+{
+  "ok": true,
+  "provider": {
+    "providerId": "prov_claude_01",
+    "tenantId": "tenant_default",
+    "appType": "claude",
+    "dialect": "claude-code",
+    "name": "Anthropic Enterprise Primary",
+    "providerType": "official",
+    "baseUrl": "https://api.anthropic.com",
+    "apiKeyEnvRef": "AIFC_ANTHROPIC_PRIMARY_KEY",
+    "hasApiKey": true,
+    "defaultModel": "claude-sonnet-4-20250514",
+    "extraEnv": {
+      "ANTHROPIC_SMALL_FAST_MODEL": "claude-3-5-haiku-latest"
+    },
+    "isCurrent": true,
+    "inFailoverQueue": true,
+    "sortIndex": 0,
+    "costMultiplier": 1.0,
+    "limitDailyUsd": 50,
+    "limitMonthlyUsd": 1000,
+    "enabled": true,
+    "createdAt": 1767075100000,
+    "updatedAt": 1767075100000
+  }
+}
+```
+
+#### 3.2 更新故障转移队列示例（`PUT /api/providers/failover-queue`）
+
+```json
+{
+  "appType": "claude",
+  "providerIds": ["prov_claude_01", "prov_claude_backup_02", "prov_claude_local_03"]
+}
+```
+
+列表内供应商按索引顺序更新 `inFailoverQueue: true` 与 `sortIndex: 0..N-1`，同租户同 `appType` 下未包含在数组中的其余供应商自动置 `inFailoverQueue: false`。
+
+#### 3.3 代理与熔断策略默认参数（`GET / PUT /api/providers/proxy-config/:appType`）
+
+由 `createDefaultProviderProxyConfig(appType)` 生成，默认与 `CC-Switch` 对齐：
+
+```json
+{
+  "ok": true,
+  "config": {
+    "appType": "claude",
+    "proxyEnabled": true,
+    "listenAddress": "127.0.0.1",
+    "listenPort": 0,
+    "autoFailoverEnabled": true,
+    "maxRetries": 3,
+    "streamingFirstByteTimeoutSec": 60,
+    "streamingIdleTimeoutSec": 120,
+    "nonStreamingTimeoutSec": 600,
+    "circuitFailureThreshold": 4,
+    "circuitSuccessThreshold": 2,
+    "circuitTimeoutSec": 60,
+    "circuitErrorRateThreshold": 0.6,
+    "circuitMinRequests": 10
+  }
+}
+```
+
+#### 3.4 查看节点上报的 CC-Switch 发现与健康快照（`GET /api/nodes/:nodeId/providers`）
+
+```json
+{
+  "ok": true,
+  "nodeId": "aifc-node-macbook-01",
+  "ccSwitch": {
+    "detected": true,
+    "dbReadable": true,
+    "proxyReachable": true,
+    "proxyUrl": "http://127.0.0.1:15721",
+    "activeByAppType": {
+      "claude": {
+        "providerName": "Anthropic Official",
+        "failoverCount": 2,
+        "costMultiplier": 1.0
+      },
+      "codex": {
+        "providerName": "OpenAI Enterprise",
+        "failoverCount": 1,
+        "costMultiplier": 0.8
+      }
+    }
+  },
+  "supportedProviderAppTypes": ["claude", "codex", "gemini", "antigravity", "openclaw", "aider"],
+  "providerHealth": [
+    {
+      "providerId": "prov_claude_01",
+      "appType": "claude",
+      "circuitStatus": "closed",
+      "consecutiveFailures": 0,
+      "errorRate": 0,
+      "lastLatencyMs": 310,
+      "dailySpendUsd": 4.25,
+      "budgetExceeded": false,
+      "lastCheckedAt": 1767075120000
+    }
+  ]
+}
+```
+
+### 4. `NodeBridge`（`/ws/node-bridge`）增量帧契约（向后兼容）
+
+以下字段均为**可选增量字段**，未升级的旧版 `aifc-node` 省略时网关按默认无代理（`node_default`）兼容处理：
+
+1. **注册能力声明（`node.register.capabilities` / `NodeSummary.capabilities`）**：
+   - `ccSwitch?: LocalCcSwitchDiscovery`：只读探测到的本机 `CC-Switch` 数据库与 `127.0.0.1:15721` 代理可达性摘要；
+   - `supportedProviderAppTypes?: ProviderAppType[]`：当前节点支持的供应商应用类型集合。
+2. **心跳与节点列表健康快照（`node.heartbeat` / `GET /api/nodes` 的 `NodeSummary`）**：
+   - `providerHealth?: ProviderHealthSnapshot[]`：节点各供应商熔断器实时状态（`closed | open | half_open`）、连续失败次数、错误率、延迟与预算触顶标记。
+3. **派单按单供应商路由（`dispatch.execute.params`）**：
+   - `providerRoute?: DispatchProviderRoute`：
+
+```json
+{
+  "mode": "gateway_profile",
+  "appType": "claude",
+  "preferredProviderId": "prov_claude_01",
+  "failoverProviderIds": ["prov_claude_01", "prov_claude_backup_02"],
+  "costBudgetUsd": 5.0,
+  "upstreams": [
+    {
+      "providerId": "prov_claude_01",
+      "name": "Anthropic Enterprise Primary",
+      "baseUrl": "https://api.anthropic.com",
+      "apiKeyEnvRef": "AIFC_ANTHROPIC_PRIMARY_KEY",
+      "defaultModel": "claude-sonnet-4-20250514",
+      "costMultiplier": 1.0
+    },
+    {
+      "providerId": "prov_claude_backup_02",
+      "name": "Backup Relay",
+      "baseUrl": "https://relay.example.com/anthropic",
+      "apiKeyEnvRef": "AIFC_ANTHROPIC_BACKUP_KEY",
+      "costMultiplier": 1.2
+    }
+  ]
+}
+```
+
+- `mode === "node_default"`：不注入代理覆盖，沿用节点本机 CLI 默认配置；
+- `mode === "cc_switch_proxy"`：将本次 CLI 子进程的对应 `*_BASE_URL` 指向本机可达的 `CC-Switch` 代理（默认 `http://127.0.0.1:15721`）；
+- `mode === "gateway_profile"`：由 `aifc-node` 启动绑定 `127.0.0.1:<随机空闲端口>` 的单任务轻量 Failover Proxy，签发一次性 `scopedProxyToken`，遇到 `429 / 502 / 503 / 504`、首字节超时或日/月预算触顶时自动按 `failoverProviderIds` 顺序切源；队列全部耗尽超预算时上报 `reason: "budget_exceeded"` 升级至 `NeedsYou`，绝不无限自动返修。

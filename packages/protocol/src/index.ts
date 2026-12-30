@@ -9,3 +9,5 @@ export * from "./project-space.js";
 export * from "./expert-bot.js";
 export * from "./enterprise.js";
 export * from "./harness.js";
+export * from "./im-channel.js";
+export * from "./provider-switch.js";
