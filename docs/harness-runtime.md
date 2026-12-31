@@ -112,4 +112,4 @@ pnpm test:harness
 AIFC_TEST_PG=1 pnpm test:harness
 ```
 
-`test:harness` 在独立临时目录和回环端口启动网关、节点和 Git 仓库。先由两个节点接力执行，再让单个节点用 8 个槽位完成 16 个任务。模型 CLI 由本地脚本模拟。PostgreSQL 变体要求普通用户可执行 `initdb` 和 `pg_ctl`，数据库只监听测试专用 Unix 套接字。要保留脱敏的阻塞和恢复示例，可将 `AIFC_TEST_REPORT_DIR` 指向已有的空目录。正式上线前仍需在目标环境验证实际模型账号、外部门户和 Orca 联动。
+`test:harness` 在独立临时目录和回环端口启动网关、节点和 Git 仓库。网关从临时目录内的构建副本启动，避开仓库根目录的 `.env.local` 和 `.env`。先由两个节点接力执行，再让单个节点用 8 个槽位完成 16 个任务。模型 CLI 由本地脚本模拟。PostgreSQL 变体要求普通用户可执行 `initdb` 和 `pg_ctl`，数据库只监听测试专用 Unix 套接字。要保留脱敏的阻塞和恢复示例，可将 `AIFC_TEST_REPORT_DIR` 指向已有的空目录。正式上线前仍需在目标环境验证实际模型账号、外部门户和 Orca 联动。

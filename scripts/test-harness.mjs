@@ -1,11 +1,13 @@
 // Run after pnpm build with node --test scripts/test-harness.mjs.
 // Set AIFC_TEST_PG=1 to use an isolated local PostgreSQL cluster instead of SQLite.
-// The gateway, bridge clients and Git are real. Only the two model CLIs are fixtures.
+// The gateway, bridge clients and Git are real. Model CLIs are fixtures.
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,9 +26,20 @@ import {
   MAX_NODE_SLOTS,
 } from "../packages/protocol/dist/index.js";
 
-const gateway = fileURLToPath(new URL("../backend/gateway/dist/index.js", import.meta.url));
 const cli = fileURLToPath(new URL("../client/node-cli/dist/cli.js", import.meta.url));
 const exec = promisify(execFile);
+
+function isolatedGateway(dir) {
+  // The gateway locates .env.local and .env relative to its module, independently
+  // of cwd and HOME. Keep that root private, sharing only installed dependencies.
+  const source = fileURLToPath(new URL("../backend/gateway/", import.meta.url));
+  const target = join(dir, "isolated", "backend", "gateway");
+  mkdirSync(target, { recursive: true });
+  cpSync(join(source, "dist"), join(target, "dist"), { recursive: true });
+  writeFileSync(join(target, "package.json"), '{"type":"module"}\n');
+  symlinkSync(join(source, "node_modules"), join(target, "node_modules"), "dir");
+  return join(target, "dist", "index.js");
+}
 
 async function port() {
   const server = createServer().listen(0, "127.0.0.1");
@@ -367,6 +380,7 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
     if (pgData) rmSync(pgData, { recursive: true, force: true, maxRetries: 3 });
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
+  const gateway = isolatedGateway(dir);
   if (process.env.AIFC_TEST_PG === "1") {
     // A private Unix socket keeps this independent of local user databases and port 5432.
     pgData = mkdtempSync("/tmp/aifc-pg-");
