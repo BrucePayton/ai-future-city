@@ -1,5 +1,6 @@
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import {
+  isAgentDialectId,
   isReviewVerdictValue,
   type BotMemoryTidyUpInput,
   type CrystallizeSkillInput,
@@ -15,7 +16,7 @@ export const teamUsage = [
   "      [--run-id <id>] [--target <text>] [--bot <address>] [--dialect <d>] [--command <cmd>] [--gate <cmd>]",
   "  aifc-node team send-mail --type <type> --to <actor> --body <text> [--run-id <id>] [--dispatch-id <id>] [--task-id <id>]",
   "  aifc-node team reply-mail --mail-id <id> --body <text> [--run-id <id>]",
-  "  aifc-node team review-verdict --task-id <id> --verdict <verdict> --summary <text> [--issue <text>]",
+  "  aifc-node team review-verdict --task-id <id> --verdict <verdict> --summary <text> [--reviewed-commit-sha <sha>] [--issue <text>]",
   "  aifc-node team tool-approval --tool-name <name> --reason <text> [--args-summary <text>] [--dispatch-id <id>]",
   "  aifc-node team tidy-up --bot-id <id> [--line-cap <n>] [--dry-run]",
   "  aifc-node team crystallize-skill --experience-id <id> [--name <name>] [--namespace <ns>] [--version <v>] [--bind-bot <id>]",
@@ -54,6 +55,7 @@ function parse(args: string[]) {
         "reply-to-mail-id": str,
         verdict: str,
         summary: str,
+        "reviewed-commit-sha": str,
         issue: { ...str, multiple: true },
         "tool-name": str,
         reason: str,
@@ -143,14 +145,7 @@ export async function runTeam(
         throw Error("Conflicting parent dispatch flags");
       if (v["auto-dispatch"] && v["no-auto-dispatch"]) throw Error("Conflicting dispatch flags");
       const dialect = v.dialect;
-      if (
-        dialect !== undefined &&
-        dialect !== "codex" &&
-        dialect !== "claude-code" &&
-        dialect !== "gemini" &&
-        dialect !== "openclaw" &&
-        dialect !== "deepseek-harness"
-      )
+      if (dialect !== undefined && !isAgentDialectId(dialect))
         throw Error("Invalid dialect");
       return post("/api/orchestration/subagents/spawn", {
         parentDispatchId: required(
@@ -188,17 +183,25 @@ export async function runTeam(
         replyToMailId: reply ? required(v["mail-id"], "mail-id") : v["reply-to-mail-id"],
       });
     }
-    case "review-verdict":
+    case "review-verdict": {
       if (!isReviewVerdictValue(v.verdict)) throw Error("Invalid --verdict");
+      const reviewedCommitSha =
+        v["reviewed-commit-sha"] === undefined
+          ? undefined
+          : required(v["reviewed-commit-sha"].trim(), "reviewed-commit-sha");
+      if (reviewedCommitSha && /\s/.test(reviewedCommitSha))
+        throw Error("Invalid --reviewed-commit-sha");
       return post(
         "/api/orchestration/tasks/" + segment(v["task-id"], "task-id") + "/review-verdict",
         {
           reviewerDispatchId: dispatchId,
+          reviewedCommitSha,
           verdict: v.verdict,
           summary: required(v.summary, "summary"),
           blockingIssues: v.issue,
         } satisfies SubmitReviewVerdictInput,
       );
+    }
     case "tool-approval":
       return post(
         "/api/orchestration/dispatches/" + segment(dispatchId, "dispatch-id") + "/tool-approval",

@@ -8,6 +8,7 @@
     "dev:backend": "pnpm --dir backend run dev:gateway",
     "dev:web": "pnpm --dir web run dev",
     "dev:client": "pnpm --dir client run dev:agent-sdk",
+    "test:harness": "node --test scripts/test-harness.mjs",
     "test:client:connection": "pnpm --dir client run test:openclaw:connection",
     "test:client:openai": "pnpm --dir client run test:openclaw:openai"
   },

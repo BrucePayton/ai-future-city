@@ -8,3 +8,4 @@ export * from "./node-bridge.js";
 export * from "./project-space.js";
 export * from "./expert-bot.js";
 export * from "./enterprise.js";
+export * from "./harness.js";

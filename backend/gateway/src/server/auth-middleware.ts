@@ -655,6 +655,11 @@ export function routePermission(
   method: string | undefined,
   path: string,
 ): EnterprisePermission | undefined {
+  if (
+    method === "GET" &&
+    /^\/api\/orchestration\/runs\/[^/]+\/(?:analysis|state-graph)$/.test(path)
+  )
+    return "metrics:read";
   if (method === "POST") {
     if (path === "/api/projects") return "project:write";
     if (path === "/api/nodes/pairing-codes") return "node:pair";

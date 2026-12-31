@@ -9,18 +9,20 @@
  * 5. Longest HID keyboard/mouse idle duration (`hidIdleSec`)
  */
 
-import type {
-  AgentDialectId,
-  ExpertBot,
-  DispatchPriority,
-  NodeAvailability,
-  NodeSummary,
-  OrchestrationTask,
-  WorktreeIsolationMode,
+import {
+  MAX_NODE_SLOTS,
+  type AgentDialectId,
+  type DispatchPriority,
+  type ExpertBot,
+  type NodeAvailability,
+  type NodeSummary,
+  type OrchestrationTask,
+  type WorktreeIsolationMode,
 } from "@aifc/protocol";
 
-import type { PlacementProject, NodeGrant } from "../db/project-space-store.js";
 import type { PersistedWorkerDispatch } from "../db/orchestration-store.js";
+import type { NodeGrant, PlacementProject } from "../db/project-space-store.js";
+import { isSameTenant } from "../server/auth-middleware.js";
 import type { NodeBridgeRegistry } from "../server/node-bridge-ws.js";
 
 export interface SchedulableTaskDescriptor {
@@ -33,6 +35,7 @@ export interface SchedulableTaskDescriptor {
 }
 
 export interface PickBestNodeOptions {
+  tenantId?: string;
   bot?: Pick<ExpertBot, "primaryNodeId" | "backupNodeIds" | "paused">;
   project?: PlacementProject;
   grantFor?: (nodeId: string) => NodeGrant | undefined;
@@ -40,6 +43,10 @@ export interface PickBestNodeOptions {
   repoRoot?: string;
   /** Node IDs excluded for this placement attempt (e.g. a node that just preempted the task). */
   excludeNodeIds?: string[];
+}
+
+function clampMaxSlots(raw: number): number {
+  return Math.min(MAX_NODE_SLOTS, Math.max(1, Math.floor(raw || 1)));
 }
 
 export function repoRootMatchesNode(
@@ -70,14 +77,16 @@ export function repoRootMatchesNode(
   });
 }
 
-export function resolveEffectiveAvailability(node: NodeSummary): NodeAvailability {
+export function resolveEffectiveAvailability(
+  node: NodeSummary,
+): NodeAvailability {
   if (node.connected === false || node.status === "offline") {
     return "offline";
   }
   if (node.status === "draining") {
     return "draining";
   }
-  const maxSlots = Math.max(1, node.maxSlots);
+  const maxSlots = clampMaxSlots(node.maxSlots);
   if (node.activeSlots >= maxSlots) {
     return "slot_full";
   }
@@ -104,11 +113,19 @@ export function isNodeEligibleForTask(
     return false;
   }
 
+  if (node.credentialRevoked) {
+    return false;
+  }
+
+  if (options?.tenantId && !isSameTenant(node.tenantId, options.tenantId)) {
+    return false;
+  }
+
   if (options?.excludeNodeIds?.includes(node.nodeId)) {
     return false;
   }
 
-  const maxSlots = Math.max(1, node.maxSlots);
+  const maxSlots = clampMaxSlots(node.maxSlots);
   if (node.activeSlots >= maxSlots) {
     return false;
   }
@@ -123,9 +140,15 @@ export function isNodeEligibleForTask(
     return false;
   }
 
+  // Negotiated Harness v1 clients execute in isolated worktrees (promoting "current" -> "new-child")
+  const effectiveMode: WorktreeIsolationMode | undefined =
+    task.worktreeMode === "current" && node.capabilities.harnessVersion === 1
+      ? "new-child"
+      : task.worktreeMode;
+
   if (
-    task.worktreeMode &&
-    task.worktreeMode !== "current" &&
+    effectiveMode &&
+    effectiveMode !== "current" &&
     node.capabilities.supportsWorktree === false
   ) {
     return false;
@@ -137,9 +160,17 @@ export function isNodeEligibleForTask(
       ? task.repoRoot
       : undefined);
   const project = options?.project;
-  if (node.credentialRevoked) return false;
+  const grant = options?.grantFor?.(node.nodeId);
+
+  if (
+    grant &&
+    options?.tenantId &&
+    !isSameTenant(grant.tenantId, options.tenantId)
+  ) {
+    return false;
+  }
+
   if (project) {
-    const grant = options?.grantFor?.(node.nodeId);
     if (
       !node.capabilities.supportsWorktree ||
       project.status !== "active" ||
@@ -159,7 +190,13 @@ export function isNodeEligibleForTask(
     )
       return false;
   } else if (targetRepo && !repoRootMatchesNode(targetRepo, node.repoRoots)) {
-    return false;
+    const isLegacyDefaultOpenClaw =
+      node.hostType === "openclaw" &&
+      node.repoRoots.length === 0 &&
+      targetRepo === "ai-future-city";
+    if (!isLegacyDefaultOpenClaw) {
+      return false;
+    }
   }
 
   if (!node.capabilities.dialects.includes(task.preferredDialect)) {
@@ -180,7 +217,7 @@ export function scoreNodeForTask(
   const availability = resolveEffectiveAvailability(node);
   const idleReadyWeight = availability === "idle_ready" ? 1_000_000 : 0;
 
-  const maxSlots = Math.max(1, node.maxSlots);
+  const maxSlots = clampMaxSlots(node.maxSlots);
   const freeSlots = Math.max(0, maxSlots - node.activeSlots);
   const freeSlotRatio = freeSlots / maxSlots;
 
@@ -204,8 +241,8 @@ function compareCandidateNodes(a: NodeSummary, b: NodeSummary): number {
     return bIdle - aIdle;
   }
 
-  const aMax = Math.max(1, a.maxSlots);
-  const bMax = Math.max(1, b.maxSlots);
+  const aMax = clampMaxSlots(a.maxSlots);
+  const bMax = clampMaxSlots(b.maxSlots);
   const aFree = Math.max(0, aMax - a.activeSlots);
   const bFree = Math.max(0, bMax - b.activeSlots);
   const aRatio = aFree / aMax;
@@ -336,7 +373,7 @@ export class IdleAwareScheduler {
 
   private timer: NodeJS.Timeout | null = null;
   private unbindAvailability?: () => void;
-  private activeTick: Promise<SchedulerTickResult> | null = null;
+  private tickQueue: Promise<unknown> = Promise.resolve();
 
   constructor(params: {
     host: SchedulerRuntimeHost;
@@ -390,19 +427,20 @@ export class IdleAwareScheduler {
     this.unbindAvailability = undefined;
   }
 
+  /**
+   * Strictly serializes all concurrent `tick()` invocations through a FIFO promise chain
+   * so overlapping timer, availability, preemption, and manual HTTP ticks never double-assign tasks or slots.
+   */
   async tick(options?: SchedulerTickOptions): Promise<SchedulerTickResult> {
-    if (this.activeTick) {
-      await this.activeTick.catch(() => undefined);
-    }
-    const current = this.runSingleTick(options);
-    this.activeTick = current;
-    try {
-      return await current;
-    } finally {
-      if (this.activeTick === current) {
-        this.activeTick = null;
-      }
-    }
+    const next = this.tickQueue.then(
+      () => this.runSingleTick(options),
+      () => this.runSingleTick(options),
+    );
+    this.tickQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   private async runSingleTick(
@@ -433,6 +471,9 @@ export class IdleAwareScheduler {
 
     const matched: SchedulerMatchRecord[] = [];
     for (const item of candidates) {
+      // Re-check live task status since an earlier iteration in this tick could have altered state
+      if (item.task.status !== "ready") continue;
+
       const project = item.projectId
         ? await this.host.loadProject?.(item).catch(() => undefined)
         : undefined;
@@ -447,6 +488,7 @@ export class IdleAwareScheduler {
         bot ? { ...item.task, preferredDialect: bot.dialect } : item.task,
         onlineNodes,
         {
+          tenantId: item.tenantId,
           bot,
           project,
           grantFor: (id) => this.nodeBridge?.getGrant(id),

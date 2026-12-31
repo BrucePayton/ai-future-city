@@ -2,7 +2,7 @@ import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join, isAbsolute } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { DetectedAgentInfo } from "@aifc/protocol";
+import type { AgentDialectId, DetectedAgentInfo } from "@aifc/protocol";
 
 const drivers = [
   ["claude-code", "claude", "-p"],
@@ -11,7 +11,8 @@ const drivers = [
   ["antigravity", "agy", "-p"],
   ["openclaw", "openclaw", "agent", "--agent", "main", "--message"],
   ["aider", "aider", "--message"],
-] as const;
+  ["deepseek-harness", "dsh", "headless"],
+] as const satisfies ReadonlyArray<readonly [AgentDialectId, string, ...string[]]>;
 
 async function probe(binary: string) {
   const extensions =

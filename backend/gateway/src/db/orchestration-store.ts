@@ -13,11 +13,20 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import {
+  isLogSignalCode,
   isNodeAvailability,
+  isNodeHostType,
   isNodeIdleTelemetry,
+  isReviewVerdictValue,
+  isRunEvidenceKind,
+  isRunTransitionType,
+  isSandboxBackend,
+  LOG_SIGNAL_CODES,
   normalizeNodeHostType,
   type AgentDialectId,
   type AgentEffortLevel,
+  type DispatchLogSignal,
+  type DispatchLogSummary,
   type DispatchPriority,
   type EscalationStopReason,
   type MountedAssetIds,
@@ -25,6 +34,7 @@ import {
   type NeedsYouReason,
   type NodeAvailability,
   type NodeCapabilities,
+  type NodeHostType,
   type NodeIdleTelemetry,
   type NodeStatus,
   type NodeSummary,
@@ -34,6 +44,10 @@ import {
   type OrchestrationRunStatus,
   type OrchestrationTask,
   type OrchestrationTaskStatus,
+  type ReviewVerdictValue,
+  type RunEvidence,
+  type RunTransition,
+  type SandboxBackend,
   type TaskSpec,
   type VerificationReceipt,
   type WorkerDispatch,
@@ -54,12 +68,35 @@ export type PersistedOrchestrationRun = OrchestrationRun & {
   runtimeMode?: OrchestrationRuntimeMode;
 };
 
+export interface PersistedDispatchHarnessMetadata {
+  log?: DispatchLogSummary;
+  eventId?: string;
+  failureReason?: string;
+  exitCode?: number;
+  gatePassed?: boolean;
+  reviewedCommitSha?: string;
+  commitSha?: string;
+  verifiedAt?: number;
+  preemptReason?: string;
+  tokensUsed?: number;
+  sandboxBackend?: SandboxBackend;
+  hostType?: NodeHostType;
+  changedFileCount?: number;
+  verdict?: ReviewVerdictValue;
+}
+
 export type PersistedWorkerDispatch = WorkerDispatch & {
   nodeId?: string;
   repoRoot?: string;
   runtimeMode?: OrchestrationRuntimeMode;
   sessionId?: string;
+  harness?: PersistedDispatchHarnessMetadata;
 };
+
+export interface ListRunTransitionsResult {
+  transitions: RunTransition[];
+  hasMore: boolean;
+}
 
 export type PersistedRunSnapshot = {
   run: PersistedOrchestrationRun;
@@ -87,7 +124,22 @@ export interface IOrchestrationStore {
   init(): Promise<void>;
   loadAll(): Promise<OrchestrationPersistedState>;
   loadAllSync?(): OrchestrationPersistedState;
-  saveRunSnapshot(snapshot: PersistedRunSnapshot): void | Promise<void>;
+  saveRunSnapshot(
+    snapshot: PersistedRunSnapshot,
+    transitions?: readonly RunTransition[],
+  ): void | Promise<void>;
+  listRunTransitions?(
+    runId: string,
+    after: number,
+    limit: number,
+  ): ListRunTransitionsResult | Promise<ListRunTransitionsResult>;
+  getLastRunTransitionSeq?(runId: string): number | Promise<number>;
+  getRunSnapshot?(
+    runId: string,
+  ): PersistedRunSnapshot | undefined | Promise<PersistedRunSnapshot | undefined>;
+  getRunStatus?(
+    runId: string,
+  ): OrchestrationRunStatus | undefined | Promise<OrchestrationRunStatus | undefined>;
   upsertDispatch(dispatch: PersistedWorkerDispatch): void | Promise<void>;
   upsertNode(node: NodeSummary): void | Promise<void>;
   markNodeOffline(
@@ -220,7 +272,471 @@ type DispatchExtraMetadata = Partial<ReturnType<typeof dispatchTeam>> & {
   distilledExperienceId?: string;
   disableExperienceInjection?: boolean;
   reworkAttempt?: number;
+  harness?: PersistedDispatchHarnessMetadata;
 };
+
+export const WHITELISTED_DISPATCH_FAILURE_REASONS = [
+  "sandbox_blocked",
+  "budget_exceeded",
+  "memory_limit_exceeded",
+  "network_blocked",
+  "worktree_error",
+  "process_exited",
+  "timeout",
+  "cancelled",
+  "preempted",
+  "internal_error",
+  "gate_failed",
+  "policy_blocked",
+  "node_offline",
+  "lease_conflict",
+  "review_rejected",
+  "merge_conflict",
+  "worker_exited",
+  "exited",
+  "lost",
+] as const;
+
+export type WhitelistedDispatchFailureReason =
+  (typeof WHITELISTED_DISPATCH_FAILURE_REASONS)[number];
+
+const FAILURE_REASON_SET = new Set<string>(WHITELISTED_DISPATCH_FAILURE_REASONS);
+
+export const WHITELISTED_NODE_PREEMPT_REASONS = [
+  "user_activity_detected",
+  "outside_allowed_window",
+  "resource_pressure",
+  "node_draining",
+] as const;
+
+export type WhitelistedNodePreemptReason =
+  (typeof WHITELISTED_NODE_PREEMPT_REASONS)[number];
+
+const PREEMPT_REASON_SET = new Set<string>(WHITELISTED_NODE_PREEMPT_REASONS);
+
+const EVIDENCE_REASON_CODE_SET = new Set<string>([
+  ...WHITELISTED_DISPATCH_FAILURE_REASONS,
+  ...WHITELISTED_NODE_PREEMPT_REASONS,
+  "decision_question",
+  "policy_gate",
+  "liveness_unverifiable",
+  "rework_exhausted",
+  "merged",
+  "pending_review",
+  "daily_budget_exceeded",
+  "question_hold",
+  "handoff_hold",
+  "review_hold",
+  "heartbeat_timeout",
+  "disconnected",
+]);
+
+const TRANSITION_STATE_SET = new Set<string>([
+  "active",
+  "needs_you",
+  "completed",
+  "failed",
+  "pending",
+  "ready",
+  "dispatched",
+  "settled",
+  "working",
+  "waiting_reply",
+  "closed",
+  "exited",
+  "lost",
+  "preempted",
+  "not_required",
+  "pending_review",
+  "approved",
+  "changes_requested",
+  "merged_cleaned",
+  "cleaned_unmerged",
+  "abandoned_cleaned",
+  "status",
+  "question",
+  "reply",
+  "handoff",
+  "escalation",
+  "worker_done",
+  "review_request",
+  "review_verdict",
+  "open",
+  "resolved",
+]);
+
+const SUSPECTED_SECRET_PREFIX_RE =
+  /^(?:sk-|ghp_|gho_|ghs_|github_pat_|xox[baprs]-|eyJ|Bearer\s)/i;
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_COMMIT_SHA_RE = /^[0-9a-fA-F]{3,64}$/;
+const SAFE_TRIGGER_RE = /^[a-z][a-z0-9_.]*[a-z0-9]$/;
+const MAX_LOG_SIGNALS = LOG_SIGNAL_CODES.length * 2;
+
+function extractWhitelistedEnum<T extends string>(
+  raw: unknown,
+  allowed: ReadonlySet<string>,
+): T | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (allowed.has(trimmed)) return trimmed as T;
+  const leading = trimmed.match(/^\[?([a-z][a-z0-9_]{1,40})\]?(?:[:\s]|$)/)?.[1];
+  if (leading && allowed.has(leading)) return leading as T;
+  return undefined;
+}
+
+export function sanitizeFailureReason(
+  raw: unknown,
+): WhitelistedDispatchFailureReason | undefined {
+  return extractWhitelistedEnum<WhitelistedDispatchFailureReason>(
+    raw,
+    FAILURE_REASON_SET,
+  );
+}
+
+export function sanitizePreemptReason(
+  raw: unknown,
+): WhitelistedNodePreemptReason | undefined {
+  return extractWhitelistedEnum<WhitelistedNodePreemptReason>(
+    raw,
+    PREEMPT_REASON_SET,
+  );
+}
+
+export function sanitizeEvidenceReasonCode(raw: unknown): string | undefined {
+  return extractWhitelistedEnum<string>(raw, EVIDENCE_REASON_CODE_SET);
+}
+
+export function sanitizeSafeId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    !SAFE_IDENTIFIER_RE.test(trimmed) ||
+    SUSPECTED_SECRET_PREFIX_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function sanitizeCommitSha(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return SAFE_COMMIT_SHA_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function toSafeNonNegInt(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
+  }
+  if (typeof raw === "bigint") {
+    return raw >= 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(raw)
+      : undefined;
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    return Number.isSafeInteger(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function toSafeInt(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) ? raw : undefined;
+  }
+  if (typeof raw === "bigint") {
+    return raw >= BigInt(Number.MIN_SAFE_INTEGER) &&
+      raw <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(raw)
+      : undefined;
+  }
+  if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    return Number.isSafeInteger(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+export function sanitizeDispatchLogSummary(
+  raw: unknown,
+): DispatchLogSummary | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const stdoutChunks = toSafeNonNegInt(obj.stdoutChunks) ?? 0;
+  const stderrChunks = toSafeNonNegInt(obj.stderrChunks) ?? 0;
+  const stdoutBytes = toSafeNonNegInt(obj.stdoutBytes) ?? 0;
+  const stderrBytes = toSafeNonNegInt(obj.stderrBytes) ?? 0;
+  const lastSeq = toSafeNonNegInt(obj.lastSeq) ?? 0;
+  const missingChunks = toSafeNonNegInt(obj.missingChunks);
+  const truncatedChunks = toSafeNonNegInt(obj.truncatedChunks);
+  const firstChunkAt = toSafeNonNegInt(obj.firstChunkAt);
+  const lastChunkAt = toSafeNonNegInt(obj.lastChunkAt);
+  const signals: DispatchLogSignal[] = [];
+  if (Array.isArray(obj.signals)) {
+    for (const item of obj.signals) {
+      if (signals.length >= MAX_LOG_SIGNALS) break;
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const s = item as Record<string, unknown>;
+      if (!isLogSignalCode(s.code)) continue;
+      if (s.stream !== "stdout" && s.stream !== "stderr") continue;
+      const seq = toSafeNonNegInt(s.seq);
+      const count = toSafeNonNegInt(s.count);
+      if (seq === undefined || count === undefined || count < 1) continue;
+      const sigLastSeq = toSafeNonNegInt(s.lastSeq);
+      signals.push({
+        code: s.code,
+        stream: s.stream,
+        seq,
+        ...(sigLastSeq !== undefined ? { lastSeq: sigLastSeq } : {}),
+        count,
+      });
+    }
+  }
+  return {
+    stdoutChunks,
+    stderrChunks,
+    stdoutBytes,
+    stderrBytes,
+    lastSeq,
+    ...(missingChunks !== undefined ? { missingChunks } : {}),
+    ...(truncatedChunks !== undefined ? { truncatedChunks } : {}),
+    ...(firstChunkAt !== undefined ? { firstChunkAt } : {}),
+    ...(lastChunkAt !== undefined ? { lastChunkAt } : {}),
+    signals,
+  };
+}
+
+export function sanitizeDispatchHarness(
+  raw: unknown,
+): PersistedDispatchHarnessMetadata | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const log = sanitizeDispatchLogSummary(obj.log);
+  const eventId = sanitizeSafeId(obj.eventId);
+  const failureReason = sanitizeFailureReason(obj.failureReason);
+  const exitCode = toSafeInt(obj.exitCode);
+  const gatePassed =
+    typeof obj.gatePassed === "boolean" ? obj.gatePassed : undefined;
+  const reviewedCommitSha = sanitizeCommitSha(obj.reviewedCommitSha);
+  const commitSha = sanitizeCommitSha(obj.commitSha);
+  const verifiedAt = toSafeNonNegInt(obj.verifiedAt);
+  const preemptReason = sanitizePreemptReason(obj.preemptReason);
+  const tokensUsed = toSafeNonNegInt(obj.tokensUsed);
+  const sandboxBackend = isSandboxBackend(obj.sandboxBackend)
+    ? obj.sandboxBackend
+    : undefined;
+  const hostType = isNodeHostType(obj.hostType) ? obj.hostType : undefined;
+  const changedFileCount = toSafeNonNegInt(obj.changedFileCount);
+  const verdict = isReviewVerdictValue(obj.verdict) ? obj.verdict : undefined;
+
+  const result: PersistedDispatchHarnessMetadata = {
+    ...(log ? { log } : {}),
+    ...(eventId ? { eventId } : {}),
+    ...(failureReason ? { failureReason } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(gatePassed !== undefined ? { gatePassed } : {}),
+    ...(reviewedCommitSha ? { reviewedCommitSha } : {}),
+    ...(commitSha ? { commitSha } : {}),
+    ...(verifiedAt !== undefined ? { verifiedAt } : {}),
+    ...(preemptReason ? { preemptReason } : {}),
+    ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+    ...(sandboxBackend ? { sandboxBackend } : {}),
+    ...(hostType ? { hostType } : {}),
+    ...(changedFileCount !== undefined ? { changedFileCount } : {}),
+    ...(verdict ? { verdict } : {}),
+  };
+
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function sanitizeRunEvidence(raw: unknown): RunEvidence | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (!isRunEvidenceKind(obj.kind)) return undefined;
+  const transitionSeq = toSafeNonNegInt(obj.transitionSeq);
+  const taskId = sanitizeSafeId(obj.taskId);
+  const dispatchId = sanitizeSafeId(obj.dispatchId);
+  const nodeId = sanitizeSafeId(obj.nodeId);
+  const mailId = sanitizeSafeId(obj.mailId);
+  const itemId = sanitizeSafeId(obj.itemId);
+  const leaseToken = toSafeNonNegInt(obj.leaseToken);
+  const signalCode = isLogSignalCode(obj.signalCode)
+    ? obj.signalCode
+    : undefined;
+  const logSeq = toSafeNonNegInt(obj.logSeq);
+  const exitCode = toSafeInt(obj.exitCode);
+  const gatePassed =
+    typeof obj.gatePassed === "boolean" ? obj.gatePassed : undefined;
+  const commitSha = sanitizeCommitSha(obj.commitSha);
+  const expectedCommitSha = sanitizeCommitSha(obj.expectedCommitSha);
+  const conflictFileCount = toSafeNonNegInt(obj.conflictFileCount);
+  const verdict = isReviewVerdictValue(obj.verdict) ? obj.verdict : undefined;
+  const reasonCode = sanitizeEvidenceReasonCode(obj.reasonCode);
+  const observedAt = toSafeNonNegInt(obj.observedAt);
+
+  return {
+    kind: obj.kind,
+    ...(transitionSeq !== undefined && transitionSeq >= 1
+      ? { transitionSeq }
+      : {}),
+    ...(taskId ? { taskId } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+    ...(nodeId ? { nodeId } : {}),
+    ...(mailId ? { mailId } : {}),
+    ...(itemId ? { itemId } : {}),
+    ...(leaseToken !== undefined ? { leaseToken } : {}),
+    ...(signalCode ? { signalCode } : {}),
+    ...(logSeq !== undefined ? { logSeq } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(gatePassed !== undefined ? { gatePassed } : {}),
+    ...(commitSha ? { commitSha } : {}),
+    ...(expectedCommitSha ? { expectedCommitSha } : {}),
+    ...(conflictFileCount !== undefined ? { conflictFileCount } : {}),
+    ...(verdict ? { verdict } : {}),
+    ...(reasonCode ? { reasonCode } : {}),
+    ...(observedAt !== undefined ? { observedAt } : {}),
+  };
+}
+
+export function sanitizeRunTransition(raw: unknown): RunTransition | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const seq = toSafeNonNegInt(obj.seq);
+  if (seq === undefined || seq < 1) return undefined;
+  if (!isRunTransitionType(obj.type)) return undefined;
+  if (
+    obj.from !== null &&
+    obj.from !== undefined &&
+    (typeof obj.from !== "string" || !TRANSITION_STATE_SET.has(obj.from))
+  ) {
+    return undefined;
+  }
+  const from = typeof obj.from === "string" ? obj.from : null;
+  if (typeof obj.to !== "string" || !TRANSITION_STATE_SET.has(obj.to)) {
+    return undefined;
+  }
+  if (
+    typeof obj.trigger !== "string" ||
+    obj.trigger.length > 64 ||
+    !SAFE_TRIGGER_RE.test(obj.trigger)
+  ) {
+    return undefined;
+  }
+  const trigger = obj.trigger;
+  const timestamp = toSafeNonNegInt(obj.timestamp);
+  if (timestamp === undefined) return undefined;
+  const taskId = sanitizeSafeId(obj.taskId);
+  const dispatchId = sanitizeSafeId(obj.dispatchId);
+  const nodeId = sanitizeSafeId(obj.nodeId);
+  const hostType = isNodeHostType(obj.hostType) ? obj.hostType : undefined;
+  const leaseToken = toSafeNonNegInt(obj.leaseToken);
+  let causedBySeq: number | undefined;
+  if (obj.causedBySeq !== undefined && obj.causedBySeq !== null) {
+    const causedBySeqRaw = toSafeNonNegInt(obj.causedBySeq);
+    if (
+      causedBySeqRaw === undefined ||
+      causedBySeqRaw < 1 ||
+      causedBySeqRaw >= seq
+    ) {
+      return undefined;
+    }
+    causedBySeq = causedBySeqRaw;
+  }
+  if (obj.evidence !== undefined && !Array.isArray(obj.evidence)) {
+    return undefined;
+  }
+  const evidence: RunEvidence[] = [];
+  if (Array.isArray(obj.evidence)) {
+    for (const item of obj.evidence) {
+      if (evidence.length >= 32) break;
+      const clean = sanitizeRunEvidence(item);
+      if (clean) evidence.push(clean);
+    }
+  }
+
+  return {
+    seq,
+    type: obj.type,
+    ...(taskId ? { taskId } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+    ...(nodeId ? { nodeId } : {}),
+    ...(hostType ? { hostType } : {}),
+    ...(leaseToken !== undefined ? { leaseToken } : {}),
+    from,
+    to: obj.to,
+    trigger,
+    timestamp,
+    ...(causedBySeq !== undefined ? { causedBySeq } : {}),
+    evidence,
+  };
+}
+
+function validateTransitionBatch(
+  transitions: readonly RunTransition[],
+): RunTransition[] {
+  const validated: RunTransition[] = [];
+  for (let i = 0; i < transitions.length; i++) {
+    const t = sanitizeRunTransition(transitions[i]);
+    if (!t) {
+      throw new Error(`Invalid run transition at index ${i}`);
+    }
+    if (i > 0 && t.seq !== validated[i - 1].seq + 1) {
+      throw new Error(
+        `Non-contiguous run transition seq: expected ${validated[i - 1].seq + 1}, got ${t.seq}`,
+      );
+    }
+    validated.push(t);
+  }
+  return validated;
+}
+
+function buildDispatchExtraMetadata(
+  d: PersistedWorkerDispatch,
+): DispatchExtraMetadata {
+  const harness = sanitizeDispatchHarness(d.harness);
+  return {
+    ...dispatchTeam(d),
+    ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
+    ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
+    ...(d.sessionId ? { sessionId: d.sessionId } : {}),
+    ...(d.priority ? { priority: d.priority } : {}),
+    ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
+    ...(d.injectedExperienceIds
+      ? { injectedExperienceIds: d.injectedExperienceIds }
+      : {}),
+    ...(d.distilledExperienceId
+      ? { distilledExperienceId: d.distilledExperienceId }
+      : {}),
+    ...(d.disableExperienceInjection
+      ? { disableExperienceInjection: true }
+      : {}),
+    ...(d.reworkAttempt !== undefined
+      ? { reworkAttempt: d.reworkAttempt }
+      : {}),
+    ...(harness ? { harness } : {}),
+  };
+}
+
+function mapTransitionRow(row: Record<string, unknown>): RunTransition | undefined {
+  const rawEvidence = parseJsonValue<unknown[]>(row.evidence_json, []);
+  return sanitizeRunTransition({
+    seq: row.seq,
+    type: row.transition_type,
+    taskId: row.task_id ?? undefined,
+    dispatchId: row.dispatch_id ?? undefined,
+    nodeId: row.node_id ?? undefined,
+    hostType: row.host_type ?? undefined,
+    leaseToken: toOptionalNumber(row.lease_token),
+    from: row.from_state ?? null,
+    to: row.to_state,
+    trigger: row.trigger,
+    timestamp: toNumber(row.timestamp_ms, 0),
+    causedBySeq: toOptionalNumber(row.caused_by_seq),
+    evidence: Array.isArray(rawEvidence) ? rawEvidence : [],
+  });
+}
 
 type MailExtraMetadata = {
   subject?: string;
@@ -355,6 +871,7 @@ function mapTaskRow(row: Record<string, unknown>): OrchestrationTask {
 function mapDispatchRow(row: Record<string, unknown>): PersistedWorkerDispatch {
   const meta = parseJsonValue<DispatchExtraMetadata>(row.metadata_json, {});
   const holdExpiresAt = toOptionalNumber(row.hold_expires_at);
+  const harness = sanitizeDispatchHarness(meta.harness);
   return {
     ...(meta.parentDispatchId
       ? { parentDispatchId: meta.parentDispatchId }
@@ -399,6 +916,7 @@ function mapDispatchRow(row: Record<string, unknown>): PersistedWorkerDispatch {
     ...(meta.repoRoot ? { repoRoot: meta.repoRoot } : {}),
     ...(meta.runtimeMode ? { runtimeMode: meta.runtimeMode } : {}),
     ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+    ...(harness ? { harness } : {}),
     startedAt: toNumber(row.started_at),
     updatedAt: toNumber(row.updated_at),
   };
@@ -589,6 +1107,24 @@ CREATE TABLE IF NOT EXISTS orchestration_needs_you (
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_needs_you_run_status
   ON orchestration_needs_you(run_id, status);
+
+CREATE TABLE IF NOT EXISTS orchestration_run_transitions (
+  run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  transition_type TEXT NOT NULL CHECK (transition_type IN ('run', 'task', 'dispatch', 'review', 'lease', 'mail', 'decision')),
+  task_id TEXT,
+  dispatch_id TEXT,
+  node_id TEXT,
+  host_type TEXT,
+  lease_token INTEGER,
+  from_state TEXT,
+  to_state TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  caused_by_seq INTEGER,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  PRIMARY KEY (run_id, seq)
+);
 `;
 
 function ensureSqliteColumn(
@@ -767,12 +1303,33 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
     return this.loadAllSync();
   }
 
-  saveRunSnapshot(snapshot: PersistedRunSnapshot): void {
+  saveRunSnapshot(
+    snapshot: PersistedRunSnapshot,
+    transitions?: readonly RunTransition[],
+  ): void {
     if (this.closed) return;
     const { run, tasks, dispatches, mailbox, needsYou } = snapshot;
+    const validatedTransitions =
+      transitions && transitions.length > 0
+        ? validateTransitionBatch(transitions)
+        : undefined;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (validatedTransitions) {
+        const maxRow = this.db
+          .prepare(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM orchestration_run_transitions WHERE run_id = ?",
+          )
+          .get(run.runId) as { max_seq?: unknown } | undefined;
+        const expectedFirstSeq = toNumber(maxRow?.max_seq, 0) + 1;
+        if (validatedTransitions[0].seq !== expectedFirstSeq) {
+          throw new Error(
+            `Out-of-order run transition seq for ${run.runId}: expected ${expectedFirstSeq}, got ${validatedTransitions[0].seq}`,
+          );
+        }
+      }
+
       this.db
         .prepare(
           `INSERT INTO orchestration_runs (
@@ -956,6 +1513,34 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
         );
       }
 
+      if (validatedTransitions) {
+        const insertTransition = this.db.prepare(
+          `INSERT INTO orchestration_run_transitions (
+             run_id, seq, transition_type, task_id, dispatch_id, node_id,
+             host_type, lease_token, from_state, to_state, trigger,
+             timestamp_ms, caused_by_seq, evidence_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const t of validatedTransitions) {
+          insertTransition.run(
+            run.runId,
+            t.seq,
+            t.type,
+            t.taskId ?? null,
+            t.dispatchId ?? null,
+            t.nodeId ?? null,
+            t.hostType ?? null,
+            t.leaseToken ?? null,
+            t.from,
+            t.to,
+            t.trigger,
+            t.timestamp,
+            t.causedBySeq ?? null,
+            JSON.stringify(t.evidence),
+          );
+        }
+      }
+
       this.db.exec("COMMIT");
     } catch (err) {
       try {
@@ -967,32 +1552,90 @@ export class SqliteOrchestrationStore implements IOrchestrationStore {
     }
   }
 
+  listRunTransitions(
+    runId: string,
+    after: number,
+    limit: number,
+  ): ListRunTransitionsResult {
+    if (this.closed) return { transitions: [], hasMore: false };
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM orchestration_run_transitions
+         WHERE run_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(runId, after, limit + 1) as Array<Record<string, unknown>>;
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const transitions = pageRows
+      .map(mapTransitionRow)
+      .filter((t): t is RunTransition => Boolean(t));
+    return { transitions, hasMore };
+  }
+
+  getLastRunTransitionSeq(runId: string): number {
+    if (this.closed) return 0;
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM orchestration_run_transitions WHERE run_id = ?",
+      )
+      .get(runId) as { max_seq?: unknown } | undefined;
+    return toNumber(row?.max_seq, 0);
+  }
+
+  getRunStatus(runId: string): OrchestrationRunStatus | undefined {
+    if (this.closed) return undefined;
+    const row = this.db
+      .prepare("SELECT status FROM orchestration_runs WHERE run_id = ?")
+      .get(runId) as { status?: unknown } | undefined;
+    return typeof row?.status === "string"
+      ? (row.status as OrchestrationRunStatus)
+      : undefined;
+  }
+
+  getRunSnapshot(runId: string): PersistedRunSnapshot | undefined {
+    if (this.closed) return undefined;
+    const runRow = this.db
+      .prepare("SELECT * FROM orchestration_runs WHERE run_id = ?")
+      .get(runId) as Record<string, unknown> | undefined;
+    if (!runRow) return undefined;
+    const taskRows = this.db
+      .prepare(
+        "SELECT * FROM orchestration_tasks WHERE run_id = ? ORDER BY created_at ASC",
+      )
+      .all(runId) as Array<Record<string, unknown>>;
+    const dispatchRows = this.db
+      .prepare(
+        "SELECT * FROM orchestration_dispatches WHERE run_id = ? ORDER BY started_at ASC",
+      )
+      .all(runId) as Array<Record<string, unknown>>;
+    const mailRows = this.db
+      .prepare(
+        "SELECT * FROM orchestration_mail WHERE run_id = ? ORDER BY created_at ASC",
+      )
+      .all(runId) as Array<Record<string, unknown>>;
+    const needsYouRows = this.db
+      .prepare(
+        "SELECT * FROM orchestration_needs_you WHERE run_id = ? ORDER BY created_at ASC",
+      )
+      .all(runId) as Array<Record<string, unknown>>;
+    return {
+      run: mapRunRow(runRow),
+      tasks: taskRows.map(mapTaskRow),
+      dispatches: dispatchRows.map(mapDispatchRow),
+      mailbox: mailRows.map(mapMailRow),
+      needsYou: needsYouRows.map(mapNeedsYouRow),
+    };
+  }
+
   upsertDispatch(dispatch: PersistedWorkerDispatch): void {
     if (this.closed) return;
     this.runUpsertDispatchStmt(dispatch);
   }
 
   private runUpsertDispatchStmt(d: PersistedWorkerDispatch): void {
-    const meta: DispatchExtraMetadata = {
-      ...dispatchTeam(d),
-      ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
-      ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
-      ...(d.sessionId ? { sessionId: d.sessionId } : {}),
-      ...(d.priority ? { priority: d.priority } : {}),
-      ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
-      ...(d.injectedExperienceIds
-        ? { injectedExperienceIds: d.injectedExperienceIds }
-        : {}),
-      ...(d.distilledExperienceId
-        ? { distilledExperienceId: d.distilledExperienceId }
-        : {}),
-      ...(d.disableExperienceInjection
-        ? { disableExperienceInjection: true }
-        : {}),
-      ...(d.reworkAttempt !== undefined
-        ? { reworkAttempt: d.reworkAttempt }
-        : {}),
-    };
+    const meta = buildDispatchExtraMetadata(d);
     this.db
       .prepare(
         `INSERT INTO orchestration_dispatches (
@@ -1268,7 +1911,7 @@ CREATE TABLE IF NOT EXISTS orchestration_mail (
   run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
   dispatch_id TEXT,
   task_id TEXT,
-  type TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('status', 'question', 'reply', 'handoff', 'escalation', 'worker_done', 'review_request', 'review_verdict')),
   from_actor TEXT NOT NULL,
   to_actor TEXT NOT NULL,
   body TEXT NOT NULL,
@@ -1278,6 +1921,59 @@ CREATE TABLE IF NOT EXISTS orchestration_mail (
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_mail_run_created
   ON orchestration_mail(run_id, created_at);
+
+DO $$
+DECLARE
+  v_had_constraint BOOLEAN;
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = current_schema()
+      AND table_name = 'orchestration_mail'
+  ) THEN
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = current_schema()
+        AND t.relname = 'orchestration_mail'
+        AND c.conname = 'orchestration_mail_type_check'
+    ) INTO v_had_constraint;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = current_schema()
+        AND t.relname = 'orchestration_mail'
+        AND c.conname = 'orchestration_mail_type_check'
+        AND pg_get_constraintdef(c.oid) LIKE '%review_request%'
+        AND pg_get_constraintdef(c.oid) LIKE '%review_verdict%'
+    ) THEN
+      ALTER TABLE orchestration_mail
+        DROP CONSTRAINT IF EXISTS orchestration_mail_type_check;
+      ALTER TABLE orchestration_mail
+        ADD CONSTRAINT orchestration_mail_type_check
+        CHECK (type IN (
+          'status',
+          'question',
+          'reply',
+          'handoff',
+          'escalation',
+          'worker_done',
+          'review_request',
+          'review_verdict'
+        )) NOT VALID;
+      IF v_had_constraint THEN
+        ALTER TABLE orchestration_mail
+          VALIDATE CONSTRAINT orchestration_mail_type_check;
+      END IF;
+    END IF;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS orchestration_needs_you (
   item_id TEXT PRIMARY KEY,
@@ -1298,6 +1994,24 @@ CREATE TABLE IF NOT EXISTS orchestration_needs_you (
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_needs_you_run_status
   ON orchestration_needs_you(run_id, status);
+
+CREATE TABLE IF NOT EXISTS orchestration_run_transitions (
+  run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
+  seq INT NOT NULL CHECK (seq >= 1),
+  transition_type TEXT NOT NULL CHECK (transition_type IN ('run', 'task', 'dispatch', 'review', 'lease', 'mail', 'decision')),
+  task_id TEXT,
+  dispatch_id TEXT,
+  node_id TEXT,
+  host_type TEXT,
+  lease_token BIGINT,
+  from_state TEXT,
+  to_state TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  timestamp_ms BIGINT NOT NULL,
+  caused_by_seq INT,
+  evidence_json JSONB NOT NULL DEFAULT '[]',
+  PRIMARY KEY (run_id, seq)
+);
 `;
 
 export class PgOrchestrationStore implements IOrchestrationStore {
@@ -1336,11 +2050,31 @@ export class PgOrchestrationStore implements IOrchestrationStore {
     };
   }
 
-  async saveRunSnapshot(snapshot: PersistedRunSnapshot): Promise<void> {
+  async saveRunSnapshot(
+    snapshot: PersistedRunSnapshot,
+    transitions?: readonly RunTransition[],
+  ): Promise<void> {
     const { run, tasks, dispatches, mailbox, needsYou } = snapshot;
+    const validatedTransitions =
+      transitions && transitions.length > 0
+        ? validateTransitionBatch(transitions)
+        : undefined;
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
+
+      if (validatedTransitions) {
+        const seqRes = await client.query(
+          "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM orchestration_run_transitions WHERE run_id = $1",
+          [run.runId],
+        );
+        const expectedFirstSeq = toNumber(seqRes.rows[0]?.max_seq, 0) + 1;
+        if (validatedTransitions[0].seq !== expectedFirstSeq) {
+          throw new Error(
+            `Out-of-order run transition seq for ${run.runId}: expected ${expectedFirstSeq}, got ${validatedTransitions[0].seq}`,
+          );
+        }
+      }
 
       await client.query(
         `INSERT INTO orchestration_runs (
@@ -1458,26 +2192,7 @@ export class PgOrchestrationStore implements IOrchestrationStore {
       }
 
       for (const d of dispatches) {
-        const meta: DispatchExtraMetadata = {
-          ...dispatchTeam(d),
-          ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
-          ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
-          ...(d.sessionId ? { sessionId: d.sessionId } : {}),
-          ...(d.priority ? { priority: d.priority } : {}),
-          ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
-          ...(d.injectedExperienceIds
-            ? { injectedExperienceIds: d.injectedExperienceIds }
-            : {}),
-          ...(d.distilledExperienceId
-            ? { distilledExperienceId: d.distilledExperienceId }
-            : {}),
-          ...(d.disableExperienceInjection
-            ? { disableExperienceInjection: true }
-            : {}),
-          ...(d.reworkAttempt !== undefined
-            ? { reworkAttempt: d.reworkAttempt }
-            : {}),
-        };
+        const meta = buildDispatchExtraMetadata(d);
         await client.query(
           `INSERT INTO orchestration_dispatches (
              dispatch_id, run_id, task_id, assistant_id, node_id, agent_dialect,
@@ -1583,6 +2298,34 @@ export class PgOrchestrationStore implements IOrchestrationStore {
         );
       }
 
+      if (validatedTransitions) {
+        for (const t of validatedTransitions) {
+          await client.query(
+            `INSERT INTO orchestration_run_transitions (
+               run_id, seq, transition_type, task_id, dispatch_id, node_id,
+               host_type, lease_token, from_state, to_state, trigger,
+               timestamp_ms, caused_by_seq, evidence_json
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)`,
+            [
+              run.runId,
+              t.seq,
+              t.type,
+              t.taskId ?? null,
+              t.dispatchId ?? null,
+              t.nodeId ?? null,
+              t.hostType ?? null,
+              t.leaseToken ?? null,
+              t.from,
+              t.to,
+              t.trigger,
+              t.timestamp,
+              t.causedBySeq ?? null,
+              JSON.stringify(t.evidence),
+            ],
+          );
+        }
+      }
+
       await client.query("COMMIT");
     } catch (err) {
       await client.query("ROLLBACK");
@@ -1592,27 +2335,84 @@ export class PgOrchestrationStore implements IOrchestrationStore {
     }
   }
 
-  async upsertDispatch(d: PersistedWorkerDispatch): Promise<void> {
-    const meta: DispatchExtraMetadata = {
-      ...dispatchTeam(d),
-      ...(d.repoRoot ? { repoRoot: d.repoRoot } : {}),
-      ...(d.runtimeMode ? { runtimeMode: d.runtimeMode } : {}),
-      ...(d.sessionId ? { sessionId: d.sessionId } : {}),
-      ...(d.priority ? { priority: d.priority } : {}),
-      ...(d.mountedAssetIds ? { mountedAssetIds: d.mountedAssetIds } : {}),
-      ...(d.injectedExperienceIds
-        ? { injectedExperienceIds: d.injectedExperienceIds }
-        : {}),
-      ...(d.distilledExperienceId
-        ? { distilledExperienceId: d.distilledExperienceId }
-        : {}),
-      ...(d.disableExperienceInjection
-        ? { disableExperienceInjection: true }
-        : {}),
-      ...(d.reworkAttempt !== undefined
-        ? { reworkAttempt: d.reworkAttempt }
-        : {}),
+  async listRunTransitions(
+    runId: string,
+    after: number,
+    limit: number,
+  ): Promise<ListRunTransitionsResult> {
+    const res = await this.pool.query(
+      `SELECT * FROM orchestration_run_transitions
+       WHERE run_id = $1 AND seq > $2
+       ORDER BY seq ASC
+       LIMIT $3`,
+      [runId, after, limit + 1],
+    );
+    const hasMore = res.rows.length > limit;
+    const pageRows = hasMore ? res.rows.slice(0, limit) : res.rows;
+    const transitions = pageRows
+      .map(mapTransitionRow)
+      .filter((t): t is RunTransition => Boolean(t));
+    return { transitions, hasMore };
+  }
+
+  async getLastRunTransitionSeq(runId: string): Promise<number> {
+    const res = await this.pool.query(
+      "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM orchestration_run_transitions WHERE run_id = $1",
+      [runId],
+    );
+    return toNumber(res.rows[0]?.max_seq, 0);
+  }
+
+  async getRunStatus(
+    runId: string,
+  ): Promise<OrchestrationRunStatus | undefined> {
+    const res = await this.pool.query(
+      "SELECT status FROM orchestration_runs WHERE run_id = $1",
+      [runId],
+    );
+    const raw = res.rows[0]?.status;
+    return typeof raw === "string"
+      ? (raw as OrchestrationRunStatus)
+      : undefined;
+  }
+
+  async getRunSnapshot(
+    runId: string,
+  ): Promise<PersistedRunSnapshot | undefined> {
+    const runRes = await this.pool.query(
+      "SELECT * FROM orchestration_runs WHERE run_id = $1",
+      [runId],
+    );
+    if (runRes.rows.length === 0) return undefined;
+    const [tasksRes, dispatchesRes, mailRes, needsYouRes] = await Promise.all([
+      this.pool.query(
+        "SELECT * FROM orchestration_tasks WHERE run_id = $1 ORDER BY created_at ASC",
+        [runId],
+      ),
+      this.pool.query(
+        "SELECT * FROM orchestration_dispatches WHERE run_id = $1 ORDER BY started_at ASC",
+        [runId],
+      ),
+      this.pool.query(
+        "SELECT * FROM orchestration_mail WHERE run_id = $1 ORDER BY created_at ASC",
+        [runId],
+      ),
+      this.pool.query(
+        "SELECT * FROM orchestration_needs_you WHERE run_id = $1 ORDER BY created_at ASC",
+        [runId],
+      ),
+    ]);
+    return {
+      run: mapRunRow(runRes.rows[0]),
+      tasks: tasksRes.rows.map(mapTaskRow),
+      dispatches: dispatchesRes.rows.map(mapDispatchRow),
+      mailbox: mailRes.rows.map(mapMailRow),
+      needsYou: needsYouRes.rows.map(mapNeedsYouRow),
     };
+  }
+
+  async upsertDispatch(d: PersistedWorkerDispatch): Promise<void> {
+    const meta = buildDispatchExtraMetadata(d);
     await this.pool.query(
       `INSERT INTO orchestration_dispatches (
          dispatch_id, run_id, task_id, assistant_id, node_id, agent_dialect,

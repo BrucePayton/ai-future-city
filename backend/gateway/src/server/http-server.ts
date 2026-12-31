@@ -7,6 +7,7 @@ import {
   exchangeSso,
   extractBearerToken,
   isAuthWhitelistedRoute,
+  writeUnauthorized,
 } from "./auth-middleware.js";
 import { ArtifactStore } from "../db/artifact-store.js";
 import { HostedWorkspaceManager } from "../services/hosted-workspace.js";
@@ -33,6 +34,10 @@ import {
   isExperienceStatus,
   isMetricsTimeRange,
   isNodeAvailability,
+  STATE_GRAPH_DEFAULT_AFTER,
+  STATE_GRAPH_DEFAULT_LIMIT,
+  STATE_GRAPH_MAX_LIMIT,
+  STATE_GRAPH_MIN_LIMIT,
   type CreateExperienceInput,
   type CreateMcpAssetInput,
   type CreateSkillAssetInput,
@@ -198,6 +203,62 @@ function parseOptionalInt(
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed < minVal) return defaultVal;
   return parsed;
+}
+
+function parseStateGraphQuery(
+  query: URLSearchParams,
+):
+  | { ok: true; after: number; limit: number }
+  | { ok: false; message: string } {
+  const afterValues = query.getAll("after");
+  const limitValues = query.getAll("limit");
+  if (afterValues.length > 1 || limitValues.length > 1) {
+    return { ok: false, message: "Duplicate pagination query parameters" };
+  }
+
+  let after: number = STATE_GRAPH_DEFAULT_AFTER;
+  if (afterValues.length === 1) {
+    const raw = afterValues[0];
+    if (!/^\d+$/.test(raw)) {
+      return {
+        ok: false,
+        message: "Invalid 'after' cursor: expected non-negative integer",
+      };
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      return {
+        ok: false,
+        message: "Invalid 'after' cursor: out of safe integer range",
+      };
+    }
+    after = parsed;
+  }
+
+  let limit: number = STATE_GRAPH_DEFAULT_LIMIT;
+  if (limitValues.length === 1) {
+    const raw = limitValues[0];
+    if (!/^\d+$/.test(raw)) {
+      return {
+        ok: false,
+        message: `Invalid 'limit': expected integer in ${STATE_GRAPH_MIN_LIMIT}..${STATE_GRAPH_MAX_LIMIT}`,
+      };
+    }
+    const parsed = Number(raw);
+    if (
+      !Number.isSafeInteger(parsed) ||
+      parsed < STATE_GRAPH_MIN_LIMIT ||
+      parsed > STATE_GRAPH_MAX_LIMIT
+    ) {
+      return {
+        ok: false,
+        message: `Invalid 'limit': expected integer in ${STATE_GRAPH_MIN_LIMIT}..${STATE_GRAPH_MAX_LIMIT}`,
+      };
+    }
+    limit = parsed;
+  }
+
+  return { ok: true, after, limit };
 }
 
 export function createHttpServer(deps: {
@@ -482,6 +543,17 @@ export function createHttpServer(deps: {
 
     const method = req.method,
       tenant = authCtx.tenantId;
+    const harnessDiagMatch =
+      method === "GET"
+        ? pathname.match(
+            /^\/api\/orchestration\/runs\/([^/]+)\/(analysis|state-graph)$/,
+          )
+        : null;
+    if (harnessDiagMatch && !authCtx.authenticated) {
+      res.setHeader("Cache-Control", "no-store");
+      writeUnauthorized(res);
+      return;
+    }
     const resource = pathname.match(
       /^\/api\/projects\/([^/]+)\/(artifacts|hosted-workspaces|git-credentials\/mint)(?:\/([^/]+))?$/,
     );
@@ -2601,6 +2673,83 @@ export function createHttpServer(deps: {
     // AIFutureCity Multi-Agent Orchestration Runtime API
     // ========================================
     if (pathname.startsWith("/api/orchestration")) {
+      if (harnessDiagMatch) {
+        res.setHeader("Cache-Control", "no-store");
+        let runId: string;
+        try {
+          runId = decodeURIComponent(harnessDiagMatch[1]);
+        } catch {
+          writeError(res, 400, "Malformed runId parameter", "INVALID_QUERY");
+          return;
+        }
+        const diagAction = harnessDiagMatch[2];
+        const snapshot = orchestrationEngine.getRunSnapshot(runId);
+        if (
+          !snapshot ||
+          (snapshot.run.tenantId || DEFAULT_TENANT_ID) !== authCtx.tenantId
+        ) {
+          writeError(res, 404, "Run not found", "RUN_NOT_FOUND");
+          return;
+        }
+
+        if (diagAction === "state-graph") {
+          const parsed = parseStateGraphQuery(query);
+          if (!parsed.ok) {
+            writeError(res, 400, parsed.message, "INVALID_QUERY");
+            return;
+          }
+
+          void respondJson(res, 200, async () => {
+            const graphResult = await orchestrationEngine.history.graph(
+              runId,
+              parsed.after,
+              parsed.limit,
+            );
+            const latestSnap =
+              orchestrationEngine.getRunSnapshot(runId) ?? snapshot;
+            return {
+              ...graphResult,
+              runStatus: latestSnap.run.status,
+            };
+          });
+          return;
+        }
+
+        void respondJson(res, 200, async () => {
+          const latestSnap =
+            orchestrationEngine.getRunSnapshot(runId) ?? snapshot;
+          const hasReadyTask =
+            latestSnap.run.status !== "completed" &&
+            latestSnap.run.status !== "failed" &&
+            latestSnap.tasks.some((t) => t.status === "ready");
+          let budgetCircuitOpen = false;
+          if (hasReadyTask) {
+            const usageSnap = budget.snapshot(authCtx.tenantId);
+            let effectiveBudget = usageSnap.dailyTokenBudget;
+            if (latestSnap.run.projectId) {
+              await projectsReady;
+              const proj = await projects
+                .getProject(authCtx.tenantId, latestSnap.run.projectId)
+                .catch(() => undefined);
+              if (
+                typeof proj?.dailyTokenBudget === "number" &&
+                proj.dailyTokenBudget > 0
+              ) {
+                effectiveBudget = proj.dailyTokenBudget;
+              }
+            }
+            budgetCircuitOpen =
+              effectiveBudget !== undefined &&
+              effectiveBudget > 0 &&
+              usageSnap.tokensUsed >= effectiveBudget;
+          }
+          return orchestrationEngine.history.analysis(latestSnap, {
+            budgetCircuitOpen,
+          });
+        });
+        return;
+      }
+
       const target = pathname.match(
         /^\/api\/orchestration\/(runs|dispatches|tasks|mail)\/([^/]+)/,
       );

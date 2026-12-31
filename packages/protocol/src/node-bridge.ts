@@ -9,12 +9,13 @@ import type {
   ResumeWipPatchDescriptor,
   ScopedGitAuthGrant,
 } from "./enterprise.js";
-import type {
-  AgentDialectId,
-  AgentEffortLevel,
-  DispatchPriority,
-  WorkerLivenessState,
-  WorktreeIsolationMode,
+import {
+  isAgentDialectId,
+  type AgentDialectId,
+  type AgentEffortLevel,
+  type DispatchPriority,
+  type WorkerLivenessState,
+  type WorktreeIsolationMode,
 } from "./orchestration.js";
 
 /**
@@ -33,6 +34,7 @@ export const NODE_HEARTBEAT_INTERVAL_MS = 30_000 as const;
 export const NODE_HEARTBEAT_SWEEP_INTERVAL_MS = 15_000 as const;
 export const NODE_HEARTBEAT_TIMEOUT_MS = 60_000 as const;
 export const DEFAULT_SANDBOX_MAX_EXECUTION_MS = 900_000 as const;
+export const MAX_NODE_SLOTS = 8 as const;
 
 /**
  * Sensitive user/host credential directories denied for read access by default.
@@ -139,6 +141,8 @@ export interface NodeCapabilities {
   supportsWorktree: boolean;
   sandboxBackends: SandboxBackend[];
   maxConcurrentSlots: number;
+  /** Explicit opt-in Harness protocol extension version (negotiated only when both sides support 1). */
+  harnessVersion?: 1;
   supportsEphemeralMirror?: boolean;
   detectedAgents?: DetectedAgentInfo[];
   os?: string;
@@ -201,6 +205,16 @@ export interface NodeBridgeReadyFrame {
   };
 }
 
+export type NodeActiveDispatchState = "running" | "finishing";
+
+export interface NodeRegisterActiveDispatch {
+  dispatchId: string;
+  runId: string;
+  taskId: string;
+  leaseToken: number;
+  state: NodeActiveDispatchState;
+}
+
 export interface NodeRegisterFrame {
   type: "node.register";
   token: string;
@@ -214,6 +228,8 @@ export interface NodeRegisterFrame {
   capabilities: NodeCapabilities;
   availability?: NodeAvailability;
   telemetry?: NodeIdleTelemetry;
+  /** Live in-flight dispatches reported on reconnect for gateway lease reconciliation. */
+  activeDispatches?: NodeRegisterActiveDispatch[];
 }
 
 export interface NodeRegisterOkFrame {
@@ -222,6 +238,8 @@ export interface NodeRegisterOkFrame {
   tenantId: string;
   registeredAt: number;
   heartbeatIntervalMs: number;
+  /** Echoed as `1` only when both node and gateway explicitly negotiate Harness v1 extensions. */
+  harnessVersion?: 1;
 }
 
 export interface NodeRegisterErrorFrame {
@@ -332,6 +350,8 @@ export interface DispatchExecuteParams {
   dispatchId: string;
   runId: string;
   taskId: string;
+  /** Monotonically increasing per-task fencing token issued by the gateway arbiter. */
+  leaseToken?: number;
   worktreePath: string;
   dialect: AgentDialectId;
   prompt: string;
@@ -481,6 +501,7 @@ export interface DispatchLogEventData {
   runId: string;
   taskId?: string;
   nodeId?: string;
+  leaseToken?: number;
   stream: DispatchLogStream;
   chunk: string;
   seq: number;
@@ -491,12 +512,15 @@ export interface DispatchNeedsYouEventData {
   dispatchId: string;
   runId: string;
   taskId: string;
+  leaseToken?: number;
   question: string;
   options?: string[];
   title?: string;
 }
 
 export interface DispatchCompletedEventData {
+  eventId?: string;
+  leaseToken?: number;
   dispatchId: string;
   runId: string;
   taskId: string;
@@ -510,6 +534,10 @@ export interface DispatchCompletedEventData {
   memoryRuleExtracted?: string;
   tokensUsed?: number;
   wipAppliedArtifactId?: string;
+  /** Total raw log sequence emitted on the node, including rate-limited drops. */
+  lastLogSeq?: number;
+  /** Number of transmitted log chunks truncated due to frame size limits. */
+  truncatedLogChunks?: number;
 }
 
 export type DispatchFailureReason =
@@ -526,6 +554,8 @@ export type DispatchFailureReason =
   | (string & {});
 
 export interface DispatchFailedEventData {
+  eventId?: string;
+  leaseToken?: number;
   dispatchId: string;
   runId: string;
   taskId: string;
@@ -533,6 +563,10 @@ export interface DispatchFailedEventData {
   detail: string;
   exitCode?: number;
   sandboxBackend?: SandboxBackend;
+  /** Total raw log sequence emitted on the node, including rate-limited drops. */
+  lastLogSeq?: number;
+  /** Number of transmitted log chunks truncated due to frame size limits. */
+  truncatedLogChunks?: number;
 }
 
 export type NodePreemptReason =
@@ -543,6 +577,8 @@ export type NodePreemptReason =
   | (string & {});
 
 export interface NodePreemptedEventData {
+  eventId?: string;
+  leaseToken?: number;
   wipPatch?: string;
   baseCommitSha?: string;
   uncommittedFiles?: string[];
@@ -554,6 +590,10 @@ export interface NodePreemptedEventData {
   reason: NodePreemptReason;
   hidIdleSec: number;
   ts: number;
+  /** Total raw log sequence emitted on the node, including rate-limited drops. */
+  lastLogSeq?: number;
+  /** Number of transmitted log chunks truncated due to frame size limits. */
+  truncatedLogChunks?: number;
 }
 
 export type NodeEventName =
@@ -587,6 +627,13 @@ export type NodeEventFrame<E extends NodeEventName = NodeEventName> = {
   };
 }[E];
 
+export interface NodeEventAckFrame {
+  type: "node.event_ack";
+  eventId: string;
+  accepted: boolean;
+  duplicate?: boolean;
+}
+
 // ============================================================================
 // 4. Unified Frame Unions & Runtime Type Guards
 // ============================================================================
@@ -601,7 +648,8 @@ export type GatewayToNodeFrame =
   | NodeBridgeReadyFrame
   | NodeRegisterOkFrame
   | NodeRegisterErrorFrame
-  | NodeRpcRequestFrame;
+  | NodeRpcRequestFrame
+  | NodeEventAckFrame;
 
 export type NodeBridgeFrame = NodeToGatewayFrame | GatewayToNodeFrame;
 
@@ -658,11 +706,75 @@ export function isNodeEventName(value: unknown): value is NodeEventName {
   );
 }
 
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isValidEventId(value: unknown): value is string {
+  return isNonBlankString(value) && value.length <= 128;
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isNonBlankStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isNonBlankString);
+}
+
+export function isNodeRegisterActiveDispatch(
+  value: unknown,
+): value is NodeRegisterActiveDispatch {
+  return (
+    isRecord(value) &&
+    isNonBlankString(value.dispatchId) &&
+    isNonBlankString(value.runId) &&
+    isNonBlankString(value.taskId) &&
+    isPositiveSafeInt(value.leaseToken) &&
+    (value.state === "running" || value.state === "finishing")
+  );
+}
+
+function isValidActiveDispatches(
+  value: unknown,
+): value is NodeRegisterActiveDispatch[] {
+  if (!Array.isArray(value) || value.length > 256) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!isNodeRegisterActiveDispatch(item)) {
+      return false;
+    }
+    const id = item.dispatchId.trim();
+    if (seen.has(id)) {
+      return false;
+    }
+    seen.add(id);
+  }
+  return true;
+}
+
 export function isNodeRegisterFrame(frame: unknown): frame is NodeRegisterFrame {
   if (!isRecord(frame) || frame.type !== "node.register") {
     return false;
   }
   const caps = frame.capabilities;
+  if (
+    !isRecord(caps) ||
+    (caps.harnessVersion !== undefined && caps.harnessVersion !== 1)
+  ) {
+    return false;
+  }
+  const negotiatedHarness = caps.harnessVersion === 1;
   return (
     typeof frame.token === "string" &&
     typeof frame.nodeId === "string" &&
@@ -672,12 +784,15 @@ export function isNodeRegisterFrame(frame: unknown): frame is NodeRegisterFrame 
     typeof frame.hostname === "string" &&
     Array.isArray(frame.repoRoots) &&
     frame.repoRoots.every((r) => typeof r === "string") &&
-    isRecord(caps) &&
     Array.isArray(caps.dialects) &&
+    caps.dialects.every((d) =>
+      negotiatedHarness ? isAgentDialectId(d) : isNonBlankString(d),
+    ) &&
     typeof caps.supportsWorktree === "boolean" &&
     Array.isArray(caps.sandboxBackends) &&
     caps.sandboxBackends.every(isSandboxBackend) &&
-    typeof caps.maxConcurrentSlots === "number" &&
+    isPositiveSafeInt(caps.maxConcurrentSlots) &&
+    (!negotiatedHarness || caps.maxConcurrentSlots <= MAX_NODE_SLOTS) &&
     (caps.supportsEphemeralMirror === undefined ||
       typeof caps.supportsEphemeralMirror === "boolean") &&
     (caps.os === undefined || typeof caps.os === "string") &&
@@ -695,7 +810,9 @@ export function isNodeRegisterFrame(frame: unknown): frame is NodeRegisterFrame 
         ))) &&
     (frame.availability === undefined ||
       isNodeAvailability(frame.availability)) &&
-    (frame.telemetry === undefined || isNodeIdleTelemetry(frame.telemetry))
+    (frame.telemetry === undefined || isNodeIdleTelemetry(frame.telemetry)) &&
+    (frame.activeDispatches === undefined ||
+      isValidActiveDispatches(frame.activeDispatches))
   );
 }
 
@@ -708,7 +825,8 @@ export function isNodeRegisterOkFrame(
     typeof frame.nodeId === "string" &&
     typeof frame.tenantId === "string" &&
     typeof frame.registeredAt === "number" &&
-    typeof frame.heartbeatIntervalMs === "number"
+    typeof frame.heartbeatIntervalMs === "number" &&
+    (frame.harnessVersion === undefined || frame.harnessVersion === 1)
   );
 }
 
@@ -730,8 +848,9 @@ export function isNodeHeartbeatFrame(
     isRecord(frame) &&
     frame.type === "node.heartbeat" &&
     typeof frame.nodeId === "string" &&
-    typeof frame.activeSlots === "number" &&
-    typeof frame.maxSlots === "number" &&
+    isNonNegativeSafeInt(frame.activeSlots) &&
+    isPositiveSafeInt(frame.maxSlots) &&
+    frame.activeSlots <= frame.maxSlots &&
     (frame.status === "idle" ||
       frame.status === "busy" ||
       frame.status === "draining") &&
@@ -785,11 +904,133 @@ export function isNodeRpcResponseFrame(
   );
 }
 
+function isValidHarnessTerminalMeta(data: Record<string, unknown>): boolean {
+  return (
+    isValidEventId(data.eventId) &&
+    (data.lastLogSeq === undefined || isNonNegativeSafeInt(data.lastLogSeq)) &&
+    (data.truncatedLogChunks === undefined ||
+      isNonNegativeSafeInt(data.truncatedLogChunks))
+  );
+}
+
+function hasNoHarnessTerminalFields(data: Record<string, unknown>): boolean {
+  return (
+    data.eventId === undefined &&
+    data.lastLogSeq === undefined &&
+    data.truncatedLogChunks === undefined &&
+    data.tokensUsed === undefined &&
+    data.exitCode === undefined &&
+    data.gatePassed === undefined &&
+    data.changedFiles === undefined &&
+    data.commitSha === undefined
+  );
+}
+
+function isValidHarnessEventData(
+  event: NodeEventName,
+  data: Record<string, unknown>,
+): boolean {
+  if (
+    !isNonBlankString(data.dispatchId) ||
+    !isNonBlankString(data.runId) ||
+    !isNonBlankString(data.taskId) ||
+    !isPositiveSafeInt(data.leaseToken)
+  ) {
+    return false;
+  }
+  switch (event) {
+    case "dispatch.log":
+      return (
+        hasNoHarnessTerminalFields(data) &&
+        (data.nodeId === undefined || isNonBlankString(data.nodeId)) &&
+        (data.stream === "stdout" || data.stream === "stderr") &&
+        typeof data.chunk === "string" &&
+        isPositiveSafeInt(data.seq) &&
+        isNonNegativeFiniteNumber(data.ts)
+      );
+    case "dispatch.needs_you":
+      return (
+        hasNoHarnessTerminalFields(data) &&
+        isNonBlankString(data.question) &&
+        (data.options === undefined || isNonBlankStringArray(data.options)) &&
+        (data.title === undefined || typeof data.title === "string")
+      );
+    case "dispatch.completed":
+      return (
+        isValidHarnessTerminalMeta(data) &&
+        isNonBlankStringArray(data.changedFiles) &&
+        typeof data.gateCommand === "string" &&
+        typeof data.gatePassed === "boolean" &&
+        typeof data.commitSha === "string" &&
+        (isNonBlankString(data.commitSha) ||
+          (data.commitSha === "" &&
+            (data.changedFiles.length === 0 || !data.gatePassed))) &&
+        isSandboxBackend(data.sandboxBackend) &&
+        typeof data.summary === "string" &&
+        isNonNegativeSafeInt(data.exitCode) &&
+        (data.memoryRuleExtracted === undefined ||
+          typeof data.memoryRuleExtracted === "string") &&
+        (data.tokensUsed === undefined ||
+          isNonNegativeSafeInt(data.tokensUsed)) &&
+        (data.wipAppliedArtifactId === undefined ||
+          isNonBlankString(data.wipAppliedArtifactId))
+      );
+    case "dispatch.failed":
+      return (
+        isValidHarnessTerminalMeta(data) &&
+        isNonBlankString(data.reason) &&
+        typeof data.detail === "string" &&
+        (data.exitCode === undefined || isNonNegativeSafeInt(data.exitCode)) &&
+        (data.sandboxBackend === undefined ||
+          isSandboxBackend(data.sandboxBackend))
+      );
+    case "node.preempted":
+      return (
+        isValidHarnessTerminalMeta(data) &&
+        isNonBlankString(data.nodeId) &&
+        isNonBlankString(data.reason) &&
+        isNonNegativeFiniteNumber(data.hidIdleSec) &&
+        isNonNegativeFiniteNumber(data.ts) &&
+        (data.wipPatch === undefined || typeof data.wipPatch === "string") &&
+        (data.baseCommitSha === undefined ||
+          isNonBlankString(data.baseCommitSha)) &&
+        (data.uncommittedFiles === undefined ||
+          isNonBlankStringArray(data.uncommittedFiles)) &&
+        (data.wipArtifactId === undefined ||
+          isNonBlankString(data.wipArtifactId))
+      );
+  }
+}
+
 export function isNodeEventFrame(frame: unknown): frame is NodeEventFrame {
+  if (
+    !isRecord(frame) ||
+    frame.type !== "event" ||
+    !isNodeEventName(frame.event) ||
+    !isRecord(frame.data)
+  ) {
+    return false;
+  }
+  const { data } = frame;
+  if (
+    data.leaseToken === undefined &&
+    data.eventId === undefined &&
+    data.lastLogSeq === undefined &&
+    data.truncatedLogChunks === undefined
+  ) {
+    return true;
+  }
+  return isValidHarnessEventData(frame.event, data);
+}
+
+export function isNodeEventAckFrame(
+  frame: unknown,
+): frame is NodeEventAckFrame {
   return (
     isRecord(frame) &&
-    frame.type === "event" &&
-    isNodeEventName(frame.event) &&
-    isRecord(frame.data)
+    frame.type === "node.event_ack" &&
+    isValidEventId(frame.eventId) &&
+    typeof frame.accepted === "boolean" &&
+    (frame.duplicate === undefined || typeof frame.duplicate === "boolean")
   );
 }

@@ -1,26 +1,29 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { hostname } from "node:os";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { localBots, registerBot, syncBotWithGateway, type Gateway } from "./bot-home.js";
 import {
+  isAgentDialectId,
   isExpertBotRole,
-  type AgentDialectId,
   type BotRosterEntry,
   type ExpertBot,
   type NodePairRequest,
   type NodePairResponse,
 } from "@aifc/protocol";
-import { capabilities, startBridge, bridgeUrl } from "./bridge-client.js";
+import { capabilities, startBridge, bridgeUrl, parseMaxSlots } from "./bridge-client.js";
 import { loadCredentials, nodeHome, saveCredentials } from "./credentials.js";
+import { inWindow } from "./idle-sensor.js";
 import { runTeam, teamUsage } from "./team-cli.js";
+import { runAnalyze, analyzeUsage } from "./analyze-cli.js";
 
 const usage = [
   "Usage:",
-  "  aifc-node join --server <http-url> --code <6 digits> [--node-id <id>] [--home <dir>]",
+  "  aifc-node join --server <http-url> --code <6 digits> [--node-id <id>] [--max-slots <1..8>] [--home <dir>]",
   "  aifc-node start [--server <ws-url>] [--token <token>] [--node-id <id>] [--repo <path>]",
-  "                  [--idle-threshold-sec <n>] [--active-window HH:MM-HH:MM]",
+  "                  [--max-slots <1..8>] [--idle-threshold-sec <n>] [--active-window HH:MM-HH:MM]",
   "                  [--no-preempt | --preempt-on-user-active] [--home <dir>]",
   "  aifc-node bot register --slug <slug> --name <name> [--role specialist|super_agent|qa_reviewer|sub_agent_template]",
   "                         [--dialect <d>] [--soul <file>]",
@@ -28,13 +31,72 @@ const usage = [
   "  aifc-node bot list [--project <projectId>]",
   "  All bot commands accept [--token <jwt>] [--server <http-url>] [--home <dir>]",
   teamUsage,
-  "  aifc-node doctor [--home <dir>]",
-  "  aifc-node service print-launchd|print-systemd [--home <dir>]",
+  analyzeUsage,
+  "  aifc-node doctor [--max-slots <1..8>] [--home <dir>]",
+  "  aifc-node service print-launchd|print-systemd [--repo <path>] [--max-slots <1..8>]",
+  "                    [--idle-threshold-sec <n>] [--active-window HH:MM-HH:MM]",
+  "                    [--no-preempt | --preempt-on-user-active] [--home <dir>]",
+  "                    (prints service config only; does not install or restart)",
 ].join("\n");
-function service(kind: string, home: string) {
-  const args = [process.execPath, fileURLToPath(import.meta.url), "start", "--home", home];
+
+interface RuntimeOptions {
+  repos: string[];
+  maxSlots?: number;
+  threshold?: number;
+  window?: string;
+  noPreempt: boolean;
+  preemptOnUserActive: boolean;
+}
+
+function parseRuntimeOptions(v: {
+  repo?: string[];
+  "max-slots"?: string;
+  "idle-threshold-sec"?: string;
+  "active-window"?: string;
+  "no-preempt"?: boolean;
+  "preempt-on-user-active"?: boolean;
+}): RuntimeOptions {
+  const repos = (v.repo ?? []).map((r) => {
+    if (!r.trim() || /[\0\r\n]/.test(r)) throw Error("Invalid service path");
+    return resolve(r);
+  });
+  const maxSlots = v["max-slots"] === undefined ? undefined : parseMaxSlots(v["max-slots"]);
+  let threshold: number | undefined;
+  if (v["idle-threshold-sec"] !== undefined) {
+    const raw = v["idle-threshold-sec"].trim();
+    const n = raw === "" ? NaN : Number(raw);
+    if (!Number.isFinite(n) || n < 0) throw Error("Invalid idle threshold");
+    threshold = n || 0;
+  }
+  const window = v["active-window"];
+  if (window !== undefined) {
+    if (!window) throw Error("Expected HH:MM-HH:MM");
+    inWindow(window);
+  }
+  const noPreempt = Boolean(v["no-preempt"]);
+  const preemptOnUserActive = Boolean(v["preempt-on-user-active"]);
+  if (noPreempt && preemptOnUserActive)
+    throw Error("Cannot combine --no-preempt and --preempt-on-user-active");
+  return { repos, maxSlots, threshold, window, noPreempt, preemptOnUserActive };
+}
+
+function service(kind: string | undefined, home: string, opts: RuntimeOptions) {
+  if (kind !== "print-launchd" && kind !== "print-systemd") throw Error(usage);
+  const args = [
+    process.execPath,
+    fileURLToPath(import.meta.url),
+    "start",
+    "--home",
+    home,
+    ...opts.repos.flatMap((r) => ["--repo", r]),
+    ...(opts.maxSlots !== undefined ? ["--max-slots", String(opts.maxSlots)] : []),
+    ...(opts.threshold !== undefined ? ["--idle-threshold-sec", String(opts.threshold)] : []),
+    ...(opts.window !== undefined ? ["--active-window", opts.window] : []),
+    ...(opts.noPreempt ? ["--no-preempt"] : []),
+    ...(opts.preemptOnUserActive ? ["--preempt-on-user-active"] : []),
+  ];
   const path = process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin";
-  if ([...args, path].some((v) => /[\r\n]/.test(v))) throw Error("Invalid service path");
+  if ([...args, path].some((v) => /[\0\r\n]/.test(v))) throw Error("Invalid service path");
   const xml = (s: string) =>
     "<string>" +
     s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;") +
@@ -70,7 +132,12 @@ function service(kind: string, home: string) {
 }
 
 function gateway(url: string, token?: string, tenantId?: string): Gateway {
-  const server = new URL(url);
+  let server: URL;
+  try {
+    server = new URL(url);
+  } catch {
+    throw Error("Expected http:// or https:// server");
+  }
   if (!["http:", "https:"].includes(server.protocol) || server.username || server.password)
     throw Error("Expected http:// or https:// server");
   async function request(path: string, body?: object) {
@@ -124,35 +191,46 @@ function gateway(url: string, token?: string, tenantId?: string): Gateway {
 
 async function main() {
   if (process.argv[2] === "team") return runTeam(process.argv.slice(3), gateway);
+  if (process.argv[2] === "analyze") return runAnalyze(process.argv.slice(3), gateway);
+  let parsed;
+  try {
+    parsed = parseArgs({
+      allowPositionals: true,
+      options: {
+        slug: { type: "string" },
+        name: { type: "string" },
+        role: { type: "string" },
+        dialect: { type: "string" },
+        soul: { type: "string" },
+        project: { type: "string" },
+        server: { type: "string" },
+        code: { type: "string" },
+        "node-id": { type: "string" },
+        token: { type: "string" },
+        home: { type: "string" },
+        "work-dir": { type: "string" },
+        repo: { type: "string", multiple: true },
+        "max-slots": { type: "string" },
+        "idle-threshold-sec": { type: "string" },
+        "active-window": { type: "string" },
+        "no-preempt": { type: "boolean" },
+        "preempt-on-user-active": { type: "boolean" },
+        help: { type: "boolean" },
+      },
+    });
+  } catch {
+    throw Error("Invalid CLI arguments. See aifc-node --help");
+  }
   const {
     values: v,
-    positionals: [cmd, sub],
-  } = parseArgs({
-    allowPositionals: true,
-    options: {
-      slug: { type: "string" },
-      name: { type: "string" },
-      role: { type: "string" },
-      dialect: { type: "string" },
-      soul: { type: "string" },
-      project: { type: "string" },
-      server: { type: "string" },
-      code: { type: "string" },
-      "node-id": { type: "string" },
-      token: { type: "string" },
-      home: { type: "string" },
-      "work-dir": { type: "string" },
-      repo: { type: "string", multiple: true },
-      "idle-threshold-sec": { type: "string" },
-      "active-window": { type: "string" },
-      "no-preempt": { type: "boolean" },
-      "preempt-on-user-active": { type: "boolean" },
-      help: { type: "boolean" },
-    },
-  });
+    positionals: [cmd, sub, ...extra],
+  } = parsed;
   const home = nodeHome(v.home ?? v["work-dir"]);
   if (v.help) return console.log(usage);
-  if (cmd === "service") return console.log(service(sub, home));
+  if (cmd === "service") {
+    if (extra.length) throw Error(usage);
+    return console.log(service(sub, home, parseRuntimeOptions(v)));
+  }
   if (cmd === "bot") {
     const saved = loadCredentials(home);
     const api = gateway(
@@ -166,22 +244,14 @@ async function main() {
       const role = v.role ?? "specialist";
       if (!isExpertBotRole(role)) throw Error("Invalid bot role");
       const dialect = v.dialect ?? "codex";
-      const dialects: AgentDialectId[] = [
-        "codex",
-        "claude-code",
-        "gemini",
-        "openclaw",
-        "deepseek-harness",
-      ];
-      const selected = dialects.find((id) => id === dialect);
-      if (!selected) throw Error("Invalid bot dialect");
+      if (!isAgentDialectId(dialect)) throw Error("Invalid bot dialect");
       const id = await registerBot(
         home,
         {
           slug: v.slug,
           name: v.name,
           role,
-          dialect: selected,
+          dialect,
           primaryNodeId: saved.nodeId,
           soulMd: v.soul ? readFileSync(v.soul, "utf8") : undefined,
         },
@@ -225,7 +295,13 @@ async function main() {
   }
   if (cmd === "join") {
     if (!v.server || !v.code || !/^\d{6}$/.test(v.code)) throw Error(usage);
-    const server = new URL(v.server);
+    const maxSlots = parseMaxSlots(v["max-slots"]);
+    let server: URL;
+    try {
+      server = new URL(v.server);
+    } catch {
+      throw Error("Expected http:// or https:// server");
+    }
     if (!["http:", "https:"].includes(server.protocol) || server.username || server.password)
       throw Error("Expected http:// or https:// server");
     const body: NodePairRequest = {
@@ -235,7 +311,7 @@ async function main() {
       hostType: "aifc-node",
       os: process.platform,
       arch: process.arch,
-      capabilities: await capabilities(),
+      capabilities: await capabilities(maxSlots),
     };
     const response = await fetch(new URL("/api/nodes/pair", server), {
       method: "POST",
@@ -266,24 +342,25 @@ async function main() {
     return console.log("Paired", nodeId);
   }
   if (cmd === "doctor") {
+    const maxSlots = parseMaxSlots(v["max-slots"]);
     let credentials = "missing";
     try {
       if (loadCredentials(home)) credentials = "paired";
     } catch {
       credentials = "invalid";
     }
-    return console.log(JSON.stringify({ ...(await capabilities()), credentials }, null, 2));
+    return console.log(JSON.stringify({ ...(await capabilities(maxSlots)), credentials }, null, 2));
   }
-  if (cmd !== "start") throw Error(usage);
+  if (cmd !== "start" || sub !== undefined) throw Error(usage);
+  const runtime = parseRuntimeOptions(v);
+  const maxSlots = runtime.maxSlots ?? 1;
   const saved = v.token && v.server && v["node-id"] ? undefined : loadCredentials(home);
   const server = v.server ?? saved?.gatewayWsUrl,
     nodeId = v["node-id"] ?? saved?.nodeId,
     token = v.token ?? saved?.nodeToken;
   if (!server || !nodeId || !token) throw Error("Join first or specify --server, --node-id and --token");
-  if (!v.token && saved && new URL(server).origin !== new URL(saved.gatewayWsUrl).origin)
+  if (!v.token && saved && new URL(bridgeUrl(server)).origin !== new URL(saved.gatewayWsUrl).origin)
     throw Error("Specify --token for another server");
-  const threshold = Number(v["idle-threshold-sec"] ?? 300);
-  if (!Number.isFinite(threshold) || threshold < 0) throw Error("Invalid idle threshold");
   const stop = startBridge(
     {
       server,
@@ -291,12 +368,13 @@ async function main() {
       token,
       tenantId: saved?.tenantId,
       home,
-      repos: v.repo ?? [],
-      threshold,
-      window: v["active-window"],
-      preempt: !v["no-preempt"],
+      repos: runtime.repos,
+      threshold: runtime.threshold ?? 300,
+      window: runtime.window,
+      preempt: !runtime.noPreempt,
+      maxSlots,
     },
-    await capabilities(),
+    await capabilities(maxSlots),
   );
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);

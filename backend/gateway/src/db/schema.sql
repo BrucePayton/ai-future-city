@@ -502,7 +502,7 @@ CREATE TABLE IF NOT EXISTS orchestration_mail (
   run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
   dispatch_id TEXT,
   task_id TEXT,
-  type TEXT NOT NULL CHECK (type IN ('status', 'question', 'reply', 'handoff', 'escalation', 'worker_done')),
+  type TEXT NOT NULL CHECK (type IN ('status', 'question', 'reply', 'handoff', 'escalation', 'worker_done', 'review_request', 'review_verdict')),
   from_actor TEXT NOT NULL,
   to_actor TEXT NOT NULL,
   body TEXT NOT NULL,
@@ -511,6 +511,59 @@ CREATE TABLE IF NOT EXISTS orchestration_mail (
 );
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_mail_run_created ON orchestration_mail(run_id, created_at);
+
+DO $$
+DECLARE
+  v_had_constraint BOOLEAN;
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = current_schema()
+      AND table_name = 'orchestration_mail'
+  ) THEN
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = current_schema()
+        AND t.relname = 'orchestration_mail'
+        AND c.conname = 'orchestration_mail_type_check'
+    ) INTO v_had_constraint;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = current_schema()
+        AND t.relname = 'orchestration_mail'
+        AND c.conname = 'orchestration_mail_type_check'
+        AND pg_get_constraintdef(c.oid) LIKE '%review_request%'
+        AND pg_get_constraintdef(c.oid) LIKE '%review_verdict%'
+    ) THEN
+      ALTER TABLE orchestration_mail
+        DROP CONSTRAINT IF EXISTS orchestration_mail_type_check;
+      ALTER TABLE orchestration_mail
+        ADD CONSTRAINT orchestration_mail_type_check
+        CHECK (type IN (
+          'status',
+          'question',
+          'reply',
+          'handoff',
+          'escalation',
+          'worker_done',
+          'review_request',
+          'review_verdict'
+        )) NOT VALID;
+      IF v_had_constraint THEN
+        ALTER TABLE orchestration_mail
+          VALIDATE CONSTRAINT orchestration_mail_type_check;
+      END IF;
+    END IF;
+  END IF;
+END $$;
 
 -- 27) Orchestration Needs You (人工决策门禁队列)
 CREATE TABLE IF NOT EXISTS orchestration_needs_you (
@@ -531,6 +584,25 @@ CREATE TABLE IF NOT EXISTS orchestration_needs_you (
 );
 
 CREATE INDEX IF NOT EXISTS idx_orchestration_needs_you_run_status ON orchestration_needs_you(run_id, status);
+
+-- 27.1) Orchestration Run Transitions (H-01 不可变增量状态图只追加表)
+CREATE TABLE IF NOT EXISTS orchestration_run_transitions (
+  run_id TEXT NOT NULL REFERENCES orchestration_runs(run_id) ON DELETE CASCADE,
+  seq INT NOT NULL CHECK (seq >= 1),
+  transition_type TEXT NOT NULL CHECK (transition_type IN ('run', 'task', 'dispatch', 'review', 'lease', 'mail', 'decision')),
+  task_id TEXT,
+  dispatch_id TEXT,
+  node_id TEXT,
+  host_type TEXT,
+  lease_token BIGINT,
+  from_state TEXT,
+  to_state TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  timestamp_ms BIGINT NOT NULL,
+  caused_by_seq INT,
+  evidence_json JSONB NOT NULL DEFAULT '[]',
+  PRIMARY KEY (run_id, seq)
+);
 
 -- 28) Enterprise MCP Server Assets (企业级 MCP 资产注册表)
 CREATE TABLE IF NOT EXISTS mcp_assets (

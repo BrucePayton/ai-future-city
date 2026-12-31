@@ -420,6 +420,7 @@ const query = urlObj.searchParams;
 完整 TypeScript 定义与类型守卫见 `@aifc/protocol` 中的 `packages/protocol/src/node-bridge.ts`。
 
 #### 连接池与向后兼容规则
+- 新节点可协商 [H-01 执行协议](#h-01-执行节点任务接力与故障分析)，启用派单租约、重连对账与终态确认。以下为原有基础帧。
 - **多节点并存**：网关按 `nodeId` 维护多连接池 `Map<string, ManagedNodeConnection>`，不同 `nodeId`（如 `aifc-node-a` 与 `aifc-node-b`）同时在线互不踢出；仅当**相同 `nodeId`** 重新发起注册时才替换其旧连接。
 - **旧入口兼容**：保留 `/ws/openclaw-inbound`，底层复用同一 `NodeConnectionPool`（映射为 `hostType: "openclaw"`）。
 - **心跳与失联巡检**：宿主机默认每 `30s`（`NODE_HEARTBEAT_INTERVAL_MS`）上报一次 `node.heartbeat`（携带最新 `availability` 与 `telemetry`）；网关每 `15s` 巡检一次，超过 `60s`（`NODE_HEARTBEAT_TIMEOUT_MS`）未收到 `ping/pong` 或 `node.heartbeat` 的节点自动置为 `status: "offline"`、`availability: "offline"`，并将其名下活跃 Dispatch 的 `liveness` 置为 `"unverifiable"`。
@@ -1181,7 +1182,7 @@ Stage 1 锁定共享类型、调用方式和验收条件。网关、执行节点
 | --- | --- | --- |
 | `/api/orchestration/subagents/spawn` | `SubAgentSpawnInput`，必填 `parentDispatchId, title`，可选 `runId, target, editablePaths, assignedBotAddress, dialect, command, gateCommand, worktreeMode, mountedAssetIds, autoDispatch` | `SubAgentSpawnResponse`，含 `{ ok: true, runId, parentTaskId, nestedDepth, task, dispatch? }` |
 | `/api/orchestration/runs/:runId/mail` | `{ dispatchId?: string, from?: string, to?: string, type: OrchestrationMailType, subject?: string, body: string, replyToMailId?: string }` | `{ ok: true, mail: OrchestrationMail, snapshot: OrchestrationRunSnapshot }` |
-| `/api/orchestration/tasks/:taskId/review-verdict` | `SubmitReviewVerdictInput`，含 `{ reviewerBotId?, reviewerDispatchId?, verdict, summary, blockingIssues?: string[] }` | `SubmitReviewVerdictResponse`，含 `{ ok: true, task, reworkTriggered, reworkDispatch? }` |
+| `/api/orchestration/tasks/:taskId/review-verdict` | `SubmitReviewVerdictInput`，含 `{ reviewerBotId?, reviewerDispatchId?, reviewedCommitSha?, verdict, summary, blockingIssues?: string[] }` | `SubmitReviewVerdictResponse`，含 `{ ok: true, task, reworkTriggered, reworkDispatch? }` |
 | `/api/orchestration/dispatches/:dispatchId/tool-approval` | `ToolApprovalRequestInput`，含 `{ toolName, argumentsSummary?, reason }` | `ToolApprovalRequestResponse`，含 `{ ok: true, itemId, status }` |
 | `/api/bots/:id/tidy-up` | `BotMemoryTidyUpInput`，含 `{ lineCap?: number, dryRun?: boolean }` | `BotMemoryTidyUpResult`，含 `{ ok: true, botId, beforeLines, afterLines, deduplicatedCount, archivedTopics: Array<{ topic, count }>, memoryRevision, memoryMd }` |
 | `/api/experiences/:id/crystallize-skill` | `CrystallizeSkillInput`，含 `{ namespace?, name?, version?, visibility?: AssetVisibility, autoBindBotIds?: string[] }` | `CrystallizeSkillResponse`，含 `{ ok: true, skill: SkillAsset, sourceExperienceId, boundBotIds: string[] }` |
@@ -1231,7 +1232,7 @@ Stage 1 锁定共享类型、调用方式和验收条件。网关、执行节点
 ```text
 aifc-node team spawn --title <title> [--parent-dispatch-id <id>] [--auto-dispatch]
 aifc-node team mail --type <type> --body <text> [--to <address>] [--run-id <id>] [--dispatch-id <id>] [--reply-to-mail-id <id>]
-aifc-node team review-verdict --task-id <reviewedTaskId> --verdict <verdict> --summary <text>
+aifc-node team review-verdict --task-id <reviewedTaskId> --verdict <verdict> --summary <text> [--reviewed-commit-sha <sha>]
 aifc-node team tool-approval --tool-name <name> --reason <text> [--dispatch-id <id>]
 aifc-node team tidy-up --bot-id <id> [--line-cap <n>] [--dry-run]
 aifc-node team crystallize-skill --experience-id <id> [--name <name>] [--version <version>]
@@ -1320,3 +1321,44 @@ Stage 1 锁定共享类型和接口语义。以下为后续实现与联调的验
 ### 7. Prometheus 生产观测
 
 `GET /metrics` 供 Prometheus 抓取，返回文本格式指标。监控派单结果、执行耗时、抢占次数、令牌用量和预算熔断状态。限制抓取端访问范围，标签不得包含凭证、仓库 URL、补丁正文或用户输入。前端用量展示使用第 5 节的 JSON 接口。
+
+## H-01 执行节点、任务接力与故障分析
+
+类型由 [`@aifc/protocol`](../packages/protocol/src/index.ts) 导出。部署、操作和验收见[节点接入与运行复盘](harness-runtime.md)。本轮只更新主仓，旧端点和不声明扩展的宿主继续可用。
+
+### 执行节点与回执
+
+| 位置 | 字段及行为 |
+| --- | --- |
+| `node.register.capabilities` | 节点用 `harnessVersion: 1` 请求扩展，`maxConcurrentSlots` 是 1 到 `MAX_NODE_SLOTS`（8）的整数。仅当 `node.register_ok` 同时回显 `harnessVersion: 1` 时生效。 |
+| `node.heartbeat` | `activeSlots` 和 `maxSlots` 分别报告占用与容量。网关保留尚未反映在心跳中的派单占位。 |
+| `dispatch.execute` | 协商后携带正整数 `leaseToken`，对应 `WorktreeLease.fenceToken`。同一任务每次新派单代次递增。日志、提问、完成、失败及抢占事件回显本次代次。 |
+| `dispatch.completed`、`dispatch.failed`、`node.preempted` | 协商后携带稳定的 `eventId`，原事件重发沿用同一值。可附加 `lastLogSeq` 和 `truncatedLogChunks` 量化日志缺口。 |
+| `node.event_ack` | 返回 `eventId`、`accepted` 和可选的 `duplicate`。同一终态重复到达不会重复结算。明确拒绝的过期事件停止重发。没有确认的终态暂留当前节点进程内重发。 |
+| `node.register.activeDispatches` | 重连时上报 `{ dispatchId, runId, taskId, leaseToken, state }` 数组。`running` 为仍在运行，`finishing` 为正在收尾或等待确认。原派单无法核实则走失联处理，不根据缺席推断进程已退出。 |
+
+新协议下，节点应收到 `node.register_ok` 后再处理 RPC。短暂断线后，默认有 10 秒重连时间。身份撤销立即生效。网关核对运行、任务、节点、派单和租约，再确认终态。相同事件的合法重发只结算一次。没有收到确认时，节点保留原事件并重试。客户端应保持 `gatePassed` 的布尔类型和 `exitCode` 的整数类型。
+
+任务通过验收后，`leaseStatus: "active"` 与 `failureReason: "worktree_error"` 同时出现表示清理尚未确认。请提示操作员先检查未提交内容。已结束的派单可调用 `POST /api/orchestration/dispatches/:dispatchId/cleanup` 并传入 `{"force":false}` 重试，以 `cleaned` 和租约状态为准。
+
+### 编排与评审
+
+- 任务图必须无环，引用可解析且键唯一。无效图返回 HTTP 400 和 `INVALID_DEPENDENCY_GRAPH`。同一任务竞争派单返回 HTTP 409 和 `TASK_LEASE_CONFLICT`，节点没有空闲槽位时显式派单返回 HTTP 409 和 `NODE_SLOT_FULL`。
+- `POST /api/orchestration/tasks/:taskId/review-verdict` 增加可选的 `reviewedCommitSha`。指定时须与当前待审回执完全一致，版本过期返回 HTTP 409 和 `REVIEW_COMMIT_MISMATCH`，保留原待审状态。
+- 子任务能使用的 MCP 与 Skill 受父级有效授权约束。请求中显式超出授权时返回 HTTP 403，默认继承不会放宽父级审批要求。
+- 派单与评审业务错误遵循 `{ ok: false, error: { code, message } }`，调用方应按状态码和 `code` 处理。
+
+### 运行中和结束后的只读查询
+
+两个端点都需要当前租户的已认证身份和 `metrics:read`。未认证返回 401，权限不足返回 403。跨租户与不存在的运行均返回 404。无需订阅实时日志即可使用。
+
+| GET 路径 | 响应 |
+| --- | --- |
+| `/api/orchestration/runs/:runId/analysis` | [`RunAnalysis`](../packages/protocol/src/harness.ts)。包含 `runStatus`、`generatedAt`、`summary`、`tasks`、`edges` 和 `rootCauses`。 |
+| `/api/orchestration/runs/:runId/state-graph?after=0&limit=200` | `RunStateGraph`。按运行内 `seq` 升序返回 `transitions`，只取 `seq > after` 的记录。`after` 默认 0，须为非负安全整数。`limit` 默认为 200，范围 1 到 500，参数不合法返回 400。 |
+
+`nextSeq` 是本页最后一条序号，空页沿用 `after`。当 `hasMore` 为真时，用 `after=nextSeq` 请求下一页。若提供 `causedBySeq`，它指向同一运行内较早的关联事件。时间均为 Unix 毫秒，时长为毫秒。
+
+故障记录区分 `active` 和 `recovered`，提供分类、置信度、直接任务、传递影响、可验证证据与处置建议。展示时应区分“无活动故障”和“全部任务已完成”。日志摘要提供字节数、块数、白名单信号及序号。若有 `missingChunks` 或 `truncatedChunks`，提示观测不完整。诊断响应不包含邮件正文、原始日志、命令、补丁、凭据或自由文本执行摘要。
+
+依赖边 `depends_on` 从依赖方指向前置任务，展示数据流时应反向绘制。委派边 `delegated` 从父任务指向子任务，`retry` 从旧派单指向新派单。图与分析为只读查询。参数错误返回 400 和 `INVALID_QUERY`，查无运行时返回 404 和 `RUN_NOT_FOUND`，这两种错误体为 `{ ok: false, error: string, code: string }`。

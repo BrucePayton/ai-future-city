@@ -79,6 +79,8 @@ export function isReviewVerdictValue(value: unknown): value is ReviewVerdictValu
 export interface SubmitReviewVerdictInput {
   reviewerBotId?: string;
   reviewerDispatchId?: string;
+  /** Candidate commit SHA reviewed; mismatch with current pending receipt yields HTTP 409 REVIEW_COMMIT_MISMATCH. */
+  reviewedCommitSha?: string;
   verdict: ReviewVerdictValue;
   summary: string;
   blockingIssues?: string[];

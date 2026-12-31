@@ -37,12 +37,12 @@ export function detectAvailableSandboxBackends(): SandboxBackend[] {
   return found;
 }
 const available = detectAvailableSandboxBackends();
-export const backend = available.includes("seatbelt")
+export const backend: SandboxBackend = available.includes("seatbelt")
   ? "seatbelt"
   : available.includes("bubblewrap")
     ? "bubblewrap"
     : "process-guarded";
-export function selectedBackend(policy?: SandboxPolicy) {
+export function selectedBackend(policy?: Partial<Pick<SandboxPolicy, "backend">>): SandboxBackend {
   const requested = policy?.backend;
   // The protocol defaults to seatbelt even on non-Apple hosts.
   return !requested || requested === "process-guarded" || requested === "seatbelt" ? backend : requested;

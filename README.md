@@ -30,6 +30,7 @@ ai-future-city/
 - `backend/gateway`
   - Node.js 平台网关
   - 提供 HTTP 和 WebSocket RPC
+  - 编排跨终端任务，记录状态变化，按执行回执和依赖关系追踪故障与恢复
   - 已接入本地 OpenClaw，可通过适配器直接访问 `agents.list`、任务派发等能力
 - `backend/services/knowledge-service`
   - FastAPI 知识与评估服务
@@ -42,6 +43,8 @@ ai-future-city/
 
 - `client/agent-sdk`
   - 设备轻量 SDK
+- `client/node-cli`
+  - 常驻执行节点 `aifc-node`，支持并发工作树、断线对账与离线运行报告。见[节点接入与运行复盘](docs/harness-runtime.md)
 - `client/openclaw-adapter`
   - 本地 OpenClaw 直连接入适配器
   - 包含 WebSocket RPC / OpenAI REST 验证脚本

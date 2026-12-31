@@ -13,12 +13,24 @@ import type { MountedAssetIds } from "./assets.js";
  * 5. Markdown-Native SOUL.md + MEMORY.md Dual-Loop Knowledge Distillation
  */
 
-export type AgentDialectId =
-  | "openclaw"
-  | "claude-code"
-  | "codex"
-  | "gemini"
-  | "deepseek-harness";
+export const AGENT_DIALECT_IDS = [
+  "openclaw",
+  "claude-code",
+  "codex",
+  "gemini",
+  "deepseek-harness",
+  "antigravity",
+  "aider",
+] as const;
+
+export type AgentDialectId = (typeof AGENT_DIALECT_IDS)[number];
+
+export function isAgentDialectId(value: unknown): value is AgentDialectId {
+  return (
+    typeof value === "string" &&
+    (AGENT_DIALECT_IDS as readonly string[]).includes(value)
+  );
+}
 
 export type AgentEffortLevel = "low" | "medium" | "high" | "xhigh";
 
@@ -52,6 +64,8 @@ export function isWorktreeLeaseStatus(
 
 export type WorktreeLease = {
   leaseId: string;
+  /** Monotonically increasing per-task fencing token matching DispatchExecuteParams.leaseToken. */
+  fenceToken?: number;
   mode: WorktreeIsolationMode;
   branchName: string;
   worktreePath: string;
@@ -180,7 +194,8 @@ export type WorkerDispatchStatus =
   | "waiting_reply"
   | "closed"
   | "exited"
-  | "lost";
+  | "lost"
+  | "preempted";
 
 export type WorkerLivenessState =
   | "verified_alive"

@@ -7,6 +7,7 @@ import {
   BOT_MEMORY_SEED_INTRO,
   BOT_MEMORY_SOURCE_SEPARATOR,
   starterBotSoul,
+  isAgentDialectId,
   isValidBotSlug,
   isExpertBotRole,
   isValidBotTopicName,
@@ -51,13 +52,7 @@ function settings(s: UpdateExpertBotInput) {
     typeof s.name === "string" &&
       s.name.trim() &&
       isExpertBotRole(s.role) &&
-      [
-        "codex",
-        "gemini",
-        "claude-code",
-        "openclaw",
-        "deepseek-harness",
-      ].includes(s.dialect ?? ""),
+      isAgentDialectId(s.dialect),
   );
   check(
     typeof s.paused === "boolean" &&

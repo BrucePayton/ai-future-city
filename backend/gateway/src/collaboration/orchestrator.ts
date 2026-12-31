@@ -1,14 +1,39 @@
 import type { ArtifactStore } from "../db/artifact-store.js";
 import { ResourceBudgetService } from "../services/resource-budget.js";
 import { mintScopedGitAuth } from "../services/git-credential-service.js";
-import { assembleCapabilities } from "./capability-assembler.js";
 import {
+  assembleCapabilities,
+  type ParentCapabilityRestriction,
+} from "./capability-assembler.js";
+import {
+  TeamError,
+  buildUpstreamReceiptsPromptSection,
+  findProvisionedWorktreeConflict,
+  hasPreProvisionCurrentWorktreeConflict,
+  isWorktreeSharedWithAnotherActiveDispatch,
+  resolveEffectiveWorktreeMode,
+  sanitizeDispatchFailureReason,
+  sanitizeNodePreemptReason,
+  validateCreateRunTaskDag,
+  validatePlannedTaskDag,
+} from "./harness-arbiter.js";
+import {
+  RunHistory,
+  captureDispatchLog,
+  finalizeDispatchLog,
+} from "./harness-history.js";
+import {
+  BOT_MEMORY_SOURCE_SEPARATOR,
+  MAX_NODE_SLOTS,
   NESTED_SUBAGENT_MAX_DEPTH,
   TEAM_MAIL_HOLD_DURATION_MS,
   canSendStatusDuringHold,
   doesTeamMailCreateHold,
   doesTeamMailWakeRecipient,
+  isAgentDialectId,
   isReviewVerdictValue,
+  isSandboxBackend,
+  normalizeNodeHostType,
   type SubAgentSpawnInput,
   type SubAgentSpawnResponse,
   type SubmitReviewVerdictInput,
@@ -79,7 +104,9 @@ import type { OpenClawGatewayService } from "../openclaw/service.js";
 import type {
   NodeBridgeRegistry,
   NodeOfflineReason,
+  NodeReconnectReconcileContext,
 } from "../server/node-bridge-ws.js";
+import { isSameTenant } from "../server/auth-middleware.js";
 import {
   realtimeEvents,
   type RealtimeEventType,
@@ -145,15 +172,7 @@ export function buildWorkspacePlan(input: WorkspaceDispatchInput) {
   };
 }
 
-export class TeamError extends ProjectError {
-  constructor(
-    status: number,
-    readonly code: string,
-    message: string,
-  ) {
-    super(status, message);
-  }
-}
+export { TeamError } from "./harness-arbiter.js";
 type DispatchCompletion = {
   dispatchId: string;
   commitSha: string;
@@ -169,6 +188,18 @@ type DispatchCompletion = {
 type TeamPlan = Omit<OrchestrationPlanResponse, "plannerSource"> & {
   plannerSource: OrchestrationPlanResponse["plannerSource"] | "super_agent_bot";
   superAgentBotId?: string;
+};
+type PendingTerminalCommit = {
+  nodeId: string;
+  tenantId: string;
+  runId: string;
+  taskId: string;
+  dispatchId: string;
+  leaseToken?: number;
+  event: "dispatch.completed" | "dispatch.failed" | "node.preempted";
+  eventId?: string;
+  excludeNodeIds?: string[];
+  onCommitted?: () => Promise<void> | void;
 };
 function isReviewTask(task: OrchestrationTask) {
   return /\b(?:qa|review|quality gate|verification)\b|评审|审查|质检|验收/i.test(
@@ -339,6 +370,7 @@ export class OrchestrationRuntimeEngine {
   private readonly assistantConfig?: AssistantConfigStore;
   private readonly persistAssistantsData?: () => void | Promise<void>;
   private readonly store?: IOrchestrationStore;
+  readonly history: RunHistory;
   private readonly assetsStore?: IAssetsStore;
   private experienceStore?: IExperienceStore;
   private metricsStore?: IMetricsStore;
@@ -349,9 +381,25 @@ export class OrchestrationRuntimeEngine {
   private nodeBridge?: NodeBridgeRegistry;
   private readonly scheduler: IdleAwareScheduler;
   private readonly seedDefaultRun: boolean;
+  private readonly reconnectGraceMs?: number;
   private initialized = false;
   private unbindNodeEvent?: () => void;
   private unbindNodeOffline?: () => void;
+  private unbindNodeReconcile?: () => void;
+  private readonly inFlightTaskDispatches = new Set<string>();
+  private readonly processingTaskTermination = new Set<string>();
+  private readonly taskEventQueues = new Map<string, Promise<void>>();
+  private readonly taskFenceTokens = new Map<string, number>();
+  private readonly negotiatedDispatchIds = new Set<string>();
+  private readonly acceptedTerminalEvents = new Map<string, string>();
+  private readonly pendingTerminalCommits = new Map<
+    string,
+    PendingTerminalCommit
+  >();
+  private readonly persistFailures = new WeakSet<object>();
+  private readonly explicitSubagentAssetTasks = new Set<string>();
+  private readonly explicitRepoRuns = new Set<string>();
+  private readonly cleanupErrorDispatches = new Set<string>();
 
   botStore?: BotStore;
   artifactStore?: ArtifactStore;
@@ -487,6 +535,7 @@ export class OrchestrationRuntimeEngine {
     seedDefaultRun?: boolean;
     autoStartScheduler?: boolean;
     schedulerIntervalMs?: number;
+    reconnectGraceMs?: number;
     llmPlanner?: (
       runId: string,
       req: OrchestrationPlanRequest,
@@ -503,11 +552,13 @@ export class OrchestrationRuntimeEngine {
     this.assistantConfig = deps?.assistantConfig;
     this.persistAssistantsData = deps?.persistAssistantsData;
     this.store = deps?.store;
+    this.history = new RunHistory(this.store);
     this.assetsStore = deps?.assetsStore;
     this.experienceStore = deps?.experienceStore;
     this.metricsStore = deps?.metricsStore;
     this.llmPlanner = deps?.llmPlanner;
     this.seedDefaultRun = deps?.seedDefaultRun !== false;
+    this.reconnectGraceMs = deps?.reconnectGraceMs;
 
     this.scheduler = new IdleAwareScheduler({
       host: {
@@ -536,16 +587,16 @@ export class OrchestrationRuntimeEngine {
       if (this.runs.size === 0 && this.seedDefaultRun) {
         this.seedShowcaseRun();
         for (const runId of this.runs.keys()) {
-          const snap = this.getPersistedRunSnapshot(runId);
-          if (snap) {
-            void this.store.saveRunSnapshot(snap);
-          }
+          void this.persistRun(runId);
         }
       }
     } else if (!this.store) {
       this.initialized = true;
       if (this.seedDefaultRun) {
         this.seedShowcaseRun();
+        for (const runId of this.runs.keys()) {
+          void this.persistRun(runId);
+        }
       }
     }
   }
@@ -569,6 +620,9 @@ export class OrchestrationRuntimeEngine {
       }
     } else if (this.runs.size === 0 && this.seedDefaultRun) {
       this.seedShowcaseRun();
+      for (const runId of this.runs.keys()) {
+        await this.persistRun(runId);
+      }
     }
     this.initialized = true;
   }
@@ -576,13 +630,20 @@ export class OrchestrationRuntimeEngine {
   attachNodeBridge(nodeBridge: NodeBridgeRegistry): void {
     this.unbindNodeEvent?.();
     this.unbindNodeOffline?.();
+    this.unbindNodeReconcile?.();
     this.nodeBridge = nodeBridge;
+    if (this.reconnectGraceMs !== undefined) {
+      nodeBridge.setReconnectGraceMs(this.reconnectGraceMs);
+    }
     this.scheduler.attachNodeBridge(nodeBridge);
     this.unbindNodeEvent = nodeBridge.onNodeEvent((nodeId, frame) =>
       this.handleNodeEvent(nodeId, frame),
     );
     this.unbindNodeOffline = nodeBridge.onNodeOffline((nodeId, reason) =>
       this.handleNodeOffline(nodeId, reason),
+    );
+    this.unbindNodeReconcile = nodeBridge.onNodeReconnectReconcile((ctx) =>
+      this.handleNodeReconnectReconcile(ctx),
     );
   }
 
@@ -610,8 +671,10 @@ export class OrchestrationRuntimeEngine {
     this.scheduler.dispose();
     this.unbindNodeEvent?.();
     this.unbindNodeOffline?.();
+    this.unbindNodeReconcile?.();
     this.unbindNodeEvent = undefined;
     this.unbindNodeOffline = undefined;
+    this.unbindNodeReconcile = undefined;
   }
 
   async tickScheduler(
@@ -633,8 +696,12 @@ export class OrchestrationRuntimeEngine {
         continue;
       }
 
+      if (this.hasPendingTerminalCommitForTask(task.taskId)) continue;
+
       const depsSettled = task.dependsOn.every(
-        (depId) => this.tasks.get(depId)?.status === "settled",
+        (depId) =>
+          this.tasks.get(depId)?.status === "settled" &&
+          !this.hasPendingTerminalCommitForTask(depId),
       );
       if (!depsSettled) continue;
 
@@ -647,11 +714,195 @@ export class OrchestrationRuntimeEngine {
         projectId: run.projectId,
         runId: run.runId,
         tenantId: run.tenantId,
-        repoRoot: run.repository,
+        repoRoot:
+          run.projectId ||
+          run.repository !== "ai-future-city" ||
+          this.explicitRepoRuns.has(run.runId)
+            ? run.repository
+            : undefined,
         task,
       });
     }
     return items;
+  }
+
+  private getHighestTaskFenceToken(taskId: string): number {
+    return this.taskFenceTokens.get(taskId) ?? 0;
+  }
+
+  private isPersistFailure(err: unknown): boolean {
+    return (
+      (typeof err === "object" || typeof err === "function") &&
+      err !== null &&
+      this.persistFailures.has(err)
+    );
+  }
+
+  private hasPendingTerminalCommitForTask(taskId: string): boolean {
+    for (const pending of this.pendingTerminalCommits.values()) {
+      if (pending.taskId === taskId) return true;
+    }
+    return false;
+  }
+
+  private emitRecoveredTerminalNotifications(
+    owner: PersistedWorkerDispatch,
+    pending: PendingTerminalCommit,
+  ): void {
+    const snapshot = this.getPersistedRunSnapshot(owner.runId);
+    if (!snapshot) return;
+    const tenantId = snapshot.run.tenantId;
+    const latestMail = [...snapshot.mailbox]
+      .reverse()
+      .find((m) => m.dispatchId === owner.dispatchId);
+    const openNy = [...snapshot.needsYou]
+      .reverse()
+      .find((n) => n.dispatchId === owner.dispatchId && n.status === "open");
+
+    if (latestMail?.wakesRecipient) {
+      this.broadcastUpdate(
+        "orchestration.wakeup",
+        {
+          runId: owner.runId,
+          dispatchId: owner.dispatchId,
+          mail: latestMail,
+          ...(openNy ? { needsYou: openNy } : {}),
+          snapshot,
+        },
+        tenantId,
+      );
+    }
+
+    const task = this.tasks.get(owner.taskId);
+    const reason =
+      pending.event === "node.preempted" || owner.status === "preempted"
+        ? "task_preempted"
+        : task?.status === "settled"
+          ? "task_settled"
+          : task?.status === "ready"
+            ? "rework_triggered"
+            : (openNy?.reason ?? "dispatch_terminated");
+
+    this.broadcastUpdate(
+      "orchestration.updated",
+      {
+        runId: owner.runId,
+        reason,
+        taskId: owner.taskId,
+        dispatchId: owner.dispatchId,
+        snapshot,
+      },
+      tenantId,
+    );
+  }
+
+  private async commitPendingTerminal(
+    owner: PersistedWorkerDispatch,
+    pending: PendingTerminalCommit,
+    nodeId: string,
+    rawEventId: string | undefined,
+  ): Promise<void> {
+    if (
+      this.completing.has(owner.dispatchId) ||
+      this.processingTaskTermination.has(owner.taskId)
+    ) {
+      throw new TeamError(
+        409,
+        "TASK_LEASE_CONFLICT",
+        `Terminal persistence already in progress for "${owner.dispatchId}"`,
+      );
+    }
+
+    let committed = false;
+    this.processingTaskTermination.add(owner.taskId);
+    try {
+      await this.persistRun(owner.runId);
+      this.pendingTerminalCommits.delete(owner.dispatchId);
+      committed = true;
+      if (rawEventId) {
+        this.recordAcceptedEventId(nodeId, rawEventId, owner.dispatchId);
+        this.nodeBridge?.sendEventAck(nodeId, {
+          eventId: rawEventId,
+          accepted: true,
+          duplicate: false,
+        });
+      }
+      try {
+        if (pending.onCommitted) {
+          await pending.onCommitted();
+        } else {
+          this.emitRecoveredTerminalNotifications(owner, pending);
+        }
+      } catch {
+        // Post-commit notifications must not fail an already persisted & ACKed receipt
+      }
+    } finally {
+      this.processingTaskTermination.delete(owner.taskId);
+    }
+
+    if (committed) {
+      const run = this.runs.get(owner.runId);
+      const hasReadyAutoTasks = [...this.tasks.values()].some(
+        (t) =>
+          t.runId === owner.runId &&
+          t.status === "ready" &&
+          !t.activeDispatchId &&
+          Boolean(t.autoSchedule ?? run?.autoSchedule),
+      );
+      if (hasReadyAutoTasks) {
+        await this.scheduler.tick({
+          runId: owner.runId,
+          trigger:
+            pending.event === "node.preempted" || owner.status === "preempted"
+              ? "preempted"
+              : "dag_unlocked",
+          ...(pending.excludeNodeIds
+            ? { excludeNodeIds: pending.excludeNodeIds }
+            : {}),
+        });
+      }
+    }
+  }
+
+  private issueNextTaskFenceToken(taskId: string): number {
+    const next = this.getHighestTaskFenceToken(taskId) + 1;
+    this.taskFenceTokens.set(taskId, next);
+    return next;
+  }
+
+  private recordAcceptedEventId(
+    nodeId: string,
+    eventId: string,
+    dispatchId: string,
+  ): void {
+    if (!eventId) return;
+    const key = `${nodeId}:${eventId}`;
+    this.acceptedTerminalEvents.set(key, dispatchId);
+    if (this.acceptedTerminalEvents.size > 2_048) {
+      const oldest = this.acceptedTerminalEvents.keys().next().value;
+      if (oldest !== undefined) {
+        this.acceptedTerminalEvents.delete(oldest);
+      }
+    }
+  }
+
+  private enqueueTaskSerial<T>(
+    taskKey: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.taskEventQueues.get(taskKey) ?? Promise.resolve();
+    const current = prev.then(fn, fn);
+    const tail = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.taskEventQueues.set(taskKey, tail);
+    void tail.finally(() => {
+      if (this.taskEventQueues.get(taskKey) === tail) {
+        this.taskEventQueues.delete(taskKey);
+      }
+    });
+    return current;
   }
 
   private hydrateFromState(state: OrchestrationPersistedState): void {
@@ -660,6 +911,13 @@ export class OrchestrationRuntimeEngine {
     this.dispatches.clear();
     this.mailbox.clear();
     this.needsYou.clear();
+    this.taskFenceTokens.clear();
+    this.negotiatedDispatchIds.clear();
+    this.acceptedTerminalEvents.clear();
+    this.pendingTerminalCommits.clear();
+    this.explicitSubagentAssetTasks.clear();
+    this.explicitRepoRuns.clear();
+    this.cleanupErrorDispatches.clear();
 
     for (const run of state.runs) {
       const stored = run.mountedAssetIds as
@@ -678,6 +936,9 @@ export class OrchestrationRuntimeEngine {
         run.publishBranch = runOptions.publishBranch === true;
         run.mountedAssetIds = ids;
       }
+      if (run.projectId || run.repository !== "ai-future-city") {
+        this.explicitRepoRuns.add(run.runId);
+      }
       this.runs.set(run.runId, run);
       this.mailbox.set(run.runId, []);
     }
@@ -689,8 +950,14 @@ export class OrchestrationRuntimeEngine {
         Object.assign(task, assignment(stored.botAssignment));
         delete stored.botAssignment;
       }
+      if (task.spawnedByDispatchId && task.mountedAssetIds !== undefined) {
+        this.explicitSubagentAssetTasks.add(task.taskId);
+      }
       this.tasks.set(task.taskId, task);
     }
+
+    const countsByTask = new Map<string, number>();
+    const maxFenceByTask = new Map<string, number>();
     for (const dispatch of state.dispatches) {
       const stored = dispatch.worktreeLease as typeof dispatch.worktreeLease & {
         botAssignment?: Assignment;
@@ -700,7 +967,46 @@ export class OrchestrationRuntimeEngine {
         delete stored.botAssignment;
       }
       this.dispatches.set(dispatch.dispatchId, dispatch);
+      countsByTask.set(
+        dispatch.taskId,
+        (countsByTask.get(dispatch.taskId) ?? 0) + 1,
+      );
+      if (
+        typeof dispatch.worktreeLease.fenceToken === "number" &&
+        Number.isFinite(dispatch.worktreeLease.fenceToken)
+      ) {
+        maxFenceByTask.set(
+          dispatch.taskId,
+          Math.max(
+            maxFenceByTask.get(dispatch.taskId) ?? 0,
+            dispatch.worktreeLease.fenceToken,
+          ),
+        );
+      }
+      if (dispatch.harness?.eventId) {
+        this.negotiatedDispatchIds.add(dispatch.dispatchId);
+        if (dispatch.nodeId) {
+          this.recordAcceptedEventId(
+            dispatch.nodeId,
+            dispatch.harness.eventId,
+            dispatch.dispatchId,
+          );
+        }
+      }
+      if (
+        dispatch.harness?.failureReason === "worktree_error" &&
+        (dispatch.status === "closed" || dispatch.harness?.gatePassed === true)
+      ) {
+        this.cleanupErrorDispatches.add(dispatch.dispatchId);
+      }
     }
+    for (const [taskId, count] of countsByTask.entries()) {
+      this.taskFenceTokens.set(
+        taskId,
+        Math.max(count, maxFenceByTask.get(taskId) ?? 0),
+      );
+    }
+
     for (const mail of state.mail) {
       const list = this.mailbox.get(mail.runId) ?? [];
       list.push(mail);
@@ -709,6 +1015,8 @@ export class OrchestrationRuntimeEngine {
     for (const item of state.needsYou) {
       this.needsYou.set(item.itemId, item);
     }
+
+    this.history.hydrate(state);
   }
 
   listQueue(tenantId: string, status: string, limit: number, offset: number) {
@@ -896,55 +1204,6 @@ export class OrchestrationRuntimeEngine {
       spec?: Partial<TaskSpec>;
     }>;
   }): Promise<PersistedRunSnapshot> {
-    const now = Date.now();
-    const project = await this.activeProject(input.tenantId, input.projectId);
-    const mounts = input.mountedAssetIds;
-    const runId = `run-${randomUUID().slice(0, 8)}`;
-    const defaultMaxRework =
-      input.maxReworkAttempts ?? DEFAULT_MAX_REWORK_ATTEMPTS;
-    const defaultAutoMerge =
-      input.autoMerge === true && (!project || project.allowAutoMerge);
-    const defaultAutoSchedule = Boolean(input.autoSchedule);
-    const defaultPriority: DispatchPriority =
-      input.priority ?? (defaultAutoSchedule ? "idle" : "normal");
-
-    const run: PersistedOrchestrationRun = {
-      runId,
-      tenantId: input.tenantId || DEFAULT_TENANT_ID,
-      workspaceId: input.workspaceId || "workspace-demo",
-      title: input.title,
-      goal: input.goal,
-      repository: input.repository || project?.slug || "ai-future-city",
-      baseBranch: input.baseBranch || project?.defaultBranch || "origin/main",
-      ...(project
-        ? {
-            projectId: project.projectId,
-            projectName: project.name,
-            repoUrl: project.repoUrl,
-          }
-        : {}),
-      publishBranch: input.publishBranch === true,
-      status: "active",
-      runtimeMode: input.runtimeMode ?? "live",
-      reworkCount: 0,
-      maxReworkAttempts: defaultMaxRework,
-      autoMerge: defaultAutoMerge,
-      autoSchedule: defaultAutoSchedule,
-      ...(mounts ? { mountedAssetIds: mounts } : {}),
-      ...(input.disableExperienceInjection
-        ? { disableExperienceInjection: true }
-        : {}),
-      createdAt: now,
-      updatedAt: now,
-    };
-    const bots = await Promise.all(
-      (input.tasks ?? []).map((t) =>
-        this.resolveBot(run.tenantId, run.projectId, t),
-      ),
-    );
-    this.runs.set(runId, run);
-    this.mailbox.set(runId, []);
-
     const rawTasks =
       input.tasks !== undefined
         ? input.tasks
@@ -1001,15 +1260,83 @@ export class OrchestrationRuntimeEngine {
             },
           ];
 
+    // Validate complete task DAG prior to any side effect so invalid inputs never leave a partial Run
+    const validatedDag = validateCreateRunTaskDag(rawTasks);
+    for (const t of rawTasks) {
+      if (
+        t.preferredDialect !== undefined &&
+        !isAgentDialectId(t.preferredDialect)
+      ) {
+        throw new ProjectError(400, "Invalid preferredDialect");
+      }
+    }
+
+    const now = Date.now();
+    const project = await this.activeProject(input.tenantId, input.projectId);
+    const mounts = input.mountedAssetIds;
+    const runId = `run-${randomUUID().slice(0, 8)}`;
+    const defaultMaxRework =
+      input.maxReworkAttempts ?? DEFAULT_MAX_REWORK_ATTEMPTS;
+    const defaultAutoMerge =
+      input.autoMerge === true && (!project || project.allowAutoMerge);
+    const defaultAutoSchedule = Boolean(input.autoSchedule);
+    const defaultPriority: DispatchPriority =
+      input.priority ?? (defaultAutoSchedule ? "idle" : "normal");
+
+    const run: PersistedOrchestrationRun = {
+      runId,
+      tenantId: input.tenantId || DEFAULT_TENANT_ID,
+      workspaceId: input.workspaceId || "workspace-demo",
+      title: input.title,
+      goal: input.goal,
+      repository: input.repository || project?.slug || "ai-future-city",
+      baseBranch: input.baseBranch || project?.defaultBranch || "origin/main",
+      ...(project
+        ? {
+            projectId: project.projectId,
+            projectName: project.name,
+            repoUrl: project.repoUrl,
+          }
+        : {}),
+      publishBranch: input.publishBranch === true,
+      status: "active",
+      runtimeMode: input.runtimeMode ?? "live",
+      reworkCount: 0,
+      maxReworkAttempts: defaultMaxRework,
+      autoMerge: defaultAutoMerge,
+      autoSchedule: defaultAutoSchedule,
+      ...(mounts ? { mountedAssetIds: mounts } : {}),
+      ...(input.disableExperienceInjection
+        ? { disableExperienceInjection: true }
+        : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+    const bots = await Promise.all(
+      rawTasks.map((t) =>
+        this.resolveBot(run.tenantId, run.projectId, t),
+      ),
+    );
+
+    if (
+      Boolean(project) ||
+      (typeof input.repository === "string" && Boolean(input.repository.trim()))
+    ) {
+      this.explicitRepoRuns.add(runId);
+    }
+    this.runs.set(runId, run);
+    this.mailbox.set(runId, []);
+
     const keyToTaskId = new Map<string, string>();
-    rawTasks.forEach((t, idx) => {
+    validatedDag.keys.forEach((key, idx) => {
       const taskId = `task-${runId.slice(4)}-${idx + 1}`;
-      keyToTaskId.set(t.key || String(idx), taskId);
+      keyToTaskId.set(key, taskId);
     });
 
     rawTasks.forEach((t, idx) => {
-      const taskId = keyToTaskId.get(t.key || String(idx))!;
-      const dependsOn = (t.dependsOnKeys ?? [])
+      const effectiveKey = validatedDag.keys[idx]!;
+      const taskId = keyToTaskId.get(effectiveKey)!;
+      const dependsOn = validatedDag.depKeysByIndex[idx]!
         .map((k) => keyToTaskId.get(k))
         .filter((v): v is string => Boolean(v));
       const taskMountedAssets = t.mountedAssetIds ?? mounts;
@@ -1105,43 +1432,43 @@ export class OrchestrationRuntimeEngine {
     }
 
     const now = Date.now();
-    let run = this.runs.get(runId);
-    if (run && input.tenantId && run.tenantId !== input.tenantId)
+    const existingRun = this.runs.get(runId);
+    if (existingRun && input.tenantId && existingRun.tenantId !== input.tenantId)
       throw new ProjectError(404, "Run not found");
     if (
-      run?.projectId &&
+      existingRun?.projectId &&
       input.projectId !== undefined &&
-      input.projectId !== run.projectId
+      input.projectId !== existingRun.projectId
     )
       throw new ProjectError(409, "Cannot change Run project");
     const project = await this.activeProject(
-      run?.tenantId ?? input.tenantId,
-      input.projectId ?? run?.projectId,
+      existingRun?.tenantId ?? input.tenantId,
+      input.projectId ?? existingRun?.projectId,
     );
-    const binding = project && !run?.projectId;
+    const binding = project && !existingRun?.projectId;
     const maxReworkAttempts =
       input.autoRework === false
         ? 0
         : (input.maxReworkAttempts ??
-          run?.maxReworkAttempts ??
+          existingRun?.maxReworkAttempts ??
           DEFAULT_MAX_REWORK_ATTEMPTS);
     const autoMerge =
-      (input.autoMerge ?? run?.autoMerge) === true &&
+      (input.autoMerge ?? existingRun?.autoMerge) === true &&
       (!project || project.allowAutoMerge);
-    const autoSchedule = input.autoSchedule ?? run?.autoSchedule ?? false;
+    const autoSchedule = input.autoSchedule ?? existingRun?.autoSchedule ?? false;
     const repoRoot =
       (typeof input.repoRoot === "string" && input.repoRoot.trim()) ||
       (binding && project.slug) ||
-      run?.repository ||
+      existingRun?.repository ||
       "ai-future-city";
     const baseRef =
       (typeof input.baseRef === "string" && input.baseRef.trim()) ||
       (binding && project.defaultBranch) ||
-      run?.baseBranch ||
+      existingRun?.baseBranch ||
       "main";
-    const mountedAssetIds = input.mountedAssetIds ?? run?.mountedAssetIds;
+    const mountedAssetIds = input.mountedAssetIds ?? existingRun?.mountedAssetIds;
     const disableExperienceInjection =
-      input.disableExperienceInjection ?? run?.disableExperienceInjection;
+      input.disableExperienceInjection ?? existingRun?.disableExperienceInjection;
     const defaultGateCommand =
       (typeof input.defaultGateCommand === "string" &&
         input.defaultGateCommand.trim()) ||
@@ -1150,69 +1477,30 @@ export class OrchestrationRuntimeEngine {
     const priority: DispatchPriority =
       input.priority ?? (autoSchedule ? "idle" : "normal");
 
-    if (!run) {
-      run = {
-        runId,
-        tenantId: input.tenantId || DEFAULT_TENANT_ID,
-        workspaceId: input.workspaceId || "workspace-demo",
-        title: goal.slice(0, 72),
-        goal,
-        repository: repoRoot,
-        baseBranch: baseRef,
-        status: "active",
-        runtimeMode: "live",
-        reworkCount: 0,
-        maxReworkAttempts,
-        autoMerge,
-        autoSchedule,
-        ...(mountedAssetIds ? { mountedAssetIds } : {}),
-        ...(disableExperienceInjection
-          ? { disableExperienceInjection: true }
-          : {}),
-        createdAt: now,
-        updatedAt: now,
-      };
-      this.runs.set(runId, run);
-      this.mailbox.set(runId, []);
-    } else {
-      const hasDispatches = [...this.dispatches.values()].some(
-        (d) => d.runId === runId,
-      );
-      if (!hasDispatches) {
-        for (const [tid, t] of [...this.tasks.entries()]) {
-          if (t.runId === runId) {
-            this.tasks.delete(tid);
-          }
+    const hasDispatches = Boolean(
+      existingRun &&
+        [...this.dispatches.values()].some((d) => d.runId === runId),
+    );
+    const allowedExistingTaskIds = new Set<string>();
+    const forbiddenTaskIds = new Set<string>();
+    for (const t of this.tasks.values()) {
+      if (t.runId === runId) {
+        if (hasDispatches) {
+          allowedExistingTaskIds.add(t.taskId);
+          forbiddenTaskIds.add(t.taskId);
         }
+      } else {
+        forbiddenTaskIds.add(t.taskId);
       }
-      run.goal = goal;
-      run.repository = repoRoot;
-      run.baseBranch = baseRef;
-      run.maxReworkAttempts = maxReworkAttempts;
-      run.autoMerge = autoMerge;
-      run.autoSchedule = autoSchedule;
-      if (mountedAssetIds) {
-        run.mountedAssetIds = mountedAssetIds;
-      }
-      if (disableExperienceInjection !== undefined) {
-        run.disableExperienceInjection = disableExperienceInjection;
-      }
-      run.updatedAt = now;
     }
 
-    if (project)
-      Object.assign(run, {
-        projectId: project.projectId,
-        projectName: project.name,
-        repoUrl: project.repoUrl,
-      });
-    run.publishBranch = (input.publishBranch ?? run.publishBranch) === true;
     let plannerSource: TeamPlan["plannerSource"] = "builtin-lifecycle";
     let plannedTasks: OrchestrationTask[] | null = null;
 
     if (this.llmPlanner) {
+      let llmResult: OrchestrationTask[] | null = null;
       try {
-        const llmResult = await this.llmPlanner(runId, {
+        llmResult = await this.llmPlanner(runId, {
           goal,
           repoRoot,
           baseRef,
@@ -1223,12 +1511,35 @@ export class OrchestrationRuntimeEngine {
           autoSchedule,
           mountedAssetIds,
         });
-        if (llmResult && llmResult.length > 0) {
+      } catch (err) {
+        if (err instanceof TeamError) throw err;
+        llmResult = null;
+      }
+      if (llmResult !== null && llmResult !== undefined) {
+        if (!Array.isArray(llmResult)) {
+          throw new TeamError(
+            400,
+            "INVALID_DEPENDENCY_GRAPH",
+            "Planner returned non-array task graph",
+          );
+        }
+        if (llmResult.length > 0) {
+          validatePlannedTaskDag(llmResult, {
+            runId,
+            allowedExistingTaskIds,
+            forbiddenTaskIds,
+          });
+          for (const pt of llmResult) {
+            if (
+              pt.preferredDialect !== undefined &&
+              !isAgentDialectId(pt.preferredDialect)
+            ) {
+              throw new ProjectError(400, "Invalid preferredDialect");
+            }
+          }
           plannedTasks = llmResult;
           plannerSource = "llm";
         }
-      } catch {
-        plannedTasks = null;
       }
     }
 
@@ -1255,6 +1566,11 @@ export class OrchestrationRuntimeEngine {
         defaultGateCommand,
         now,
       );
+      validatePlannedTaskDag(plannedTasks, {
+        runId,
+        allowedExistingTaskIds,
+        forbiddenTaskIds,
+      });
     }
 
     const roster =
@@ -1263,6 +1579,70 @@ export class OrchestrationRuntimeEngine {
             await this.buildProjectRoster(project.tenantId, project.projectId)
           ).filter((b) => !b.paused)
         : [];
+
+    // Mutate Run and replace tasks ONLY after DAG validation & roster loading succeed
+    let run = existingRun;
+    if (!run) {
+      run = {
+        runId,
+        tenantId: input.tenantId || DEFAULT_TENANT_ID,
+        workspaceId: input.workspaceId || "workspace-demo",
+        title: goal.slice(0, 72),
+        goal,
+        repository: repoRoot,
+        baseBranch: baseRef,
+        status: "active",
+        runtimeMode: "live",
+        reworkCount: 0,
+        maxReworkAttempts,
+        autoMerge,
+        autoSchedule,
+        ...(mountedAssetIds ? { mountedAssetIds } : {}),
+        ...(disableExperienceInjection
+          ? { disableExperienceInjection: true }
+          : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.runs.set(runId, run);
+      this.mailbox.set(runId, []);
+    } else {
+      if (!hasDispatches) {
+        for (const [tid, t] of [...this.tasks.entries()]) {
+          if (t.runId === runId) {
+            this.tasks.delete(tid);
+          }
+        }
+      }
+      run.goal = goal;
+      run.repository = repoRoot;
+      run.baseBranch = baseRef;
+      run.maxReworkAttempts = maxReworkAttempts;
+      run.autoMerge = autoMerge;
+      run.autoSchedule = autoSchedule;
+      if (mountedAssetIds) {
+        run.mountedAssetIds = mountedAssetIds;
+      }
+      if (disableExperienceInjection !== undefined) {
+        run.disableExperienceInjection = disableExperienceInjection;
+      }
+      run.updatedAt = now;
+    }
+
+    if (
+      Boolean(project) ||
+      (typeof input.repoRoot === "string" && Boolean(input.repoRoot.trim()))
+    ) {
+      this.explicitRepoRuns.add(runId);
+    }
+    if (project)
+      Object.assign(run, {
+        projectId: project.projectId,
+        projectName: project.name,
+        repoUrl: project.repoUrl,
+      });
+    run.publishBranch = (input.publishBranch ?? run.publishBranch) === true;
+
     const requested = roster.find((b) => b.slug === input.assignedBotSlug);
     const lead = roster.find((b) => b.isPrimarySuperAgent);
     const specialists = roster.filter((b) => b.teamRole === "specialist");
@@ -1272,6 +1652,7 @@ export class OrchestrationRuntimeEngine {
     if (lead) plannerSource = "super_agent_bot";
     let next = 0;
     for (const task of plannedTasks) {
+      task.runId = runId;
       task.nestedDepth = 0;
       task.reviewStatus = "not_required";
       if (lead || requested) {
@@ -1341,317 +1722,1054 @@ export class OrchestrationRuntimeEngine {
       reworkAttempt?: number;
     },
   ): Promise<PersistedWorkerDispatch> {
+    return this.startDispatchInternal(input);
+  }
+
+  private async startDispatchInternal(
+    input: StartDispatchInput & {
+      excludeNodeIds?: string[];
+      promptContext?: string;
+      reworkAttempt?: number;
+    },
+    internalOpts?: { internalReworkAttempt?: number },
+  ): Promise<PersistedWorkerDispatch> {
     const run = this.runs.get(input.runId);
     if (!run) throw new Error(`Run not found: ${input.runId}`);
-    const project = await this.activeProject(run.tenantId, run.projectId);
-    const tenant = run.tenantId ?? DEFAULT_TENANT_ID;
-    const limit =
-      project?.dailyTokenBudget ?? this.budgetService.getBudget(tenant);
-    if (
-      limit !== undefined &&
-      this.budgetService.snapshot(tenant).tokensUsed >= limit
-    )
-      throw new TeamError(
-        429,
-        "DAILY_BUDGET_EXCEEDED",
-        "Daily token budget exceeded",
-      );
     const task = this.tasks.get(input.taskId);
     if (!task || task.runId !== input.runId) {
       throw new Error(`Task not found in run: ${input.taskId}`);
     }
-    if (task.reviewStatus === "pending_review")
-      throw new ProjectError(409, "Review pending");
-    const unmetDeps = task.dependsOn.filter(
-      (depId) => this.tasks.get(depId)?.status !== "settled",
-    );
-    if (unmetDeps.length > 0) {
-      throw new Error(
-        `DAG gate blocked: upstream dependencies not settled (${unmetDeps.join(", ")})`,
+    if (
+      input.agentDialect !== undefined &&
+      !isAgentDialectId(input.agentDialect)
+    ) {
+      throw new ProjectError(400, "Invalid agentDialect");
+    }
+
+    // Per-task single-writer lock acquired synchronously BEFORE any await
+    if (
+      this.inFlightTaskDispatches.has(task.taskId) ||
+      this.processingTaskTermination.has(task.taskId)
+    ) {
+      throw new TeamError(
+        409,
+        "TASK_LEASE_CONFLICT",
+        `Task "${task.taskId}" already has an active dispatch transaction`,
       );
     }
+    this.inFlightTaskDispatches.add(task.taskId);
 
-    const bot = await this.resolveBot(
-      run.tenantId,
-      run.projectId,
-      input.assignedBotId !== undefined ||
-        input.assignedBotAddress !== undefined
-        ? input
-        : task,
-    );
-    const requestedNodeId =
-      !bot && typeof input.nodeId === "string" && input.nodeId.trim()
-        ? input.nodeId.trim()
-        : undefined;
-
-    if (requestedNodeId) {
-      if (!this.nodeBridge || !this.nodeBridge.isConnected(requestedNodeId)) {
-        throw new Error(
-          `NODE_OFFLINE: Execution node "${requestedNodeId}" is not connected to /ws/node-bridge.`,
-        );
-      }
-    }
-
-    const agentDialect =
-      bot?.dialect ?? input.agentDialect ?? task.preferredDialect;
-    const effectivePriority: DispatchPriority =
-      input.priority ?? task.priority ?? "normal";
-    const grantFor = (id: string) => this.nodeBridge?.getGrant(id);
-    const taskAssets = task.mountedAssetIds ?? run.mountedAssetIds;
-    const overrides = input.mountedAssetIds
-      ? {
-          mcpIds: [
-            ...new Set([
-              ...(taskAssets?.mcpIds ?? []),
-              ...(input.mountedAssetIds.mcpIds ?? []),
-            ]),
-          ],
-          skillIds: [
-            ...new Set([
-              ...(taskAssets?.skillIds ?? []),
-              ...(input.mountedAssetIds.skillIds ?? []),
-            ]),
-          ],
-        }
-      : taskAssets;
-    const { mountedAssets, capabilityManifest, effectiveMountedAssetIds } =
-      await assembleCapabilities(
-        this.assetsStore,
-        run.tenantId ?? DEFAULT_TENANT_ID,
-        project,
-        bot,
-        overrides,
-      );
-    const teamFields = {
-      nestedDepth: task.nestedDepth ?? 0,
-      parentDispatchId: task.spawnedByDispatchId,
-      capabilityManifest,
-    };
-    if (input.mountedAssetIds) {
-      task.mountedAssetIds = overrides;
-    }
-    if (input.priority) {
-      task.priority = input.priority;
-    }
-
-    let targetNodeId = requestedNodeId;
-
-    // Auto-select best eligible online node via idle-aware scheduler scoring when nodeId is omitted
-    if (!targetNodeId && this.nodeBridge && (bot || !input.allowSimulated)) {
-      const onlineNodes = this.nodeBridge.listOnlineNodes({
-        tenantId: run.tenantId,
-      });
-      const candidateRepo =
-        (input.repoRoot && input.repoRoot.trim()) ||
-        (run.repository !== "ai-future-city" ? run.repository : undefined);
-      const best = pickBestNode(
-        {
-          ...task,
-          preferredDialect: agentDialect,
-          priority: effectivePriority,
-          worktreeMode: input.worktreeMode ?? task.worktreeMode,
-        },
-        onlineNodes,
-        {
-          repoRoot: candidateRepo,
-          project,
-          grantFor,
-          bot,
-          excludeNodeIds: input.excludeNodeIds,
-        },
-      );
-      if (best) {
-        targetNodeId = best.nodeId;
-      } else if (!project && effectivePriority !== "idle") {
-        // Manual non-idle fallback when online nodes exist
-        const fallbackCandidates = onlineNodes.filter(
-          (n) =>
-            n.status !== "draining" &&
-            n.activeSlots < n.maxSlots &&
-            (n.capabilities.supportsWorktree || n.repoRoots.length > 0),
-        );
-        const matched =
-          fallbackCandidates.find((n) =>
-            n.capabilities.dialects.includes(agentDialect),
-          ) ?? fallbackCandidates[0];
-        if (matched) {
-          targetNodeId = matched.nodeId;
-        }
-      }
-    }
-
-    const now = Date.now();
-    const dispatchId = `disp-${randomUUID().slice(0, 8)}`;
-    if (project && !targetNodeId && (bot || !input.allowSimulated))
-      throw new ProjectError(403, "No authorized node");
-    const requestedMode = input.worktreeMode ?? task.worktreeMode;
-    const wantsPublish =
-      (task.spec as TaskSpec & { publishBranch?: boolean }).publishBranch ??
-      run.publishBranch;
-    const mode =
-      (project || wantsPublish) && requestedMode === "current"
-        ? "new-child"
-        : requestedMode;
-    const slug = slugify(task.title);
-    const defaultBranchName =
-      mode === "current"
-        ? run.baseBranch
-        : `wt/${run.runId.replace(/^run-/, "")}-${slug}-${dispatchId.slice(-4)}`;
-    const hostPlacement = input.hostPlacement ?? "local";
-
-    const queuedReworkContext = this.pendingReworkPrompts.get(task.taskId);
-    if (queuedReworkContext) {
-      this.pendingReworkPrompts.delete(task.taskId);
-    }
-    const extraPromptContext =
-      input.promptContext ??
-      queuedReworkContext ??
-      (task.reviewStatus === "changes_requested"
-        ? task.reviewFeedback
-        : undefined);
-    const effectiveReworkAttempt =
-      input.reworkAttempt ??
-      ((task.reworkCount ?? 0) > 0 ? task.reworkCount : undefined);
-    const effectiveDisableExp = Boolean(
-      input.disableExperienceInjection ??
-      task.disableExperienceInjection ??
-      run.disableExperienceInjection,
-    );
-    if (input.disableExperienceInjection !== undefined) {
-      task.disableExperienceInjection = input.disableExperienceInjection;
-    }
-
-    // Pre-dispatch Experience Recall & Context Assembly (BM25 + Subword Vector Hybrid Search)
-    let recalledHits: ExperienceSearchHit[] = [];
-    let mountedExperiences: MountedExperienceItem[] | undefined;
-    let injectedExperienceIds: string[] | undefined;
-    let experiencePromptBlock: string | undefined;
-
-    if (!effectiveDisableExp && this.experienceStore) {
-      const repoForSearch =
-        (input.repoRoot && input.repoRoot.trim()) || run.repository;
-      try {
-        recalledHits = await this.experienceStore.search({
-          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
-          query: `${task.title} ${task.spec.target}`,
-          repo: repoForSearch,
-          dialect: agentDialect,
-          topK: 3,
-          recordHit: true,
-        });
-        if (recalledHits.length > 0) {
-          mountedExperiences = recalledHits.map((h) =>
-            toMountedExperienceItem(h.entry, h.score),
-          );
-          injectedExperienceIds = recalledHits.map((h) => h.entry.id);
-          experiencePromptBlock =
-            formatHistoricalExperiencePromptBlock(recalledHits);
-          task.injectedExperienceIds = [
-            ...new Set([
-              ...(task.injectedExperienceIds ?? []),
-              ...injectedExperienceIds,
-            ]),
-          ];
-        }
-      } catch (err) {
-        console.warn(
-          "[gateway:orchestrator] Pre-dispatch experience search failed:",
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-    }
-
-    // Path A: Real execution over `/ws/node-bridge`
-    if (targetNodeId && this.nodeBridge) {
-      const nodeSummary = this.nodeBridge.getNode(targetNodeId);
-      if (!nodeSummary || !this.nodeBridge.isConnected(targetNodeId)) {
-        throw new Error(
-          `NODE_OFFLINE: Execution node "${targetNodeId}" is not connected.`,
-        );
-      }
-
-      const targetRoot = input.repoRoot?.trim() || run.repository;
+    try {
+      const project = await this.activeProject(run.tenantId, run.projectId);
+      const tenant = run.tenantId ?? DEFAULT_TENANT_ID;
+      const limit =
+        project?.dailyTokenBudget ?? this.budgetService.getBudget(tenant);
       if (
-        project &&
-        !pickBestNode(
+        limit !== undefined &&
+        this.budgetService.snapshot(tenant).tokensUsed >= limit
+      )
+        throw new TeamError(
+          429,
+          "DAILY_BUDGET_EXCEEDED",
+          "Daily token budget exceeded",
+        );
+
+      if (task.reviewStatus === "pending_review") {
+        throw new TeamError(409, "TASK_LEASE_CONFLICT", "Review pending");
+      }
+
+      for (const existingDisp of this.dispatches.values()) {
+        if (existingDisp.taskId !== task.taskId) continue;
+        if (
+          existingDisp.status === "working" ||
+          existingDisp.status === "waiting_reply" ||
+          this.completing.has(existingDisp.dispatchId) ||
+          this.pendingTerminalCommits.has(existingDisp.dispatchId)
+        ) {
+          throw new TeamError(
+            409,
+            "TASK_LEASE_CONFLICT",
+            `Task "${task.taskId}" already has an active lease (${existingDisp.dispatchId})`,
+          );
+        }
+        if (
+          existingDisp.status === "lost" ||
+          existingDisp.liveness === "unverifiable"
+        ) {
+          throw new TeamError(
+            409,
+            "TASK_LEASE_CONFLICT",
+            `Task "${task.taskId}" has an unconfirmed lost lease (${existingDisp.dispatchId})`,
+          );
+        }
+      }
+
+      if (
+        [...this.needsYou.values()].some(
+          (n) => n.taskId === task.taskId && n.status === "open",
+        )
+      ) {
+        throw new TeamError(
+          409,
+          "TASK_LEASE_CONFLICT",
+          `Task "${task.taskId}" has an open decision item awaiting resolution`,
+        );
+      }
+
+      const unmetDeps = task.dependsOn.filter(
+        (depId) =>
+          this.tasks.get(depId)?.status !== "settled" ||
+          this.hasPendingTerminalCommitForTask(depId),
+      );
+      if (unmetDeps.length > 0) {
+        throw new Error(
+          `DAG gate blocked: upstream dependencies not settled (${unmetDeps.join(", ")})`,
+        );
+      }
+
+      const bot = await this.resolveBot(
+        run.tenantId,
+        run.projectId,
+        input.assignedBotId !== undefined ||
+          input.assignedBotAddress !== undefined
+          ? input
+          : task,
+      );
+      const requestedNodeId =
+        typeof input.nodeId === "string" && input.nodeId.trim()
+          ? input.nodeId.trim()
+          : undefined;
+
+      const agentDialect =
+        bot?.dialect ?? input.agentDialect ?? task.preferredDialect;
+      const effectivePriority: DispatchPriority =
+        input.priority ?? task.priority ?? "normal";
+      const grantFor = (id: string) => this.nodeBridge?.getGrant(id);
+      const requestedMode = input.worktreeMode ?? task.worktreeMode;
+      const wantsPublish = Boolean(
+        (task.spec as TaskSpec & { publishBranch?: boolean }).publishBranch ??
+          run.publishBranch,
+      );
+
+      // Validate explicit nodeId uniformly before mutating task fields or assembling external state
+      if (requestedNodeId) {
+        if (!this.nodeBridge) {
+          throw new Error(
+            `NODE_OFFLINE: Execution node "${requestedNodeId}" is not connected to /ws/node-bridge.`,
+          );
+        }
+        const explicitNode = this.nodeBridge.getNode(requestedNodeId);
+        if (explicitNode && !isSameTenant(explicitNode.tenantId, tenant)) {
+          throw new TeamError(
+            403,
+            "NODE_FORBIDDEN",
+            `Execution node "${requestedNodeId}" is not authorized for tenant`,
+          );
+        }
+        if (explicitNode?.credentialRevoked) {
+          throw new TeamError(
+            403,
+            "NODE_CREDENTIAL_REVOKED",
+            `Execution node "${requestedNodeId}" credential is revoked`,
+          );
+        }
+        if (!explicitNode || !this.nodeBridge.isConnected(requestedNodeId)) {
+          throw new Error(
+            `NODE_OFFLINE: Execution node "${requestedNodeId}" is not connected to /ws/node-bridge.`,
+          );
+        }
+        const grant = grantFor(requestedNodeId);
+        if (grant && !isSameTenant(grant.tenantId, tenant)) {
+          throw new TeamError(
+            403,
+            "NODE_FORBIDDEN",
+            `Execution node "${requestedNodeId}" grant belongs to another tenant`,
+          );
+        }
+        const hasExplicitRepo =
+          Boolean(project) ||
+          Boolean(input.repoRoot && input.repoRoot.trim()) ||
+          run.repository !== "ai-future-city" ||
+          this.explicitRepoRuns.has(run.runId);
+        const targetRepoForValidation =
+          input.repoRoot?.trim() ||
+          (hasExplicitRepo ? run.repository : undefined);
+        if (project) {
+          if (
+            !explicitNode.capabilities.supportsWorktree ||
+            project.status !== "active" ||
+            !isSameTenant(explicitNode.tenantId, project.tenantId) ||
+            (grant && !isSameTenant(grant.tenantId, project.tenantId)) ||
+            (grant?.allowedProjectIds &&
+              !grant.allowedProjectIds.includes(project.projectId)) ||
+            (project.accessPolicy === "allowlist" &&
+              !project.allowedNodeIds.includes(explicitNode.nodeId)) ||
+            (project.accessPolicy === "team_only" &&
+              (!project.teamId || grant?.teamId !== project.teamId))
+          ) {
+            throw new TeamError(
+              403,
+              "NODE_NOT_AUTHORIZED",
+              "Node not authorized or unavailable",
+            );
+          }
+          if (
+            !repoRootMatchesNode(
+              targetRepoForValidation || project.slug,
+              explicitNode.repoRoots,
+            ) &&
+            !(
+              project.repoUrl &&
+              explicitNode.capabilities.supportsEphemeralMirror === true
+            )
+          ) {
+            throw new TeamError(
+              403,
+              "NODE_NOT_AUTHORIZED",
+              "Node repository whitelist does not match project",
+            );
+          }
+        } else {
+          const isLegacyDefaultOpenClaw =
+            explicitNode.hostType === "openclaw" &&
+            explicitNode.repoRoots.length === 0 &&
+            (!targetRepoForValidation ||
+              targetRepoForValidation === "ai-future-city");
+          if (
+            targetRepoForValidation &&
+            !isLegacyDefaultOpenClaw &&
+            !repoRootMatchesNode(
+              targetRepoForValidation,
+              explicitNode.repoRoots,
+            )
+          ) {
+            throw new TeamError(
+              403,
+              "NODE_REPO_NOT_ALLOWED",
+              `Execution node "${requestedNodeId}" does not allow repository "${targetRepoForValidation}"`,
+            );
+          }
+        }
+        if (explicitNode.status === "draining") {
+          throw new TeamError(
+            409,
+            "NODE_DRAINING",
+            `Execution node "${requestedNodeId}" is draining`,
+          );
+        }
+        const effectiveExplicitMode = resolveEffectiveWorktreeMode(
+          requestedMode,
+          {
+            isNegotiatedHarnessNode:
+              explicitNode.capabilities.harnessVersion === 1,
+            hasProject: Boolean(project),
+            wantsPublish,
+          },
+        );
+        if (
+          effectiveExplicitMode !== "current" &&
+          explicitNode.capabilities.supportsWorktree === false
+        ) {
+          throw new TeamError(
+            400,
+            "NODE_CAPABILITY_MISMATCH",
+            `Execution node "${requestedNodeId}" does not support isolated worktrees`,
+          );
+        }
+        if (!explicitNode.capabilities.dialects.includes(agentDialect)) {
+          throw new TeamError(
+            400,
+            "NODE_CAPABILITY_MISMATCH",
+            `Execution node "${requestedNodeId}" does not support dialect "${agentDialect}"`,
+          );
+        }
+        const explicitMaxSlots = Math.min(
+          MAX_NODE_SLOTS,
+          Math.max(1, explicitNode.maxSlots),
+        );
+        if (explicitNode.activeSlots >= explicitMaxSlots) {
+          throw new TeamError(
+            409,
+            "NODE_SLOT_FULL",
+            `Execution node "${requestedNodeId}" has no free execution slots (${explicitNode.activeSlots}/${explicitMaxSlots})`,
+          );
+        }
+      }
+
+      let parentRestriction: ParentCapabilityRestriction | undefined;
+      if (task.spawnedByDispatchId) {
+        const parentDispatch = this.dispatches.get(task.spawnedByDispatchId);
+        const parentManifest = parentDispatch?.capabilityManifest ?? {
+          items: [],
+          mcpIds: [],
+          skillIds: [],
+          resolvedAt: 0,
+        };
+        const explicitAssetIds =
+          input.mountedAssetIds !== undefined
+            ? input.mountedAssetIds
+            : this.explicitSubagentAssetTasks.has(task.taskId) ||
+                task.mountedAssetIds !== undefined
+              ? task.mountedAssetIds
+              : undefined;
+        const botSwitched = Boolean(
+          bot?.botId !== parentDispatch?.assignedBotId,
+        );
+        parentRestriction = {
+          parentManifest,
+          explicitAssetIds,
+          inheritParentManifestItems: !explicitAssetIds && !botSwitched,
+        };
+      }
+
+      const taskAssets = task.mountedAssetIds ?? run.mountedAssetIds;
+      const overrides = task.spawnedByDispatchId
+        ? (input.mountedAssetIds ?? task.mountedAssetIds)
+        : input.mountedAssetIds
+          ? {
+              mcpIds: [
+                ...new Set([
+                  ...(taskAssets?.mcpIds ?? []),
+                  ...(input.mountedAssetIds.mcpIds ?? []),
+                ]),
+              ],
+              skillIds: [
+                ...new Set([
+                  ...(taskAssets?.skillIds ?? []),
+                  ...(input.mountedAssetIds.skillIds ?? []),
+                ]),
+              ],
+            }
+          : taskAssets;
+      const { mountedAssets, capabilityManifest, effectiveMountedAssetIds } =
+        await assembleCapabilities(
+          this.assetsStore,
+          tenant,
+          project,
+          bot,
+          overrides,
+          parentRestriction,
+        );
+      const teamFields = {
+        nestedDepth: task.nestedDepth ?? 0,
+        parentDispatchId: task.spawnedByDispatchId,
+        capabilityManifest,
+      };
+      if (input.mountedAssetIds) {
+        task.mountedAssetIds = overrides;
+        if (task.spawnedByDispatchId) {
+          this.explicitSubagentAssetTasks.add(task.taskId);
+        }
+      }
+      if (input.priority) {
+        task.priority = input.priority;
+      }
+
+      let targetNodeId = requestedNodeId;
+
+      // Auto-select best eligible online node via idle-aware scheduler scoring when nodeId is omitted
+      if (!targetNodeId && this.nodeBridge && (bot || !input.allowSimulated)) {
+        const onlineNodes = this.nodeBridge.listOnlineNodes({
+          tenantId: tenant,
+        });
+        const hasExplicitRepo =
+          Boolean(project) ||
+          Boolean(input.repoRoot && input.repoRoot.trim()) ||
+          run.repository !== "ai-future-city" ||
+          this.explicitRepoRuns.has(run.runId);
+        const candidateRepo =
+          (input.repoRoot && input.repoRoot.trim()) ||
+          (hasExplicitRepo ? run.repository : undefined);
+        const best = pickBestNode(
           {
             ...task,
             preferredDialect: agentDialect,
             priority: effectivePriority,
-            worktreeMode: mode,
+            worktreeMode: requestedMode,
           },
-          [nodeSummary],
-          { project, grantFor, repoRoot: targetRoot },
-        )
-      )
-        throw new ProjectError(403, "Node not authorized or unavailable");
-      const mirror =
-        project && !repoRootMatchesNode(targetRoot, nodeSummary.repoRoots);
-      this.nodeBridge.acquireSlot(targetNodeId, dispatchId);
-
-      const effectiveRepoRoot = project
-        ? mirror || targetRoot.startsWith("/")
-          ? targetRoot
-          : nodeSummary.repoRoots.find((root) =>
-              repoRootMatchesNode(targetRoot, [root]),
-            )!
-        : (input.repoRoot && input.repoRoot.trim()) ||
-          (run.repository.startsWith("/") ? run.repository : undefined) ||
-          nodeSummary.repoRoots.find(
-            (r) => r === run.repository || r.endsWith(`/${run.repository}`),
-          ) ||
-          nodeSummary.repoRoots[0] ||
-          run.repository;
-
-      const previous =
-        task.reviewStatus === "changes_requested"
-          ? [...this.dispatches.values()]
-              .reverse()
-              .find(
-                (d) =>
-                  d.taskId === task.taskId &&
-                  d.status === "exited" &&
-                  d.worktreeLease.status === "active",
-              )
-          : undefined;
-      const baseRef =
-        previous?.nodeId === targetNodeId && previous
-          ? previous.worktreeLease.branchName
-          : run.baseBranch;
-      let provisioned: {
-        worktreePath: string;
-        branchName: string;
-        headSha: string;
-      };
-      try {
-        provisioned = await this.nodeBridge.request(
-          targetNodeId,
-          "worktree.provision",
+          onlineNodes,
           {
-            gitAuth: project ? mintScopedGitAuth(project) : undefined,
-            dispatchId,
-            ...(project ? { projectId: project.projectId } : {}),
-            ...(mirror
-              ? { repoUrl: project.repoUrl }
-              : { repoRoot: effectiveRepoRoot }),
-            baseRef,
-            branchName: defaultBranchName,
-            mode,
+            tenantId: tenant,
+            repoRoot: candidateRepo,
+            project,
+            grantFor,
+            bot,
+            excludeNodeIds: input.excludeNodeIds,
           },
         );
-      } catch (err) {
-        this.nodeBridge.releaseSlot(targetNodeId, dispatchId);
-        throw err;
+        if (best) {
+          targetNodeId = best.nodeId;
+        } else if (!project && effectivePriority !== "idle") {
+          // Manual non-idle fallback onto user_active_busy hosts ONLY when tenant, grant, dialect, worktree, repo & slots all match
+          const fallbackCandidates = onlineNodes.filter((n) => {
+            if (n.credentialRevoked || n.status === "draining") return false;
+            if (!isSameTenant(n.tenantId, tenant)) return false;
+            if (input.excludeNodeIds?.includes(n.nodeId)) return false;
+            const grant = grantFor(n.nodeId);
+            if (grant && !isSameTenant(grant.tenantId, tenant)) return false;
+            const maxSlots = Math.min(MAX_NODE_SLOTS, Math.max(1, n.maxSlots));
+            if (n.activeSlots >= maxSlots) return false;
+            const avail = resolveEffectiveAvailability(n);
+            if (avail !== "idle_ready" && avail !== "user_active_busy") {
+              return false;
+            }
+            const effMode = resolveEffectiveWorktreeMode(requestedMode, {
+              isNegotiatedHarnessNode: n.capabilities.harnessVersion === 1,
+              hasProject: false,
+              wantsPublish,
+            });
+            if (
+              effMode !== "current" &&
+              n.capabilities.supportsWorktree === false
+            ) {
+              return false;
+            }
+            if (!n.capabilities.dialects.includes(agentDialect)) {
+              return false;
+            }
+            const isLegacyDefaultOpenClaw =
+              n.hostType === "openclaw" &&
+              n.repoRoots.length === 0 &&
+              candidateRepo === "ai-future-city";
+            if (
+              candidateRepo &&
+              !isLegacyDefaultOpenClaw &&
+              !repoRootMatchesNode(candidateRepo, n.repoRoots)
+            ) {
+              return false;
+            }
+            return true;
+          });
+          if (fallbackCandidates.length > 0 && !bot?.paused) {
+            targetNodeId = fallbackCandidates[0]!.nodeId;
+          }
+        }
+
+        // Distinguish slot exhaustion from authorization absence when matching authorized nodes exist at full capacity
+        if (!targetNodeId && onlineNodes.length > 0) {
+          const matchingIfUnfull = onlineNodes.some((n) => {
+            if (n.activeSlots < Math.min(MAX_NODE_SLOTS, Math.max(1, n.maxSlots))) {
+              return false;
+            }
+            const probeNode = {
+              ...n,
+              activeSlots: 0,
+              availability:
+                n.availability === "slot_full" ? "idle_ready" : n.availability,
+            };
+            return Boolean(
+              pickBestNode(
+                {
+                  ...task,
+                  preferredDialect: agentDialect,
+                  priority:
+                    !project && effectivePriority === "normal"
+                      ? "urgent"
+                      : effectivePriority,
+                  worktreeMode: requestedMode,
+                },
+                [probeNode],
+                {
+                  tenantId: tenant,
+                  repoRoot: candidateRepo,
+                  project,
+                  grantFor,
+                  bot,
+                  excludeNodeIds: input.excludeNodeIds,
+                },
+              ),
+            );
+          });
+          if (matchingIfUnfull) {
+            throw new TeamError(
+              409,
+              "NODE_SLOT_FULL",
+              "All eligible execution nodes have reached maximum slot capacity",
+            );
+          }
+        }
       }
+
+      const now = Date.now();
+      const dispatchId = `disp-${randomUUID().slice(0, 8)}`;
+      if (project && !targetNodeId && (bot || !input.allowSimulated))
+        throw new ProjectError(403, "No authorized node");
+
+      const targetNodeSummary =
+        targetNodeId && this.nodeBridge
+          ? this.nodeBridge.getNode(targetNodeId)
+          : undefined;
+      const isNegotiatedHarnessNode =
+        targetNodeSummary?.capabilities.harnessVersion === 1;
+      const mode = resolveEffectiveWorktreeMode(requestedMode, {
+        isNegotiatedHarnessNode,
+        hasProject: Boolean(project),
+        wantsPublish,
+      });
+      const slug = slugify(task.title);
+      const defaultBranchName =
+        mode === "current"
+          ? run.baseBranch
+          : `wt/${run.runId.replace(/^run-/, "")}-${slug}-${dispatchId.slice(-4)}`;
+      const hostPlacement = input.hostPlacement ?? "local";
+
+      const queuedReworkContext = this.pendingReworkPrompts.get(task.taskId);
+      if (queuedReworkContext) {
+        this.pendingReworkPrompts.delete(task.taskId);
+      }
+      const extraPromptContext =
+        input.promptContext ??
+        queuedReworkContext ??
+        (task.reviewStatus === "changes_requested"
+          ? task.reviewFeedback
+          : undefined);
+      const effectiveReworkAttempt =
+        internalOpts?.internalReworkAttempt ??
+        ((task.reworkCount ?? 0) > 0 ? task.reworkCount : undefined);
+      const effectiveDisableExp = Boolean(
+        input.disableExperienceInjection ??
+          task.disableExperienceInjection ??
+          run.disableExperienceInjection,
+      );
+      if (input.disableExperienceInjection !== undefined) {
+        task.disableExperienceInjection = input.disableExperienceInjection;
+      }
+
+      // Pre-dispatch Experience Recall & Context Assembly (BM25 + Subword Vector Hybrid Search)
+      // Exclude same-run entries so raw upstream summaries/gateCommands never bypass [Upstream receipts].
+      let recalledHits: ExperienceSearchHit[] = [];
+      let mountedExperiences: MountedExperienceItem[] | undefined;
+      let injectedExperienceIds: string[] | undefined;
+      let experiencePromptBlock: string | undefined;
+
+      if (!effectiveDisableExp && this.experienceStore) {
+        const repoForSearch =
+          (input.repoRoot && input.repoRoot.trim()) || run.repository;
+        try {
+          const rawHits = await this.experienceStore.search({
+            tenantId: tenant,
+            query: `${task.title} ${task.spec.target}`,
+            repo: repoForSearch,
+            dialect: agentDialect,
+            topK: 10,
+            recordHit: false,
+          });
+          recalledHits = rawHits
+            .filter(
+              (h) =>
+                h.entry.sourceRunId !== run.runId &&
+                (!h.entry.sourceTaskId ||
+                  this.tasks.get(h.entry.sourceTaskId)?.runId !== run.runId) &&
+                (!h.entry.sourceDispatchId ||
+                  this.dispatches.get(h.entry.sourceDispatchId)?.runId !==
+                    run.runId),
+            )
+            .slice(0, 3);
+          for (const hit of recalledHits) {
+            try {
+              hit.entry = await this.experienceStore.recordHit(hit.entry.id);
+            } catch {
+              // ignore hit recording failure
+            }
+          }
+          if (recalledHits.length > 0) {
+            mountedExperiences = recalledHits.map((h) =>
+              toMountedExperienceItem(h.entry, h.score),
+            );
+            injectedExperienceIds = recalledHits.map((h) => h.entry.id);
+            experiencePromptBlock =
+              formatHistoricalExperiencePromptBlock(recalledHits);
+            task.injectedExperienceIds = [
+              ...new Set([
+                ...(task.injectedExperienceIds ?? []),
+                ...injectedExperienceIds,
+              ]),
+            ];
+          }
+        } catch (err) {
+          console.warn(
+            "[gateway:orchestrator] Pre-dispatch experience search failed:",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+
+      // Path A: Real execution over `/ws/node-bridge`
+      if (targetNodeId && this.nodeBridge) {
+        const nodeSummary = this.nodeBridge.getNode(targetNodeId);
+        if (!nodeSummary || !this.nodeBridge.isConnected(targetNodeId)) {
+          throw new Error(
+            `NODE_OFFLINE: Execution node "${targetNodeId}" is not connected.`,
+          );
+        }
+
+        const targetRoot = input.repoRoot?.trim() || run.repository;
+        const mirror = Boolean(
+          project && !repoRootMatchesNode(targetRoot, nodeSummary.repoRoots),
+        );
+
+        const effectiveRepoRoot = project
+          ? mirror || targetRoot.startsWith("/")
+            ? targetRoot
+            : nodeSummary.repoRoots.find((root) =>
+                repoRootMatchesNode(targetRoot, [root]),
+              )!
+          : (input.repoRoot && input.repoRoot.trim()) ||
+            (run.repository.startsWith("/") ? run.repository : undefined) ||
+            nodeSummary.repoRoots.find(
+              (r) => r === run.repository || r.endsWith(`/${run.repository}`),
+            ) ||
+            nodeSummary.repoRoots[0] ||
+            run.repository;
+
+        if (
+          hasPreProvisionCurrentWorktreeConflict({
+            dispatches: this.dispatches.values(),
+            nodeId: targetNodeId,
+            repoRoot: effectiveRepoRoot,
+            mode,
+          })
+        ) {
+          throw new TeamError(
+            409,
+            "TASK_LEASE_CONFLICT",
+            `Primary working tree "${effectiveRepoRoot}" on "${targetNodeId}" already has an active writer`,
+          );
+        }
+
+        if (!this.nodeBridge.tryAcquireSlot(targetNodeId, dispatchId)) {
+          throw new TeamError(
+            409,
+            "NODE_SLOT_FULL",
+            `Execution node "${targetNodeId}" has no available execution slots`,
+          );
+        }
+
+        const previous =
+          task.reviewStatus === "changes_requested"
+            ? [...this.dispatches.values()]
+                .reverse()
+                .find(
+                  (d) =>
+                    d.taskId === task.taskId &&
+                    d.status === "exited" &&
+                    d.worktreeLease.status === "active",
+                )
+            : undefined;
+        const baseRef =
+          previous?.nodeId === targetNodeId && previous
+            ? previous.worktreeLease.branchName
+            : run.baseBranch;
+        let provisioned: {
+          worktreePath: string;
+          branchName: string;
+          headSha: string;
+        };
+        try {
+          provisioned = await this.nodeBridge.request(
+            targetNodeId,
+            "worktree.provision",
+            {
+              gitAuth: project ? mintScopedGitAuth(project) : undefined,
+              dispatchId,
+              ...(project ? { projectId: project.projectId } : {}),
+              ...(mirror && project
+                ? { repoUrl: project.repoUrl }
+                : { repoRoot: effectiveRepoRoot }),
+              baseRef,
+              branchName: defaultBranchName,
+              mode,
+            },
+          );
+        } catch (err) {
+          this.nodeBridge.releaseSlot(targetNodeId, dispatchId);
+          throw err;
+        }
+
+        const provisionedBranch = provisioned.branchName || defaultBranchName;
+        const worktreeConflict = findProvisionedWorktreeConflict({
+          dispatches: this.dispatches.values(),
+          currentDispatchId: dispatchId,
+          nodeId: targetNodeId,
+          repoRoot: effectiveRepoRoot,
+          mode,
+          worktreePath: provisioned.worktreePath,
+          branchName: provisionedBranch,
+          isNegotiatedHarnessNode,
+        });
+        if (worktreeConflict) {
+          this.nodeBridge.releaseSlot(targetNodeId, dispatchId);
+          throw new TeamError(
+            409,
+            "TASK_LEASE_CONFLICT",
+            `Provisioned worktree or branch conflicts with active dispatch "${worktreeConflict.dispatchId}" on "${targetNodeId}"`,
+          );
+        }
+
+        const fenceToken = this.issueNextTaskFenceToken(task.taskId);
+        if (isNegotiatedHarnessNode) {
+          this.negotiatedDispatchIds.add(dispatchId);
+        }
+
+        const sandboxBackend = nodeSummary.capabilities.sandboxBackends.includes(
+          "seatbelt",
+        )
+          ? "seatbelt"
+          : (nodeSummary.capabilities.sandboxBackends[0] ?? "process-guarded");
+
+        const lease: WorktreeLease = {
+          leaseId: `lease-${dispatchId.slice(5)}`,
+          fenceToken,
+          mode,
+          branchName: provisionedBranch,
+          worktreePath: provisioned.worktreePath,
+          baseRef,
+          hostPlacement,
+          hostLabel: targetNodeId,
+          status: "active",
+          createdAt: now,
+        };
+
+        const dispatch: PersistedWorkerDispatch = {
+          ...teamFields,
+          dispatchId,
+          runId: run.runId,
+          taskId: task.taskId,
+          ...(bot
+            ? {
+                assignedBotId: bot.botId,
+                assignedBotAddress: formatBotAddress(bot.slug),
+                routedViaFailover:
+                  targetNodeId !== bot.primaryNodeId &&
+                  bot.backupNodeIds.includes(targetNodeId),
+              }
+            : {}),
+          assistantId: input.assistantId || targetNodeId,
+          nodeId: targetNodeId,
+          repoRoot: effectiveRepoRoot,
+          runtimeMode: "live",
+          agentDialect,
+          effort: input.effort ?? bot?.effort ?? "high",
+          priority: effectivePriority,
+          ...(effectiveMountedAssetIds
+            ? { mountedAssetIds: effectiveMountedAssetIds }
+            : {}),
+          ...(injectedExperienceIds ? { injectedExperienceIds } : {}),
+          ...(effectiveDisableExp ? { disableExperienceInjection: true } : {}),
+          ...(effectiveReworkAttempt !== undefined
+            ? { reworkAttempt: effectiveReworkAttempt }
+            : {}),
+          harness: {
+            hostType: normalizeNodeHostType(nodeSummary.hostType),
+            sandboxBackend,
+          },
+          worktreeLease: lease,
+          status: "working",
+          liveness: "verified_alive",
+          keepOpen: Boolean(input.keepOpen),
+          followUpCount: 0,
+          lastOutputSnippet: `Provisioned ${mode} worktree (${lease.branchName}) on ${targetNodeId} at ${lease.worktreePath}`,
+          startedAt: now,
+          updatedAt: now,
+        };
+
+        let slotHeld = true;
+        try {
+          if (bot)
+            Object.assign(task, assignment(dispatch), {
+              preferredDialect: bot.dialect,
+            });
+          if (task.reviewStatus === "approved")
+            task.reviewStatus = "not_required";
+          this.dispatches.set(dispatchId, dispatch);
+          task.status = "dispatched";
+          task.activeDispatchId = dispatchId;
+          task.updatedAt = now;
+          run.runtimeMode = "live";
+          run.updatedAt = now;
+
+          const upstreamReceiptsSection = buildUpstreamReceiptsPromptSection({
+            runId: run.runId,
+            task,
+            tasksById: this.tasks,
+            dispatches: this.dispatches.values(),
+            targetNodeId,
+            targetRepoRoot: effectiveRepoRoot,
+            isEphemeralMirror: mirror,
+          });
+
+          const promptLines = [
+            `[Run ${run.runId} | Task ${task.taskId} | Dispatch ${dispatchId}]`,
+            `Title: ${task.title}`,
+            `Target: ${task.spec.target}`,
+            `Deliverable: ${task.spec.deliverable}`,
+            `Constraints: ${task.spec.constraints.join("; ")}`,
+            `Editable paths: ${task.spec.editablePaths.join(", ")}`,
+            `Required Evidence: ${task.spec.requiredEvidence.join(", ")}`,
+          ];
+          if (upstreamReceiptsSection) {
+            promptLines.push("", upstreamReceiptsSection);
+          }
+          if (project?.contextDocMd.trim())
+            promptLines.push("", project.contextDocMd);
+          if (extraPromptContext) {
+            promptLines.push("", extraPromptContext);
+          }
+          if (experiencePromptBlock) {
+            promptLines.push("", experiencePromptBlock);
+          }
+          let mountedBotHome;
+          if (bot) {
+            const { botId, slug, name, role, soulMd } = bot;
+            const sameRunSourceSuffix = `${BOT_MEMORY_SOURCE_SEPARATOR}run:${run.runId}`;
+            const crossRunMemoryMd = bot.memoryMd
+              .split("\n")
+              .filter((ln) => !ln.trimEnd().endsWith(sameRunSourceSuffix))
+              .join("\n");
+            const { lines, omitted } = loadedBotMemoryLines(
+              redactBotMemorySecrets(crossRunMemoryMd),
+              200,
+            );
+            const memoryMd = lines.join("\n");
+            mountedBotHome = { botId, slug, name, role, soulMd, memoryMd };
+            promptLines.push(
+              "",
+              "SOUL.md",
+              soulMd,
+              "MEMORY.md",
+              memoryMd,
+              botMemoryOmittedNote(omitted),
+            );
+          }
+          const prompt = promptLines.join("\n");
+
+          const gateCommand =
+            input.gateCommand ||
+            task.spec.gateCommand ||
+            project?.defaultGateCommand ||
+            task.spec.requiredEvidence[0] ||
+            "pnpm typecheck && pnpm build";
+
+          this.recordMail({
+            runId: run.runId,
+            taskId: task.taskId,
+            dispatchId,
+            from: "coordinator",
+            to: `dispatch:${dispatchId}`,
+            type: "status",
+            subject:
+              effectiveReworkAttempt !== undefined
+                ? `Rework #${effectiveReworkAttempt}: ${task.title} -> ${targetNodeId}`
+                : `Dispatch ${task.title} -> ${targetNodeId}`,
+            body: `Node: ${targetNodeId}\nPriority: ${effectivePriority}\nWorktree: ${lease.worktreePath}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
+              extraPromptContext ? `\n\n${extraPromptContext}` : ""
+            }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
+            wakesRecipient: false,
+          });
+
+          this.recomputeDagAndRunStatus(run.runId);
+          await this.persistRun(run.runId);
+
+          const sandboxPolicy = createDefaultSandboxPolicy(
+            provisioned.worktreePath,
+            {
+              backend: sandboxBackend,
+              outboundPolicy: project?.outboundAllowedDomains
+                ? {
+                    enforceAllowlist: true,
+                    allowedDomains: project.outboundAllowedDomains,
+                  }
+                : undefined,
+              resourceLimits:
+                limit !== undefined ? { dailyTokenBudget: limit } : undefined,
+            },
+          );
+
+          const art = task.pendingWipArtifactId
+            ? await this.artifactStore?.getById(
+                tenant,
+                task.pendingWipArtifactId,
+              )
+            : null;
+          const execRes = await this.nodeBridge.request(
+            targetNodeId,
+            "dispatch.execute",
+            {
+              dispatchId,
+              runId: run.runId,
+              taskId: task.taskId,
+              ...(isNegotiatedHarnessNode ? { leaseToken: fenceToken } : {}),
+              worktreePath: provisioned.worktreePath,
+              dialect: agentDialect,
+              prompt,
+              capabilityManifest,
+              teamRuntimeContext: {
+                gatewayHttpUrl: this.gatewayHttpUrl,
+                runId: run.runId,
+                taskId: task.taskId,
+                dispatchId,
+                nestedDepth: teamFields.nestedDepth,
+              },
+              ...(mountedBotHome ? { mountedBotHome } : {}),
+              ...(input.command ? { command: input.command } : {}),
+              gateCommand,
+              effort: dispatch.effort,
+              priority: effectivePriority,
+              ...(mountedAssets ? { mountedAssets } : {}),
+              ...(mountedExperiences ? { mountedExperiences } : {}),
+              sandboxPolicy,
+              resumeWipPatch: art
+                ? {
+                    artifactId: art.artifactId,
+                    patch: art.content,
+                    baseCommitSha: art.baseCommitSha,
+                    uncommittedFiles: art.uncommittedFiles,
+                    fromNodeId: art.sourceNodeId,
+                  }
+                : undefined,
+            },
+          );
+          slotHeld = false;
+          dispatch.sessionId = execRes.sessionId;
+          if (dispatch.status === "working") {
+            dispatch.lastOutputSnippet = `Executing on ${targetNodeId} (session ${execRes.sessionId}) in ${provisioned.worktreePath}`;
+            dispatch.updatedAt = Date.now();
+          }
+          await this.persistRun(run.runId);
+        } catch (err) {
+          if (slotHeld) {
+            this.nodeBridge.releaseSlot(targetNodeId, dispatchId);
+          }
+          if (mode !== "current") {
+            await this.tryCleanupNodeWorktree(
+              dispatch,
+              "abandoned_cleaned",
+              false,
+            );
+          }
+          if (this.dispatches.has(dispatchId)) {
+            await this.escalateDispatch({
+              dispatchId,
+              stopReason: "exited",
+              detail: `dispatch.execute failed on ${targetNodeId}: ${err instanceof Error ? err.message : String(err)}`,
+            });
+          }
+          throw err;
+        }
+
+        await this.emitAudit({
+          tenantId: tenant,
+          category: "dispatch",
+          action: "dispatch.started",
+          severity: "info",
+          actorId: "orchestrator",
+          runId: run.runId,
+          taskId: task.taskId,
+          dispatchId,
+          nodeId: targetNodeId,
+          summary: `Dispatched task "${task.title}" (${agentDialect}) to node ${targetNodeId}`,
+          metadata: {
+            dialect: agentDialect,
+            priority: effectivePriority,
+            worktreeMode: mode,
+            reworkAttempt: effectiveReworkAttempt ?? 0,
+            fenceToken,
+          },
+        });
+
+        if (previous && !previous.keepOpen && previous.nodeId === targetNodeId) {
+          await this.tryCleanupNodeWorktree(
+            previous,
+            "abandoned_cleaned",
+            false,
+          );
+          await this.persistRun(run.runId);
+        }
+        if (mountedAssets) {
+          const mountedCount =
+            mountedAssets.mcpServers.length + mountedAssets.skills.length;
+          if (mountedCount > 0) {
+            await this.emitAudit({
+              tenantId: tenant,
+              category: "asset",
+              action: "asset.mounted",
+              severity: "info",
+              actorId: "orchestrator",
+              runId: run.runId,
+              taskId: task.taskId,
+              dispatchId,
+              nodeId: targetNodeId,
+              summary: `Mounted ${mountedAssets.mcpServers.length} MCP server(s) and ${mountedAssets.skills.length} Skill(s) into .aifc-runtime/`,
+              metadata: {
+                mountedCount,
+                mcpIds: mountedAssets.mcpServers.map((m) => m.id),
+                skillIds: mountedAssets.skills.map((s) => s.id),
+              },
+            });
+          }
+        }
+
+        if (injectedExperienceIds && injectedExperienceIds.length > 0) {
+          await this.emitAudit({
+            tenantId: tenant,
+            category: "experience",
+            action: "experience.injected",
+            severity: "info",
+            actorId: "orchestrator",
+            runId: run.runId,
+            taskId: task.taskId,
+            dispatchId,
+            nodeId: targetNodeId,
+            summary: `Pre-dispatch injected ${injectedExperienceIds.length} anti-pitfall experience(s) into .aifc-runtime/EXPERIENCE.md`,
+            metadata: {
+              injectedExperienceIds,
+              scores: recalledHits.map((h) => ({
+                id: h.entry.id,
+                score: h.score,
+              })),
+            },
+          });
+        }
+
+        this.broadcastUpdate(
+          "orchestration.updated",
+          {
+            runId: run.runId,
+            reason: "dispatch_started",
+            dispatch,
+            snapshot: this.getPersistedRunSnapshot(run.runId),
+          },
+          run.tenantId,
+        );
+        return dispatch;
+      }
+
+      // Path B: Legacy OpenClaw or explicit simulated fallback (never silently fakes a commitSha)
+      const canTryOpenClaw = Boolean(
+        !input.allowSimulated &&
+          this.openClaw?.isEnabled() &&
+          agentDialect === "openclaw",
+      );
+      let runtimeMode: OrchestrationRuntimeMode = canTryOpenClaw
+        ? "live"
+        : "simulated";
+      const worktreePath =
+        mode === "current"
+          ? `/workspace/${run.repository}`
+          : `/tmp/${run.repository}-wt/${dispatchId}`;
+      const fenceToken = this.issueNextTaskFenceToken(task.taskId);
 
       const lease: WorktreeLease = {
         leaseId: `lease-${dispatchId.slice(5)}`,
+        fenceToken,
         mode,
-        branchName: provisioned.branchName || defaultBranchName,
-        worktreePath: provisioned.worktreePath,
-        baseRef,
+        branchName: defaultBranchName,
+        worktreePath,
+        baseRef: run.baseBranch,
         hostPlacement,
-        hostLabel: targetNodeId,
+        hostLabel: canTryOpenClaw
+          ? "openclaw-live-bridge"
+          : "simulated-no-live-node",
         status: "active",
         createdAt: now,
       };
@@ -1661,21 +2779,10 @@ export class OrchestrationRuntimeEngine {
         dispatchId,
         runId: run.runId,
         taskId: task.taskId,
-        ...(bot
-          ? {
-              assignedBotId: bot.botId,
-              assignedBotAddress: formatBotAddress(bot.slug),
-              routedViaFailover:
-                targetNodeId !== bot.primaryNodeId &&
-                bot.backupNodeIds.includes(targetNodeId),
-            }
-          : {}),
-        assistantId: input.assistantId || targetNodeId,
-        nodeId: targetNodeId,
-        repoRoot: effectiveRepoRoot,
-        runtimeMode: "live",
+        assistantId: input.assistantId || "local-openclaw-001",
+        runtimeMode,
         agentDialect,
-        effort: input.effort ?? bot?.effort ?? "high",
+        effort: input.effort ?? "high",
         priority: effectivePriority,
         ...(effectiveMountedAssetIds
           ? { mountedAssetIds: effectiveMountedAssetIds }
@@ -1685,71 +2792,55 @@ export class OrchestrationRuntimeEngine {
         ...(effectiveReworkAttempt !== undefined
           ? { reworkAttempt: effectiveReworkAttempt }
           : {}),
+        ...(canTryOpenClaw ? { harness: { hostType: "openclaw" } } : {}),
         worktreeLease: lease,
         status: "working",
         liveness: "verified_alive",
         keepOpen: Boolean(input.keepOpen),
         followUpCount: 0,
-        lastOutputSnippet: `Provisioned ${mode} worktree (${lease.branchName}) on ${targetNodeId} at ${lease.worktreePath}`,
+        lastOutputSnippet: canTryOpenClaw
+          ? `Dispatched to OpenClaw (${lease.branchName})`
+          : `[SIMULATED] No online execution node connected; worktree lease (${lease.branchName}) recorded in simulated mode`,
         startedAt: now,
         updatedAt: now,
       };
 
-      if (bot)
-        Object.assign(task, assignment(dispatch), {
-          preferredDialect: bot.dialect,
+      if (canTryOpenClaw) {
+        const upstreamOpenClawSection = buildUpstreamReceiptsPromptSection({
+          runId: run.runId,
+          task,
+          tasksById: this.tasks,
+          dispatches: this.dispatches.values(),
         });
+        try {
+          await this.openClaw!.dispatchTask({
+            workspaceId: run.workspaceId,
+            assistantId: dispatch.assistantId,
+            taskId: task.taskId,
+            prompt: `[Task ${task.taskId} | Dispatch ${dispatchId}]\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}${
+              upstreamOpenClawSection ? `\n\n${upstreamOpenClawSection}` : ""
+            }${extraPromptContext ? `\n\n${extraPromptContext}` : ""}${
+              experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""
+            }`,
+          });
+        } catch (err) {
+          runtimeMode = "simulated";
+          dispatch.runtimeMode = "simulated";
+          dispatch.harness = undefined;
+          lease.hostLabel = "simulated-no-live-node";
+          dispatch.lastOutputSnippet = `[SIMULATED] OpenClaw bridge offline (${
+            err instanceof Error ? err.message : String(err)
+          }); recorded in simulated mode`;
+        }
+      }
+
       if (task.reviewStatus === "approved") task.reviewStatus = "not_required";
       this.dispatches.set(dispatchId, dispatch);
       task.status = "dispatched";
       task.activeDispatchId = dispatchId;
       task.updatedAt = now;
-      run.runtimeMode = "live";
+      run.runtimeMode = runtimeMode;
       run.updatedAt = now;
-
-      const promptLines = [
-        `[Run ${run.runId} | Task ${task.taskId} | Dispatch ${dispatchId}]`,
-        `Title: ${task.title}`,
-        `Target: ${task.spec.target}`,
-        `Deliverable: ${task.spec.deliverable}`,
-        `Constraints: ${task.spec.constraints.join("; ")}`,
-        `Editable paths: ${task.spec.editablePaths.join(", ")}`,
-        `Required Evidence: ${task.spec.requiredEvidence.join(", ")}`,
-      ];
-      if (project?.contextDocMd.trim())
-        promptLines.push("", project.contextDocMd);
-      if (extraPromptContext) {
-        promptLines.push("", extraPromptContext);
-      }
-      if (experiencePromptBlock) {
-        promptLines.push("", experiencePromptBlock);
-      }
-      let mountedBotHome;
-      if (bot) {
-        const { botId, slug, name, role, soulMd } = bot;
-        const { lines, omitted } = loadedBotMemoryLines(
-          redactBotMemorySecrets(bot.memoryMd),
-          200,
-        );
-        const memoryMd = lines.join("\n");
-        mountedBotHome = { botId, slug, name, role, soulMd, memoryMd };
-        promptLines.push(
-          "",
-          "SOUL.md",
-          soulMd,
-          "MEMORY.md",
-          memoryMd,
-          botMemoryOmittedNote(omitted),
-        );
-      }
-      const prompt = promptLines.join("\n");
-
-      const gateCommand =
-        input.gateCommand ||
-        task.spec.gateCommand ||
-        project?.defaultGateCommand ||
-        task.spec.requiredEvidence[0] ||
-        "pnpm typecheck && pnpm build";
 
       this.recordMail({
         runId: run.runId,
@@ -1760,9 +2851,9 @@ export class OrchestrationRuntimeEngine {
         type: "status",
         subject:
           effectiveReworkAttempt !== undefined
-            ? `Rework #${effectiveReworkAttempt}: ${task.title} -> ${targetNodeId}`
-            : `Dispatch ${task.title} -> ${targetNodeId}`,
-        body: `Node: ${targetNodeId}\nPriority: ${effectivePriority}\nWorktree: ${lease.worktreePath}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
+            ? `Rework #${effectiveReworkAttempt}: ${task.title}`
+            : `Dispatch ${task.title}`,
+        body: `Mode: ${runtimeMode}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
           extraPromptContext ? `\n\n${extraPromptContext}` : ""
         }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
         wakesRecipient: false,
@@ -1771,97 +2862,8 @@ export class OrchestrationRuntimeEngine {
       this.recomputeDagAndRunStatus(run.runId);
       await this.persistRun(run.runId);
 
-      const sandboxBackend = nodeSummary.capabilities.sandboxBackends.includes(
-        "seatbelt",
-      )
-        ? "seatbelt"
-        : (nodeSummary.capabilities.sandboxBackends[0] ?? "process-guarded");
-      const sandboxPolicy = createDefaultSandboxPolicy(
-        provisioned.worktreePath,
-        {
-          backend: sandboxBackend,
-          outboundPolicy: project?.outboundAllowedDomains
-            ? {
-                enforceAllowlist: true,
-                allowedDomains: project.outboundAllowedDomains,
-              }
-            : undefined,
-          resourceLimits:
-            limit !== undefined ? { dailyTokenBudget: limit } : undefined,
-        },
-      );
-
-      try {
-        const art = task.pendingWipArtifactId
-          ? await this.artifactStore?.getById(tenant, task.pendingWipArtifactId)
-          : null;
-        const execRes = await this.nodeBridge.request(
-          targetNodeId,
-          "dispatch.execute",
-          {
-            dispatchId,
-            runId: run.runId,
-            taskId: task.taskId,
-            worktreePath: provisioned.worktreePath,
-            dialect: agentDialect,
-            prompt,
-            capabilityManifest,
-            teamRuntimeContext: {
-              gatewayHttpUrl: this.gatewayHttpUrl,
-              runId: run.runId,
-              taskId: task.taskId,
-              dispatchId,
-              nestedDepth: teamFields.nestedDepth,
-            },
-            ...(mountedBotHome ? { mountedBotHome } : {}),
-            ...(input.command ? { command: input.command } : {}),
-            gateCommand,
-            effort: dispatch.effort,
-            priority: effectivePriority,
-            ...(mountedAssets ? { mountedAssets } : {}),
-            ...(mountedExperiences ? { mountedExperiences } : {}),
-            sandboxPolicy,
-            resumeWipPatch: art
-              ? {
-                  artifactId: art.artifactId,
-                  patch: art.content,
-                  baseCommitSha: art.baseCommitSha,
-                  uncommittedFiles: art.uncommittedFiles,
-                  fromNodeId: art.sourceNodeId,
-                }
-              : undefined,
-          },
-        );
-        dispatch.sessionId = execRes.sessionId;
-        if (dispatch.status === "working") {
-          dispatch.lastOutputSnippet = `Executing on ${targetNodeId} (session ${execRes.sessionId}) in ${provisioned.worktreePath}`;
-          dispatch.updatedAt = Date.now();
-        }
-        await this.persistRun(run.runId);
-      } catch (err) {
-        this.nodeBridge.releaseSlot(targetNodeId, dispatchId);
-        if (mode !== "current") {
-          await this.nodeBridge
-            .request(targetNodeId, "worktree.cleanup", {
-              repoRoot: effectiveRepoRoot,
-              worktreePath: provisioned.worktreePath,
-              branchName: lease.branchName,
-              force: true,
-            })
-            .catch(() => undefined);
-          lease.status = "abandoned_cleaned";
-          lease.cleanedAt = Date.now();
-        }
-        await this.escalateDispatch({
-          dispatchId,
-          stopReason: "exited",
-          detail: `dispatch.execute failed on ${targetNodeId}: ${err instanceof Error ? err.message : String(err)}`,
-        });
-        throw err;
-      }
-
       await this.emitAudit({
-        tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+        tenantId: tenant,
         category: "dispatch",
         action: "dispatch.started",
         severity: "info",
@@ -1869,26 +2871,23 @@ export class OrchestrationRuntimeEngine {
         runId: run.runId,
         taskId: task.taskId,
         dispatchId,
-        nodeId: targetNodeId,
-        summary: `Dispatched task "${task.title}" (${agentDialect}) to node ${targetNodeId}`,
+        summary: `Dispatched task "${task.title}" (${agentDialect}, mode=${runtimeMode})`,
         metadata: {
           dialect: agentDialect,
+          runtimeMode,
           priority: effectivePriority,
-          worktreeMode: mode,
           reworkAttempt: effectiveReworkAttempt ?? 0,
+          fenceToken,
         },
       });
 
-      if (previous && !previous.keepOpen && previous.nodeId === targetNodeId) {
-        await this.tryCleanupNodeWorktree(previous, "abandoned_cleaned", true);
-        await this.persistRun(run.runId);
-      }
-      if (mountedAssets) {
+      if (effectiveMountedAssetIds) {
         const mountedCount =
-          mountedAssets.mcpServers.length + mountedAssets.skills.length;
+          (effectiveMountedAssetIds.mcpIds?.length ?? 0) +
+          (effectiveMountedAssetIds.skillIds?.length ?? 0);
         if (mountedCount > 0) {
           await this.emitAudit({
-            tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+            tenantId: tenant,
             category: "asset",
             action: "asset.mounted",
             severity: "info",
@@ -1896,12 +2895,11 @@ export class OrchestrationRuntimeEngine {
             runId: run.runId,
             taskId: task.taskId,
             dispatchId,
-            nodeId: targetNodeId,
-            summary: `Mounted ${mountedAssets.mcpServers.length} MCP server(s) and ${mountedAssets.skills.length} Skill(s) into .aifc-runtime/`,
+            summary: `Recorded ${mountedCount} mounted enterprise asset reference(s) for dispatch ${dispatchId}`,
             metadata: {
               mountedCount,
-              mcpIds: mountedAssets.mcpServers.map((m) => m.id),
-              skillIds: mountedAssets.skills.map((s) => s.id),
+              mcpIds: effectiveMountedAssetIds.mcpIds ?? [],
+              skillIds: effectiveMountedAssetIds.skillIds ?? [],
             },
           });
         }
@@ -1909,7 +2907,7 @@ export class OrchestrationRuntimeEngine {
 
       if (injectedExperienceIds && injectedExperienceIds.length > 0) {
         await this.emitAudit({
-          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+          tenantId: tenant,
           category: "experience",
           action: "experience.injected",
           severity: "info",
@@ -1917,8 +2915,7 @@ export class OrchestrationRuntimeEngine {
           runId: run.runId,
           taskId: task.taskId,
           dispatchId,
-          nodeId: targetNodeId,
-          summary: `Pre-dispatch injected ${injectedExperienceIds.length} anti-pitfall experience(s) into .aifc-runtime/EXPERIENCE.md`,
+          summary: `Pre-dispatch injected ${injectedExperienceIds.length} anti-pitfall experience(s) into prompt context`,
           metadata: {
             injectedExperienceIds,
             scores: recalledHits.map((h) => ({
@@ -1928,7 +2925,6 @@ export class OrchestrationRuntimeEngine {
           },
         });
       }
-
       this.broadcastUpdate(
         "orchestration.updated",
         {
@@ -1940,187 +2936,9 @@ export class OrchestrationRuntimeEngine {
         run.tenantId,
       );
       return dispatch;
+    } finally {
+      this.inFlightTaskDispatches.delete(task.taskId);
     }
-
-    // Path B: Legacy OpenClaw or explicit simulated fallback (never silently fakes a commitSha)
-    const canTryOpenClaw = Boolean(
-      !input.allowSimulated &&
-      this.openClaw?.isEnabled() &&
-      agentDialect === "openclaw",
-    );
-    let runtimeMode: OrchestrationRuntimeMode = canTryOpenClaw
-      ? "live"
-      : "simulated";
-    const worktreePath =
-      mode === "current"
-        ? `/workspace/${run.repository}`
-        : `/tmp/${run.repository}-wt/${dispatchId}`;
-
-    const lease: WorktreeLease = {
-      leaseId: `lease-${dispatchId.slice(5)}`,
-      mode,
-      branchName: defaultBranchName,
-      worktreePath,
-      baseRef: run.baseBranch,
-      hostPlacement,
-      hostLabel: canTryOpenClaw
-        ? "openclaw-live-bridge"
-        : "simulated-no-live-node",
-      status: "active",
-      createdAt: now,
-    };
-
-    const dispatch: PersistedWorkerDispatch = {
-      ...teamFields,
-      dispatchId,
-      runId: run.runId,
-      taskId: task.taskId,
-      assistantId: input.assistantId || "local-openclaw-001",
-      runtimeMode,
-      agentDialect,
-      effort: input.effort ?? "high",
-      priority: effectivePriority,
-      ...(effectiveMountedAssetIds
-        ? { mountedAssetIds: effectiveMountedAssetIds }
-        : {}),
-      ...(injectedExperienceIds ? { injectedExperienceIds } : {}),
-      ...(effectiveDisableExp ? { disableExperienceInjection: true } : {}),
-      ...(effectiveReworkAttempt !== undefined
-        ? { reworkAttempt: effectiveReworkAttempt }
-        : {}),
-      worktreeLease: lease,
-      status: "working",
-      liveness: "verified_alive",
-      keepOpen: Boolean(input.keepOpen),
-      followUpCount: 0,
-      lastOutputSnippet: canTryOpenClaw
-        ? `Dispatched to OpenClaw (${lease.branchName})`
-        : `[SIMULATED] No online execution node connected; worktree lease (${lease.branchName}) recorded in simulated mode`,
-      startedAt: now,
-      updatedAt: now,
-    };
-
-    if (canTryOpenClaw) {
-      try {
-        await this.openClaw!.dispatchTask({
-          workspaceId: run.workspaceId,
-          assistantId: dispatch.assistantId,
-          taskId: task.taskId,
-          prompt: `[Task ${task.taskId} | Dispatch ${dispatchId}]\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}${
-            extraPromptContext ? `\n\n${extraPromptContext}` : ""
-          }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
-        });
-      } catch (err) {
-        runtimeMode = "simulated";
-        dispatch.runtimeMode = "simulated";
-        lease.hostLabel = "simulated-no-live-node";
-        dispatch.lastOutputSnippet = `[SIMULATED] OpenClaw bridge offline (${
-          err instanceof Error ? err.message : String(err)
-        }); recorded in simulated mode`;
-      }
-    }
-
-    if (task.reviewStatus === "approved") task.reviewStatus = "not_required";
-    this.dispatches.set(dispatchId, dispatch);
-    task.status = "dispatched";
-    task.activeDispatchId = dispatchId;
-    task.updatedAt = now;
-    run.runtimeMode = runtimeMode;
-    run.updatedAt = now;
-
-    this.recordMail({
-      runId: run.runId,
-      taskId: task.taskId,
-      dispatchId,
-      from: "coordinator",
-      to: `dispatch:${dispatchId}`,
-      type: "status",
-      subject:
-        effectiveReworkAttempt !== undefined
-          ? `Rework #${effectiveReworkAttempt}: ${task.title}`
-          : `Dispatch ${task.title}`,
-      body: `Mode: ${runtimeMode}\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}\nRequired Evidence: ${task.spec.requiredEvidence.join(", ")}${
-        extraPromptContext ? `\n\n${extraPromptContext}` : ""
-      }${experiencePromptBlock ? `\n\n${experiencePromptBlock}` : ""}`,
-      wakesRecipient: false,
-    });
-
-    this.recomputeDagAndRunStatus(run.runId);
-    await this.persistRun(run.runId);
-
-    await this.emitAudit({
-      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
-      category: "dispatch",
-      action: "dispatch.started",
-      severity: "info",
-      actorId: "orchestrator",
-      runId: run.runId,
-      taskId: task.taskId,
-      dispatchId,
-      summary: `Dispatched task "${task.title}" (${agentDialect}, mode=${runtimeMode})`,
-      metadata: {
-        dialect: agentDialect,
-        runtimeMode,
-        priority: effectivePriority,
-        reworkAttempt: effectiveReworkAttempt ?? 0,
-      },
-    });
-
-    if (effectiveMountedAssetIds) {
-      const mountedCount =
-        (effectiveMountedAssetIds.mcpIds?.length ?? 0) +
-        (effectiveMountedAssetIds.skillIds?.length ?? 0);
-      if (mountedCount > 0) {
-        await this.emitAudit({
-          tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
-          category: "asset",
-          action: "asset.mounted",
-          severity: "info",
-          actorId: "orchestrator",
-          runId: run.runId,
-          taskId: task.taskId,
-          dispatchId,
-          summary: `Recorded ${mountedCount} mounted enterprise asset reference(s) for dispatch ${dispatchId}`,
-          metadata: {
-            mountedCount,
-            mcpIds: effectiveMountedAssetIds.mcpIds ?? [],
-            skillIds: effectiveMountedAssetIds.skillIds ?? [],
-          },
-        });
-      }
-    }
-
-    if (injectedExperienceIds && injectedExperienceIds.length > 0) {
-      await this.emitAudit({
-        tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
-        category: "experience",
-        action: "experience.injected",
-        severity: "info",
-        actorId: "orchestrator",
-        runId: run.runId,
-        taskId: task.taskId,
-        dispatchId,
-        summary: `Pre-dispatch injected ${injectedExperienceIds.length} anti-pitfall experience(s) into prompt context`,
-        metadata: {
-          injectedExperienceIds,
-          scores: recalledHits.map((h) => ({
-            id: h.entry.id,
-            score: h.score,
-          })),
-        },
-      });
-    }
-    this.broadcastUpdate(
-      "orchestration.updated",
-      {
-        runId: run.runId,
-        reason: "dispatch_started",
-        dispatch,
-        snapshot: this.getPersistedRunSnapshot(run.runId),
-      },
-      run.tenantId,
-    );
-    return dispatch;
   }
 
   /**
@@ -2128,34 +2946,252 @@ export class OrchestrationRuntimeEngine {
    * `dispatch.failed`, `node.preempted`) emitted by a host connected over `/ws/node-bridge`.
    */
   async handleNodeEvent(nodeId: string, frame: NodeEventFrame): Promise<void> {
-    const owner = this.dispatches.get(frame.data.dispatchId);
-    if (owner?.nodeId && owner.nodeId !== nodeId) return;
-    if (
-      owner &&
-      this.tasks.get(owner.taskId)?.reviewStatus === "pending_review"
-    )
+    const preLookup = this.dispatches.get(frame.data.dispatchId);
+    const serialKey =
+      preLookup?.taskId ?? `orphan:${nodeId}:${frame.data.dispatchId}`;
+    return this.enqueueTaskSerial(serialKey, () =>
+      this.handleNodeEventSerial(nodeId, frame),
+    );
+  }
+
+  private async handleNodeEventSerial(
+    nodeId: string,
+    frame: NodeEventFrame,
+  ): Promise<void> {
+    const isTerminal =
+      frame.event === "dispatch.completed" ||
+      frame.event === "dispatch.failed" ||
+      frame.event === "node.preempted";
+    const hasEventIdField = isTerminal && frame.data.eventId !== undefined;
+    const rawEventId =
+      hasEventIdField && typeof frame.data.eventId === "string"
+        ? frame.data.eventId.trim()
+        : undefined;
+    if (hasEventIdField && !rawEventId) {
       return;
+    }
+
+    const senderNode = this.nodeBridge?.getNode(nodeId);
+    const senderConnected = this.nodeBridge
+      ? this.nodeBridge.isConnected(nodeId)
+      : false;
+    const senderNegotiated = this.nodeBridge
+      ? this.nodeBridge.isHarnessNegotiated(nodeId)
+      : false;
+
+    const owner = this.dispatches.get(frame.data.dispatchId);
+    if (!owner) {
+      if (isTerminal && rawEventId && senderConnected && senderNegotiated) {
+        const candidateRun = this.runs.get(frame.data.runId);
+        if (
+          !candidateRun ||
+          (senderNode &&
+            isSameTenant(
+              senderNode.tenantId,
+              candidateRun.tenantId ?? DEFAULT_TENANT_ID,
+            ))
+        ) {
+          this.nodeBridge?.sendEventAck(nodeId, {
+            eventId: rawEventId,
+            accepted: false,
+          });
+        }
+      }
+      return;
+    }
+
+    const task = this.tasks.get(owner.taskId);
+    const run = this.runs.get(owner.runId);
+    const runTenant = run?.tenantId ?? DEFAULT_TENANT_ID;
+
+    // Strict tenant & node connection authorization
+    if (owner.nodeId) {
+      if (this.nodeBridge) {
+        if (!senderConnected || !senderNode || senderNode.credentialRevoked) {
+          return;
+        }
+        if (run && !isSameTenant(senderNode.tenantId, runTenant)) {
+          return;
+        }
+      }
+      if (owner.nodeId !== nodeId) {
+        if (
+          isTerminal &&
+          rawEventId &&
+          senderConnected &&
+          senderNegotiated &&
+          (!run || (senderNode && isSameTenant(senderNode.tenantId, runTenant)))
+        ) {
+          this.nodeBridge?.sendEventAck(nodeId, {
+            eventId: rawEventId,
+            accepted: false,
+          });
+        }
+        return;
+      }
+    } else if (senderNode || senderConnected) {
+      if (
+        isTerminal &&
+        rawEventId &&
+        senderConnected &&
+        senderNegotiated &&
+        (!run || (senderNode && isSameTenant(senderNode.tenantId, runTenant)))
+      ) {
+        this.nodeBridge?.sendEventAck(nodeId, {
+          eventId: rawEventId,
+          accepted: false,
+        });
+      }
+      return;
+    }
+
+    // Negotiation state consistency
+    const requiresNegotiated =
+      this.negotiatedDispatchIds.has(owner.dispatchId) || senderNegotiated;
+    if (this.negotiatedDispatchIds.has(owner.dispatchId) && !senderNegotiated) {
+      return;
+    }
+
+    // Exact dispatchId / nodeId / runId / taskId / leaseToken identity verification BEFORE duplicate ACK
+    const expectedToken = owner.worktreeLease.fenceToken;
+    const tokenMatchesOwner = requiresNegotiated
+      ? typeof frame.data.leaseToken === "number" &&
+        expectedToken !== undefined &&
+        frame.data.leaseToken === expectedToken
+      : frame.data.leaseToken === undefined ||
+        (expectedToken !== undefined &&
+          frame.data.leaseToken === expectedToken);
+    const taskIdValid =
+      frame.data.taskId === undefined
+        ? frame.event === "dispatch.log" && !requiresNegotiated
+        : frame.data.taskId === owner.taskId;
+    const dataNodeIdValid =
+      !("nodeId" in frame.data) ||
+      frame.data.nodeId === undefined ||
+      frame.data.nodeId === nodeId;
+
+    if (
+      frame.data.runId !== owner.runId ||
+      !taskIdValid ||
+      !dataNodeIdValid ||
+      !tokenMatchesOwner
+    ) {
+      if (isTerminal && rawEventId && senderNegotiated) {
+        this.nodeBridge?.sendEventAck(nodeId, {
+          eventId: rawEventId,
+          accepted: false,
+        });
+      }
+      return;
+    }
+
+    const pendingCommit = this.pendingTerminalCommits.get(owner.dispatchId);
+    if (pendingCommit) {
+      if (!isTerminal) {
+        return;
+      }
+      const matchesPending =
+        pendingCommit.nodeId === nodeId &&
+        isSameTenant(pendingCommit.tenantId, runTenant) &&
+        (!senderNode ||
+          isSameTenant(senderNode.tenantId, pendingCommit.tenantId)) &&
+        pendingCommit.runId === frame.data.runId &&
+        pendingCommit.taskId === owner.taskId &&
+        pendingCommit.dispatchId === owner.dispatchId &&
+        pendingCommit.leaseToken === expectedToken &&
+        pendingCommit.event === frame.event &&
+        pendingCommit.eventId === rawEventId;
+      if (!matchesPending) {
+        if (rawEventId && senderNegotiated) {
+          this.nodeBridge?.sendEventAck(nodeId, {
+            eventId: rawEventId,
+            accepted: false,
+          });
+        }
+        return;
+      }
+      await this.commitPendingTerminal(
+        owner,
+        pendingCommit,
+        nodeId,
+        rawEventId,
+      );
+      return;
+    }
+
+    // Idempotent duplicate terminal eventId check AFTER verifying nodeId/runId/taskId/leaseToken identity
+    if (isTerminal && rawEventId) {
+      const pendingOnOtherDispatch = [
+        ...this.pendingTerminalCommits.values(),
+      ].find(
+        (p) =>
+          p.nodeId === nodeId &&
+          p.eventId === rawEventId &&
+          p.dispatchId !== owner.dispatchId,
+      );
+      const acceptedForDispatch = pendingOnOtherDispatch
+        ? pendingOnOtherDispatch.dispatchId
+        : !this.pendingTerminalCommits.has(owner.dispatchId) &&
+            owner.harness?.eventId === rawEventId
+          ? owner.dispatchId
+          : this.acceptedTerminalEvents.get(`${nodeId}:${rawEventId}`);
+      if (acceptedForDispatch !== undefined) {
+        if (acceptedForDispatch === owner.dispatchId) {
+          this.nodeBridge?.sendEventAck(nodeId, {
+            eventId: rawEventId,
+            accepted: true,
+            duplicate: true,
+          });
+        } else {
+          this.nodeBridge?.sendEventAck(nodeId, {
+            eventId: rawEventId,
+            accepted: false,
+          });
+        }
+        return;
+      }
+    }
+
+    const latestTaskToken = this.getHighestTaskFenceToken(owner.taskId);
+    const isLatestFence = requiresNegotiated
+      ? expectedToken === latestTaskToken
+      : frame.data.leaseToken === undefined ||
+        expectedToken === latestTaskToken;
+    const isCurrent =
+      Boolean(task && run) &&
+      task!.activeDispatchId === owner.dispatchId &&
+      task!.reviewStatus !== "pending_review" &&
+      task!.reviewStatus !== "approved" &&
+      (owner.status === "working" || owner.status === "waiting_reply") &&
+      !this.completing.has(owner.dispatchId) &&
+      !this.processingTaskTermination.has(owner.taskId);
+
+    if (!isLatestFence || !isCurrent) {
+      if (isTerminal && rawEventId && senderNegotiated) {
+        this.nodeBridge?.sendEventAck(nodeId, {
+          eventId: rawEventId,
+          accepted: false,
+        });
+      }
+      return;
+    }
+
     switch (frame.event) {
       case "dispatch.log": {
         const data = frame.data;
-        const dispatch = this.dispatches.get(data.dispatchId);
-        const run = this.runs.get(data.runId ?? dispatch?.runId ?? "");
+        if (!captureDispatchLog(owner, data)) {
+          return;
+        }
         const enriched = {
           ...data,
-          taskId: data.taskId ?? dispatch?.taskId,
-          nodeId: data.nodeId ?? dispatch?.nodeId ?? nodeId,
+          taskId: data.taskId ?? owner.taskId,
+          nodeId: data.nodeId ?? owner.nodeId ?? nodeId,
         };
-
-        if (dispatch) {
-          const snippet = extractLastSnippet(data.chunk);
-          if (snippet) {
-            dispatch.lastOutputSnippet = snippet;
-          }
-          dispatch.updatedAt = data.ts || Date.now();
-          if (this.store) {
-            await this.store.upsertDispatch(dispatch);
-          }
+        const snippet = extractLastSnippet(data.chunk);
+        if (snippet) {
+          owner.lastOutputSnippet = snippet;
         }
+        owner.updatedAt = data.ts || Date.now();
 
         realtimeEvents.broadcastTo(
           "dispatch.log",
@@ -2182,112 +3218,237 @@ export class OrchestrationRuntimeEngine {
 
       case "dispatch.completed": {
         const data = frame.data;
-        if (!owner) return;
-        const task = this.tasks.get(owner.taskId);
-        if (!task || task.activeDispatchId !== owner.dispatchId) return;
-        this.budgetService.record(
-          this.runs.get(owner.runId)?.tenantId ?? DEFAULT_TENANT_ID,
-          data.tokensUsed ?? 0,
-          Date.now() - owner.startedAt,
-        );
-        task.pendingWipArtifactId = undefined;
-        await this.completeDispatch({
-          dispatchId: data.dispatchId,
-          commitSha: data.commitSha,
-          changedFiles: data.changedFiles,
-          gateCommand: data.gateCommand,
-          gatePassed: Boolean(data.gatePassed && data.exitCode === 0),
-          exitCode: data.exitCode,
-          backgroundVerification: `sandbox=${data.sandboxBackend} exitCode=${data.exitCode}`,
-          summary: data.summary,
-          memoryRuleExtracted: data.memoryRuleExtracted,
-        });
+        if (
+          [...this.needsYou.values()].some(
+            (n) =>
+              n.dispatchId === owner.dispatchId &&
+              n.reason === "policy_gate" &&
+              n.status === "open",
+          )
+        ) {
+          throw new ProjectError(409, "Tool approval pending");
+        }
+
+        const prevHarness = owner.harness
+          ? structuredClone(owner.harness)
+          : undefined;
+        let acked = false;
+        const sendAcceptedAck = () => {
+          if (acked || !rawEventId) return;
+          acked = true;
+          this.recordAcceptedEventId(nodeId, rawEventId, owner.dispatchId);
+          this.nodeBridge?.sendEventAck(nodeId, {
+            eventId: rawEventId,
+            accepted: true,
+            duplicate: false,
+          });
+        };
+
+        this.processingTaskTermination.add(task!.taskId);
+        try {
+          owner.harness = {
+            ...owner.harness,
+            ...(rawEventId ? { eventId: rawEventId } : {}),
+            ...(typeof data.tokensUsed === "number" &&
+            Number.isFinite(data.tokensUsed) &&
+            data.tokensUsed >= 0
+              ? { tokensUsed: data.tokensUsed }
+              : {}),
+            ...(isSandboxBackend(data.sandboxBackend)
+              ? { sandboxBackend: data.sandboxBackend }
+              : {}),
+          };
+          finalizeDispatchLog(owner, data);
+          this.budgetService.record(
+            runTenant,
+            data.tokensUsed ?? 0,
+            Date.now() - owner.startedAt,
+          );
+          task!.pendingWipArtifactId = undefined;
+          await this.completeDispatch(
+            {
+              dispatchId: data.dispatchId,
+              commitSha: data.commitSha,
+              changedFiles: data.changedFiles,
+              gateCommand: data.gateCommand,
+              gatePassed: Boolean(data.gatePassed && data.exitCode === 0),
+              exitCode: data.exitCode,
+              backgroundVerification: `sandbox=${data.sandboxBackend} exitCode=${data.exitCode}`,
+              summary: data.summary,
+              memoryRuleExtracted: data.memoryRuleExtracted,
+            },
+            sendAcceptedAck,
+          );
+          sendAcceptedAck();
+        } catch (err) {
+          if (!acked) {
+            if (this.isPersistFailure(err)) {
+              this.pendingTerminalCommits.set(owner.dispatchId, {
+                nodeId,
+                tenantId: runTenant,
+                runId: owner.runId,
+                taskId: owner.taskId,
+                dispatchId: owner.dispatchId,
+                leaseToken: expectedToken,
+                event: "dispatch.completed",
+                eventId: rawEventId,
+              });
+            } else {
+              owner.harness = prevHarness;
+            }
+          }
+          throw err;
+        } finally {
+          this.processingTaskTermination.delete(task!.taskId);
+        }
         return;
       }
 
       case "dispatch.failed": {
         const data = frame.data;
-        const dispatch = this.dispatches.get(data.dispatchId);
-        if (!dispatch) return;
-        if (dispatch.nodeId) {
-          this.nodeBridge?.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
-        }
-
         if (data.reason === "preempted") {
-          await this.handleNodePreempted(nodeId, {
+          await this.handleNodePreempted(
             nodeId,
-            dispatchId: data.dispatchId,
-            runId: data.runId,
-            taskId: data.taskId,
-            reason: "user_activity_detected",
-            hidIdleSec: 0,
-            ts: Date.now(),
-          });
-          return;
-        }
-
-        const isPolicyOrNonRetryable =
-          data.reason === "sandbox_blocked" ||
-          data.reason === "network_blocked" ||
-          data.reason === "budget_exceeded" ||
-          data.reason === "memory_limit_exceeded" ||
-          data.reason === "worktree_error" ||
-          data.reason === "cancelled";
-
-        if (
-          !dispatch.keepOpen &&
-          dispatch.worktreeLease.mode !== "current" &&
-          dispatch.worktreeLease.status === "active"
-        ) {
-          await this.tryCleanupNodeWorktree(
-            dispatch,
-            "abandoned_cleaned",
-            true,
+            {
+              ...(rawEventId ? { eventId: rawEventId } : {}),
+              ...(data.leaseToken !== undefined
+                ? { leaseToken: data.leaseToken }
+                : {}),
+              ...(data.lastLogSeq !== undefined
+                ? { lastLogSeq: data.lastLogSeq }
+                : {}),
+              ...(data.truncatedLogChunks !== undefined
+                ? { truncatedLogChunks: data.truncatedLogChunks }
+                : {}),
+              nodeId,
+              dispatchId: data.dispatchId,
+              runId: data.runId,
+              taskId: data.taskId,
+              reason: "user_activity_detected",
+              hidIdleSec: 0,
+              ts: Date.now(),
+            },
+            data.sandboxBackend,
+            "dispatch.failed",
           );
-        }
-
-        const task = this.tasks.get(dispatch.taskId);
-        const run = this.runs.get(dispatch.runId);
-        const currentRework = task?.reworkCount ?? 0;
-        const maxRework =
-          task?.maxReworkAttempts ??
-          run?.maxReworkAttempts ??
-          DEFAULT_MAX_REWORK_ATTEMPTS;
-
-        if (
-          !isPolicyOrNonRetryable &&
-          task &&
-          run &&
-          currentRework < maxRework
-        ) {
-          await this.triggerAutoRework({
-            run,
-            task,
-            failedDispatch: dispatch,
-            gateCommand:
-              task.spec.gateCommand ||
-              task.spec.requiredEvidence[0] ||
-              "pnpm typecheck && pnpm build",
-            exitCode: data.exitCode ?? 1,
-            summary: `[${data.reason}] ${data.detail}`,
-          });
           return;
         }
 
-        const stopReason: "policy_blocked" | "exited" =
-          data.reason === "sandbox_blocked" ||
-          data.reason === "network_blocked"
-            ? "policy_blocked"
-            : "exited";
-        const detail = `[${data.reason}] ${data.detail}${
-          data.exitCode !== undefined ? ` (exitCode=${data.exitCode})` : ""
-        }${data.sandboxBackend ? ` [sandbox=${data.sandboxBackend}]` : ""}`;
+        const prevHarness = owner.harness
+          ? structuredClone(owner.harness)
+          : undefined;
+        let acked = false;
+        const sendAcceptedAck = () => {
+          if (acked || !rawEventId) return;
+          acked = true;
+          this.recordAcceptedEventId(nodeId, rawEventId, owner.dispatchId);
+          this.nodeBridge?.sendEventAck(nodeId, {
+            eventId: rawEventId,
+            accepted: true,
+            duplicate: false,
+          });
+        };
 
-        await this.escalateDispatch({
-          dispatchId: data.dispatchId,
-          stopReason,
-          detail,
-        });
+        this.processingTaskTermination.add(task!.taskId);
+        try {
+          const whitelistedReason = sanitizeDispatchFailureReason(data.reason);
+          owner.harness = {
+            ...owner.harness,
+            ...(rawEventId ? { eventId: rawEventId } : {}),
+            ...(whitelistedReason ? { failureReason: whitelistedReason } : {}),
+            ...(typeof data.exitCode === "number" &&
+            Number.isFinite(data.exitCode)
+              ? { exitCode: data.exitCode }
+              : {}),
+            ...(isSandboxBackend(data.sandboxBackend)
+              ? { sandboxBackend: data.sandboxBackend }
+              : {}),
+          };
+          finalizeDispatchLog(owner, data);
+
+          if (owner.nodeId) {
+            this.nodeBridge?.releaseSlot(owner.nodeId, owner.dispatchId);
+          }
+
+          const isPolicyOrNonRetryable =
+            data.reason === "sandbox_blocked" ||
+            data.reason === "network_blocked" ||
+            data.reason === "budget_exceeded" ||
+            data.reason === "memory_limit_exceeded" ||
+            data.reason === "worktree_error" ||
+            data.reason === "cancelled";
+
+          if (
+            !owner.keepOpen &&
+            owner.worktreeLease.mode !== "current" &&
+            owner.worktreeLease.status === "active"
+          ) {
+            await this.tryCleanupNodeWorktree(
+              owner,
+              "abandoned_cleaned",
+              false,
+            );
+          }
+
+          const currentRework = task!.reworkCount ?? 0;
+          const maxRework =
+            task!.maxReworkAttempts ??
+            run!.maxReworkAttempts ??
+            DEFAULT_MAX_REWORK_ATTEMPTS;
+
+          if (!isPolicyOrNonRetryable && currentRework < maxRework) {
+            await this.triggerAutoRework({
+              run: run!,
+              task: task!,
+              failedDispatch: owner,
+              gateCommand:
+                task!.spec.gateCommand ||
+                task!.spec.requiredEvidence[0] ||
+                "pnpm typecheck && pnpm build",
+              exitCode: data.exitCode ?? 1,
+              summary: `[${data.reason}] ${data.detail}`,
+              onPersistedAck: sendAcceptedAck,
+            });
+            sendAcceptedAck();
+            return;
+          }
+
+          const stopReason: "policy_blocked" | "exited" =
+            data.reason === "sandbox_blocked" ||
+            data.reason === "network_blocked"
+              ? "policy_blocked"
+              : "exited";
+          const detail = `[${data.reason}] ${data.detail}${
+            data.exitCode !== undefined ? ` (exitCode=${data.exitCode})` : ""
+          }${data.sandboxBackend ? ` [sandbox=${data.sandboxBackend}]` : ""}`;
+
+          await this.escalateDispatch({
+            dispatchId: data.dispatchId,
+            stopReason,
+            detail,
+          });
+          sendAcceptedAck();
+        } catch (err) {
+          if (!acked) {
+            if (this.isPersistFailure(err)) {
+              this.pendingTerminalCommits.set(owner.dispatchId, {
+                nodeId,
+                tenantId: runTenant,
+                runId: owner.runId,
+                taskId: owner.taskId,
+                dispatchId: owner.dispatchId,
+                leaseToken: expectedToken,
+                event: "dispatch.failed",
+                eventId: rawEventId,
+              });
+            } else {
+              owner.harness = prevHarness;
+            }
+          }
+          throw err;
+        } finally {
+          this.processingTaskTermination.delete(task!.taskId);
+        }
         return;
       }
 
@@ -2306,6 +3467,8 @@ export class OrchestrationRuntimeEngine {
   async handleNodePreempted(
     nodeId: string,
     data: NodePreemptedEventData,
+    sandboxBackendOverride?: unknown,
+    sourceEvent: "node.preempted" | "dispatch.failed" = "node.preempted",
   ): Promise<PersistedRunSnapshot | undefined> {
     const dispatch = this.dispatches.get(data.dispatchId);
     if (!dispatch) return undefined;
@@ -2313,123 +3476,219 @@ export class OrchestrationRuntimeEngine {
     const run = this.runs.get(dispatch.runId);
     if (!task || !run) return undefined;
 
-    if (
-      task.reviewStatus === "pending_review" ||
-      task.activeDispatchId !== dispatch.dispatchId
-    )
-      return this.getRunSnapshot(run.runId);
     const effectiveNodeId = dispatch.nodeId || nodeId;
     const tenant = run.tenantId ?? DEFAULT_TENANT_ID;
+    const rawEventId =
+      typeof data.eventId === "string" && data.eventId.trim()
+        ? data.eventId.trim()
+        : undefined;
+
+    const existingPending = this.pendingTerminalCommits.get(
+      dispatch.dispatchId,
+    );
     if (
-      typeof data.wipPatch === "string" &&
-      data.wipPatch.trim() &&
-      this.artifactStore
+      existingPending &&
+      existingPending.nodeId === nodeId &&
+      isSameTenant(existingPending.tenantId, tenant) &&
+      existingPending.runId === data.runId &&
+      (data.taskId === undefined || existingPending.taskId === data.taskId) &&
+      existingPending.leaseToken === dispatch.worktreeLease.fenceToken &&
+      existingPending.event === sourceEvent &&
+      existingPending.eventId === rawEventId
     ) {
-      const saved = await this.artifactStore.create(
-        tenant,
-        run.projectId || "default",
-        {
-          kind: "wip_patch",
+      await this.commitPendingTerminal(
+        dispatch,
+        existingPending,
+        nodeId,
+        rawEventId,
+      );
+      return this.getRunSnapshot(run.runId);
+    }
+
+    if (
+      task.reviewStatus === "pending_review" ||
+      task.activeDispatchId !== dispatch.dispatchId ||
+      dispatch.status === "preempted" ||
+      dispatch.status === "closed" ||
+      dispatch.status === "exited"
+    )
+      return this.getRunSnapshot(run.runId);
+
+    const prevHarness = dispatch.harness
+      ? structuredClone(dispatch.harness)
+      : undefined;
+    let persisted = false;
+
+    this.processingTaskTermination.add(task.taskId);
+    try {
+      const whitelistedPreempt = sanitizeNodePreemptReason(data.reason);
+      dispatch.harness = {
+        ...dispatch.harness,
+        ...(rawEventId ? { eventId: rawEventId } : {}),
+        failureReason: "preempted",
+        ...(whitelistedPreempt ? { preemptReason: whitelistedPreempt } : {}),
+        ...(isSandboxBackend(sandboxBackendOverride)
+          ? { sandboxBackend: sandboxBackendOverride }
+          : {}),
+      };
+      finalizeDispatchLog(dispatch, data);
+
+      if (
+        typeof data.wipPatch === "string" &&
+        data.wipPatch.trim() &&
+        this.artifactStore
+      ) {
+        const saved = await this.artifactStore.create(
+          tenant,
+          run.projectId || "default",
+          {
+            kind: "wip_patch",
+            runId: run.runId,
+            taskId: task.taskId,
+            sourceDispatchId: dispatch.dispatchId,
+            sourceNodeId: effectiveNodeId,
+            name: `wip-${task.taskId}-${Date.now()}.patch`,
+            contentType: "text/x-patch",
+            content: data.wipPatch,
+            baseCommitSha: data.baseCommitSha,
+            branchName: dispatch.worktreeLease.branchName,
+            uncommittedFiles: data.uncommittedFiles,
+          },
+        );
+        task.pendingWipArtifactId = saved.artifactId;
+        task.lastWipNodeId = effectiveNodeId;
+      }
+      this.budgetService.record(tenant, 0, 0, true);
+      const now = data.ts || Date.now();
+
+      if (this.nodeBridge) {
+        this.nodeBridge.applyPreemption(effectiveNodeId, {
+          ...data,
+          nodeId: effectiveNodeId,
+        });
+        this.nodeBridge.releaseSlot(effectiveNodeId, dispatch.dispatchId);
+      }
+
+      dispatch.status = "preempted" as WorkerDispatchStatus;
+      dispatch.liveness = "confirmed_exited";
+      dispatch.holdMailId = undefined;
+      dispatch.holdExpiresAt = undefined;
+      if (dispatch.worktreeLease.mode !== "current") {
+        dispatch.worktreeLease.status = "abandoned_cleaned";
+        dispatch.worktreeLease.cleanedAt = now;
+      }
+      dispatch.lastOutputSnippet = `Preempted on ${effectiveNodeId} (${data.reason}, hidIdleSec=${data.hidIdleSec}s); re-queued to ready`;
+      dispatch.updatedAt = now;
+
+      const nextRequeue = (task.requeueCount ?? 0) + 1;
+      task.status = "ready";
+      task.activeDispatchId = undefined;
+      task.requeueCount = nextRequeue;
+      task.autoSchedule = true;
+      task.updatedAt = now;
+
+      this.recordMail({
+        runId: run.runId,
+        taskId: task.taskId,
+        dispatchId: dispatch.dispatchId,
+        from: `node:${effectiveNodeId}`,
+        to: "coordinator",
+        type: "status",
+        subject: `Preempted on ${effectiveNodeId} (${data.reason}): ${task.title}`,
+        body: `Node ${effectiveNodeId} yielded background execution (reason=${data.reason}, hidIdleSec=${data.hidIdleSec}s). Dispatch ${dispatch.dispatchId} marked preempted; task ${task.taskId} reset to ready (requeueCount=${nextRequeue}).`,
+        wakesRecipient: false,
+        createdAt: now,
+      });
+
+      this.recomputeDagAndRunStatus(run.runId);
+      const emitPreemptedPostCommit = async () => {
+        await this.emitAudit({
+          tenantId: tenant,
+          category: "node",
+          action: "node.preempted",
+          severity: "warn",
+          actorId: effectiveNodeId,
           runId: run.runId,
           taskId: task.taskId,
-          sourceDispatchId: dispatch.dispatchId,
-          sourceNodeId: effectiveNodeId,
-          name: `wip-${task.taskId}-${Date.now()}.patch`,
-          contentType: "text/x-patch",
-          content: data.wipPatch,
-          baseCommitSha: data.baseCommitSha,
-          branchName: dispatch.worktreeLease.branchName,
-          uncommittedFiles: data.uncommittedFiles,
-        },
-      );
-      task.pendingWipArtifactId = saved.artifactId;
-      task.lastWipNodeId = effectiveNodeId;
+          dispatchId: dispatch.dispatchId,
+          nodeId: effectiveNodeId,
+          summary: `Node ${effectiveNodeId} yielded background task "${task.title}" (${data.reason}, hidIdleSec=${data.hidIdleSec}s); re-queued (#${nextRequeue})`,
+          metadata: {
+            reason: data.reason,
+            hidIdleSec: data.hidIdleSec,
+            requeueCount: nextRequeue,
+          },
+          createdAt: now,
+        });
+
+        realtimeEvents.broadcastTo(
+          "orchestration.preempted" as RealtimeEventType,
+          {
+            runId: run.runId,
+            taskId: task.taskId,
+            dispatchId: dispatch.dispatchId,
+            nodeId: effectiveNodeId,
+            hidIdleSec: data.hidIdleSec,
+            requeueCount: nextRequeue,
+            reason: data.reason,
+          },
+          run.tenantId,
+        );
+
+        this.broadcastUpdate(
+          "orchestration.updated",
+          {
+            runId: run.runId,
+            reason: "task_preempted",
+            nodeId: effectiveNodeId,
+            taskId: task.taskId,
+            dispatchId: dispatch.dispatchId,
+            requeueCount: nextRequeue,
+            snapshot: this.getPersistedRunSnapshot(run.runId),
+          },
+          run.tenantId,
+        );
+      };
+
+      try {
+        await this.persistRun(run.runId);
+      } catch (err) {
+        if (this.isPersistFailure(err)) {
+          this.pendingTerminalCommits.set(dispatch.dispatchId, {
+            nodeId,
+            tenantId: tenant,
+            runId: run.runId,
+            taskId: task.taskId,
+            dispatchId: dispatch.dispatchId,
+            leaseToken: dispatch.worktreeLease.fenceToken,
+            event: sourceEvent,
+            eventId: rawEventId,
+            excludeNodeIds: [effectiveNodeId],
+            onCommitted: emitPreemptedPostCommit,
+          });
+        }
+        throw err;
+      }
+      persisted = true;
+
+      if (rawEventId) {
+        this.recordAcceptedEventId(nodeId, rawEventId, dispatch.dispatchId);
+        this.nodeBridge?.sendEventAck(nodeId, {
+          eventId: rawEventId,
+          accepted: true,
+          duplicate: false,
+        });
+      }
+
+      await emitPreemptedPostCommit();
+    } catch (err) {
+      if (!persisted && !this.pendingTerminalCommits.has(dispatch.dispatchId)) {
+        dispatch.harness = prevHarness;
+      }
+      throw err;
+    } finally {
+      this.processingTaskTermination.delete(task.taskId);
     }
-    this.budgetService.record(tenant, 0, 0, true);
-    const now = data.ts || Date.now();
-
-    this.nodeBridge?.releaseSlot(effectiveNodeId, dispatch.dispatchId);
-
-    dispatch.status = "preempted" as WorkerDispatchStatus;
-    dispatch.liveness = "confirmed_exited";
-    dispatch.holdMailId = undefined;
-    dispatch.holdExpiresAt = undefined;
-    if (dispatch.worktreeLease.mode !== "current") {
-      dispatch.worktreeLease.status = "abandoned_cleaned";
-      dispatch.worktreeLease.cleanedAt = now;
-    }
-    dispatch.lastOutputSnippet = `Preempted on ${effectiveNodeId} (${data.reason}, hidIdleSec=${data.hidIdleSec}s); re-queued to ready`;
-    dispatch.updatedAt = now;
-
-    const nextRequeue = (task.requeueCount ?? 0) + 1;
-    task.status = "ready";
-    task.activeDispatchId = undefined;
-    task.requeueCount = nextRequeue;
-    task.autoSchedule = true;
-    task.updatedAt = now;
-
-    this.recordMail({
-      runId: run.runId,
-      taskId: task.taskId,
-      dispatchId: dispatch.dispatchId,
-      from: `node:${effectiveNodeId}`,
-      to: "coordinator",
-      type: "status",
-      subject: `Preempted on ${effectiveNodeId} (${data.reason}): ${task.title}`,
-      body: `Node ${effectiveNodeId} yielded background execution (reason=${data.reason}, hidIdleSec=${data.hidIdleSec}s). Dispatch ${dispatch.dispatchId} marked preempted; task ${task.taskId} reset to ready (requeueCount=${nextRequeue}).`,
-      wakesRecipient: false,
-      createdAt: now,
-    });
-
-    this.recomputeDagAndRunStatus(run.runId);
-    await this.persistRun(run.runId);
-
-    await this.emitAudit({
-      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
-      category: "node",
-      action: "node.preempted",
-      severity: "warn",
-      actorId: effectiveNodeId,
-      runId: run.runId,
-      taskId: task.taskId,
-      dispatchId: dispatch.dispatchId,
-      nodeId: effectiveNodeId,
-      summary: `Node ${effectiveNodeId} yielded background task "${task.title}" (${data.reason}, hidIdleSec=${data.hidIdleSec}s); re-queued (#${nextRequeue})`,
-      metadata: {
-        reason: data.reason,
-        hidIdleSec: data.hidIdleSec,
-        requeueCount: nextRequeue,
-      },
-      createdAt: now,
-    });
-
-    realtimeEvents.broadcastTo(
-      "orchestration.preempted" as RealtimeEventType,
-      {
-        runId: run.runId,
-        taskId: task.taskId,
-        dispatchId: dispatch.dispatchId,
-        nodeId: effectiveNodeId,
-        hidIdleSec: data.hidIdleSec,
-        requeueCount: nextRequeue,
-        reason: data.reason,
-      },
-      run.tenantId,
-    );
-
-    this.broadcastUpdate(
-      "orchestration.updated",
-      {
-        runId: run.runId,
-        reason: "task_preempted",
-        nodeId: effectiveNodeId,
-        taskId: task.taskId,
-        dispatchId: dispatch.dispatchId,
-        requeueCount: nextRequeue,
-        snapshot: this.getPersistedRunSnapshot(run.runId),
-      },
-      run.tenantId,
-    );
 
     await this.scheduler.tick({
       runId: run.runId,
@@ -2438,6 +3697,508 @@ export class OrchestrationRuntimeEngine {
     });
 
     return this.getPersistedRunSnapshot(run.runId);
+  }
+
+  /**
+   * Reconciles live dispatches reported by a reconnecting node (`activeDispatches`, including `finishing`)
+   * strictly against gateway authoritative leases. Restores verified slot allocations, cancels stale
+   * orphan worker processes on the node, and conservatively marks missing dispatches `lost` (`unverifiable`)
+   * without automatic redispatch.
+   */
+  async handleNodeReconnectReconcile(
+    ctx: NodeReconnectReconcileContext,
+  ): Promise<void> {
+    if (ctx.isCurrentConnection && !ctx.isCurrentConnection()) {
+      return;
+    }
+    const { nodeId, tenantId, harnessVersion, activeDispatches } = ctx;
+    const expectedOnNode = [...this.dispatches.values()].filter((d) => {
+      if (d.nodeId !== nodeId || d.liveness === "confirmed_exited") {
+        return false;
+      }
+      if (d.status !== "working" && d.status !== "waiting_reply") {
+        return false;
+      }
+      const run = this.runs.get(d.runId);
+      return Boolean(run && isSameTenant(run.tenantId ?? DEFAULT_TENANT_ID, tenantId));
+    });
+
+    // Unnegotiated or v1 reconnect without activeDispatches cannot verify in-flight processes
+    if (harnessVersion !== 1 || activeDispatches === undefined) {
+      for (const dispatch of expectedOnNode) {
+        if (ctx.isCurrentConnection && !ctx.isCurrentConnection()) {
+          return;
+        }
+        await this.escalateDispatch({
+          dispatchId: dispatch.dispatchId,
+          stopReason: "lost",
+          detail: `Execution node "${nodeId}" reconnected without Harness v1 activeDispatches reconciliation; remote process liveness is unverifiable.`,
+        });
+      }
+      return;
+    }
+
+    const reconciledIds = new Set<string>();
+    const staleToCancel: string[] = [];
+
+    for (const reported of activeDispatches) {
+      const dispatch = this.dispatches.get(reported.dispatchId);
+      const task = dispatch ? this.tasks.get(dispatch.taskId) : undefined;
+      const run = dispatch ? this.runs.get(dispatch.runId) : undefined;
+      const expectedToken = dispatch?.worktreeLease.fenceToken;
+      const latestToken = dispatch
+        ? this.getHighestTaskFenceToken(dispatch.taskId)
+        : 0;
+
+      const leaseMatches =
+        Boolean(dispatch && task && run) &&
+        isSameTenant(run!.tenantId ?? DEFAULT_TENANT_ID, tenantId) &&
+        dispatch!.nodeId === nodeId &&
+        dispatch!.runId === reported.runId &&
+        dispatch!.taskId === reported.taskId &&
+        expectedToken !== undefined &&
+        reported.leaseToken === expectedToken &&
+        expectedToken === latestToken &&
+        task!.activeDispatchId === dispatch!.dispatchId &&
+        task!.reviewStatus !== "pending_review" &&
+        task!.reviewStatus !== "approved" &&
+        (dispatch!.status === "working" || dispatch!.status === "waiting_reply");
+
+      const pendingCommit = dispatch
+        ? this.pendingTerminalCommits.get(dispatch.dispatchId)
+        : undefined;
+      const awaitingPendingAck =
+        Boolean(pendingCommit && run) &&
+        reported.state === "finishing" &&
+        isSameTenant(run!.tenantId ?? DEFAULT_TENANT_ID, tenantId) &&
+        pendingCommit!.nodeId === nodeId &&
+        pendingCommit!.runId === reported.runId &&
+        pendingCommit!.taskId === reported.taskId &&
+        expectedToken !== undefined &&
+        reported.leaseToken === expectedToken;
+
+      if (leaseMatches) {
+        dispatch!.liveness = "verified_alive";
+        dispatch!.updatedAt = Date.now();
+        this.negotiatedDispatchIds.add(dispatch!.dispatchId);
+        reconciledIds.add(dispatch!.dispatchId);
+      } else if (!awaitingPendingAck) {
+        staleToCancel.push(reported.dispatchId);
+      }
+    }
+
+    if (reconciledIds.size > 0) {
+      this.nodeBridge?.restoreAllocatedDispatches(nodeId, [...reconciledIds]);
+    }
+
+    for (const staleId of staleToCancel) {
+      if (ctx.cancelStaleDispatch) {
+        ctx.cancelStaleDispatch(staleId, "stale_lease_reconciliation");
+      } else {
+        void this.nodeBridge
+          ?.request(nodeId, "dispatch.cancel", {
+            dispatchId: staleId,
+            reason: "stale_lease_reconciliation",
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    for (const dispatch of expectedOnNode) {
+      if (!reconciledIds.has(dispatch.dispatchId)) {
+        if (ctx.isCurrentConnection && !ctx.isCurrentConnection()) {
+          return;
+        }
+        await this.escalateDispatch({
+          dispatchId: dispatch.dispatchId,
+          stopReason: "lost",
+          detail: `Execution node "${nodeId}" reconnected without active dispatch "${dispatch.dispatchId}" in activeDispatches; keeping conservative lost state.`,
+        });
+      }
+    }
+  }
+
+  /**
+   * Accurately cancels a single dispatch without disturbing sibling tasks or other slots on a multi-slot node.
+   */
+  async cancelDispatch(input: {
+    dispatchId: string;
+    reason?: string;
+    tenantId?: string;
+  }): Promise<{
+    ok: true;
+    cancelled: boolean;
+    dispatch: PersistedWorkerDispatch;
+    snapshot: PersistedRunSnapshot;
+  }> {
+    const dispatch = this.dispatches.get(input.dispatchId);
+    if (!dispatch) {
+      throw new TeamError(
+        404,
+        "DISPATCH_NOT_FOUND",
+        `Dispatch not found: ${input.dispatchId}`,
+      );
+    }
+    const run = this.runs.get(dispatch.runId);
+    const task = this.tasks.get(dispatch.taskId);
+    if (!run || !task) {
+      throw new TeamError(
+        404,
+        "DISPATCH_NOT_FOUND",
+        `Dispatch not found: ${input.dispatchId}`,
+      );
+    }
+    if (
+      input.tenantId &&
+      !isSameTenant(run.tenantId ?? DEFAULT_TENANT_ID, input.tenantId)
+    ) {
+      throw new TeamError(404, "DISPATCH_NOT_FOUND", "Dispatch unavailable");
+    }
+
+    return this.enqueueTaskSerial(task.taskId, async () => {
+      if (task.reviewStatus === "pending_review") {
+        throw new TeamError(
+          409,
+          "TASK_LEASE_CONFLICT",
+          "Cannot cancel dispatch while QA review is pending",
+        );
+      }
+      if (
+        dispatch.status === "closed" ||
+        dispatch.status === "exited" ||
+        dispatch.status === "preempted"
+      ) {
+        return {
+          ok: true as const,
+          cancelled: false,
+          dispatch,
+          snapshot: this.getPersistedRunSnapshot(run.runId)!,
+        };
+      }
+
+      const reason = input.reason?.trim() || "manual_cancel";
+
+      if (dispatch.nodeId) {
+        const node = this.nodeBridge?.getNode(dispatch.nodeId);
+        const connected = Boolean(
+          this.nodeBridge?.isConnected(dispatch.nodeId) &&
+            node &&
+            isSameTenant(node.tenantId, run.tenantId ?? DEFAULT_TENANT_ID),
+        );
+        if (!connected) {
+          if (dispatch.status !== "lost") {
+            await this.escalateDispatch({
+              dispatchId: dispatch.dispatchId,
+              stopReason: "lost",
+              detail: `Cancel requested for "${dispatch.dispatchId}", but node "${dispatch.nodeId}" is offline; liveness remains unverifiable.`,
+            });
+          }
+          return {
+            ok: true as const,
+            cancelled: false,
+            dispatch,
+            snapshot: this.getPersistedRunSnapshot(run.runId)!,
+          };
+        }
+
+        let confirmedStopped = false;
+        try {
+          const cancelRes = await this.nodeBridge!.request(
+            dispatch.nodeId,
+            "dispatch.cancel",
+            {
+              dispatchId: dispatch.dispatchId,
+              reason,
+            },
+          );
+          if (cancelRes.cancelled) {
+            confirmedStopped = true;
+          } else {
+            const probeRes = await this.nodeBridge!.request(
+              dispatch.nodeId,
+              "dispatch.probe",
+              { dispatchId: dispatch.dispatchId },
+            );
+            confirmedStopped = probeRes.liveness === "confirmed_exited";
+          }
+        } catch {
+          confirmedStopped = false;
+        }
+
+        if (!confirmedStopped) {
+          return {
+            ok: true as const,
+            cancelled: false,
+            dispatch,
+            snapshot: this.getPersistedRunSnapshot(run.runId)!,
+          };
+        }
+
+        this.nodeBridge!.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
+      }
+
+      this.processingTaskTermination.add(task.taskId);
+      try {
+        dispatch.harness = {
+          ...dispatch.harness,
+          failureReason: "cancelled",
+        };
+        dispatch.holdMailId = undefined;
+        dispatch.holdExpiresAt = undefined;
+        if (
+          !dispatch.keepOpen &&
+          dispatch.worktreeLease.mode !== "current" &&
+          dispatch.worktreeLease.status === "active"
+        ) {
+          await this.tryCleanupNodeWorktree(
+            dispatch,
+            "abandoned_cleaned",
+            false,
+          );
+        }
+
+        // Resolve any open liveness_unverifiable NeedsYou items before recording cancelled escalation
+        const now = Date.now();
+        for (const item of this.needsYou.values()) {
+          if (item.dispatchId === dispatch.dispatchId && item.status === "open") {
+            item.status = "resolved";
+            item.resolution = `Cancelled (${reason})`;
+            item.resolvedAt = now;
+          }
+        }
+
+        const snapshot = await this.escalateDispatch({
+          dispatchId: dispatch.dispatchId,
+          stopReason: "exited",
+          detail: `[cancelled] Dispatch cancelled (${reason})`,
+        });
+        return {
+          ok: true as const,
+          cancelled: true,
+          dispatch,
+          snapshot,
+        };
+      } finally {
+        this.processingTaskTermination.delete(task.taskId);
+      }
+    });
+  }
+
+  async cancelTask(input: {
+    taskId: string;
+    reason?: string;
+    tenantId?: string;
+  }) {
+    const task = this.tasks.get(input.taskId);
+    if (!task) {
+      throw new TeamError(404, "TASK_NOT_FOUND", `Task not found: ${input.taskId}`);
+    }
+    const targetDispatch =
+      (task.activeDispatchId
+        ? this.dispatches.get(task.activeDispatchId)
+        : undefined) ??
+      [...this.dispatches.values()]
+        .reverse()
+        .find((d) => d.taskId === task.taskId);
+    if (!targetDispatch) {
+      throw new TeamError(
+        409,
+        "TASK_LEASE_CONFLICT",
+        `Task "${input.taskId}" has no dispatch to cancel`,
+      );
+    }
+    return this.cancelDispatch({
+      dispatchId: targetDispatch.dispatchId,
+      reason: input.reason,
+      tenantId: input.tenantId,
+    });
+  }
+
+  /**
+   * Probes remote worker liveness for a single dispatch (`dispatch.probe`) and reconciles its state.
+   */
+  async probeDispatch(input: {
+    dispatchId: string;
+    tenantId?: string;
+  }): Promise<{
+    ok: true;
+    dispatchId: string;
+    taskId: string;
+    liveness: WorkerLivenessState;
+    dispatch: PersistedWorkerDispatch;
+    snapshot: PersistedRunSnapshot;
+  }> {
+    const dispatch = this.dispatches.get(input.dispatchId);
+    if (!dispatch) {
+      throw new TeamError(
+        404,
+        "DISPATCH_NOT_FOUND",
+        `Dispatch not found: ${input.dispatchId}`,
+      );
+    }
+    const run = this.runs.get(dispatch.runId);
+    const task = this.tasks.get(dispatch.taskId);
+    if (!run || !task) {
+      throw new TeamError(
+        404,
+        "DISPATCH_NOT_FOUND",
+        `Dispatch not found: ${input.dispatchId}`,
+      );
+    }
+    if (
+      input.tenantId &&
+      !isSameTenant(run.tenantId ?? DEFAULT_TENANT_ID, input.tenantId)
+    ) {
+      throw new TeamError(404, "DISPATCH_NOT_FOUND", "Dispatch unavailable");
+    }
+
+    return this.enqueueTaskSerial(task.taskId, async () => {
+      if (
+        dispatch.liveness === "confirmed_exited" ||
+        dispatch.status === "closed" ||
+        dispatch.status === "exited" ||
+        dispatch.status === "preempted"
+      ) {
+        return {
+          ok: true as const,
+          dispatchId: dispatch.dispatchId,
+          taskId: task.taskId,
+          liveness: "confirmed_exited" as WorkerLivenessState,
+          dispatch,
+          snapshot: this.getPersistedRunSnapshot(run.runId)!,
+        };
+      }
+
+      if (!dispatch.nodeId || dispatch.runtimeMode === "simulated") {
+        return {
+          ok: true as const,
+          dispatchId: dispatch.dispatchId,
+          taskId: task.taskId,
+          liveness: dispatch.liveness,
+          dispatch,
+          snapshot: this.getPersistedRunSnapshot(run.runId)!,
+        };
+      }
+
+      const node = this.nodeBridge?.getNode(dispatch.nodeId);
+      const connected = Boolean(
+        this.nodeBridge?.isConnected(dispatch.nodeId) &&
+          node &&
+          isSameTenant(node.tenantId, run.tenantId ?? DEFAULT_TENANT_ID),
+      );
+
+      let probed: WorkerLivenessState = "unverifiable";
+      if (connected) {
+        try {
+          const res = await this.nodeBridge!.request(
+            dispatch.nodeId,
+            "dispatch.probe",
+            { dispatchId: dispatch.dispatchId },
+          );
+          if (
+            res.liveness === "verified_alive" ||
+            res.liveness === "confirmed_exited" ||
+            res.liveness === "unverifiable"
+          ) {
+            probed = res.liveness;
+          }
+        } catch {
+          probed = "unverifiable";
+        }
+      }
+
+      const now = Date.now();
+      if (probed === "confirmed_exited") {
+        this.nodeBridge?.releaseSlot(dispatch.nodeId, dispatch.dispatchId);
+        if (dispatch.status === "lost") {
+          dispatch.status = "exited";
+          dispatch.liveness = "confirmed_exited";
+          dispatch.updatedAt = now;
+          for (const item of this.needsYou.values()) {
+            if (
+              item.dispatchId === dispatch.dispatchId &&
+              item.status === "open"
+            ) {
+              item.retryAllowed = true;
+            }
+          }
+          await this.persistRun(run.runId);
+        } else if (
+          (dispatch.status === "working" ||
+            dispatch.status === "waiting_reply") &&
+          task.reviewStatus !== "pending_review"
+        ) {
+          await this.escalateDispatch({
+            dispatchId: dispatch.dispatchId,
+            stopReason: "exited",
+            detail: `Probe on "${dispatch.nodeId}" confirmed worker process exited.`,
+          });
+        }
+      } else if (probed === "verified_alive") {
+        if (task.activeDispatchId !== dispatch.dispatchId) {
+          void this.nodeBridge
+            ?.request(dispatch.nodeId, "dispatch.cancel", {
+              dispatchId: dispatch.dispatchId,
+              reason: "superseded_lease_probe",
+            })
+            .catch(() => undefined);
+        } else if (
+          dispatch.status === "working" ||
+          dispatch.status === "waiting_reply"
+        ) {
+          dispatch.liveness = "verified_alive";
+          dispatch.updatedAt = now;
+          this.nodeBridge?.restoreAllocatedDispatches(dispatch.nodeId, [
+            dispatch.dispatchId,
+          ]);
+          await this.persistRun(run.runId);
+        }
+      } else if (
+        probed === "unverifiable" &&
+        (dispatch.status === "working" || dispatch.status === "waiting_reply") &&
+        task.reviewStatus !== "pending_review"
+      ) {
+        await this.escalateDispatch({
+          dispatchId: dispatch.dispatchId,
+          stopReason: "lost",
+          detail: `Probe on "${dispatch.nodeId}" could not verify remote process liveness.`,
+        });
+      }
+
+      return {
+        ok: true as const,
+        dispatchId: dispatch.dispatchId,
+        taskId: task.taskId,
+        liveness: probed,
+        dispatch,
+        snapshot: this.getPersistedRunSnapshot(run.runId)!,
+      };
+    });
+  }
+
+  async probeTask(input: { taskId: string; tenantId?: string }) {
+    const task = this.tasks.get(input.taskId);
+    if (!task) {
+      throw new TeamError(404, "TASK_NOT_FOUND", `Task not found: ${input.taskId}`);
+    }
+    const targetDispatch =
+      (task.activeDispatchId
+        ? this.dispatches.get(task.activeDispatchId)
+        : undefined) ??
+      [...this.dispatches.values()]
+        .reverse()
+        .find((d) => d.taskId === task.taskId);
+    if (!targetDispatch) {
+      throw new TeamError(
+        409,
+        "TASK_LEASE_CONFLICT",
+        `Task "${input.taskId}" has no dispatch to probe`,
+      );
+    }
+    return this.probeDispatch({
+      dispatchId: targetDispatch.dispatchId,
+      tenantId: input.tenantId,
+    });
   }
 
   /**
@@ -2519,40 +4280,92 @@ export class OrchestrationRuntimeEngine {
       return true;
     }
 
-    let remoteCleaned = true;
-    if (
-      dispatch.nodeId &&
-      this.nodeBridge &&
-      this.nodeBridge.isConnected(dispatch.nodeId)
-    ) {
-      const run = this.runs.get(dispatch.runId);
-      const repoRoot = dispatch.repoRoot || run?.repository || "";
-      try {
-        const res = await this.nodeBridge.request(
-          dispatch.nodeId,
-          "worktree.cleanup",
-          {
-            repoRoot,
-            worktreePath: dispatch.worktreeLease.worktreePath,
-            branchName: dispatch.worktreeLease.branchName,
-            force,
-          },
-        );
-        remoteCleaned = Boolean(res.cleaned);
-      } catch (err) {
-        console.warn(
-          `[gateway:orchestrator] worktree.cleanup failed for ${dispatch.dispatchId} on ${dispatch.nodeId}:`,
-          err instanceof Error ? err.message : String(err),
-        );
-        remoteCleaned = false;
+    const clearCleanupFailureReason = () => {
+      const hadCleanupError =
+        this.cleanupErrorDispatches.delete(dispatch.dispatchId) ||
+        dispatch.status === "closed" ||
+        dispatch.harness?.gatePassed === true;
+      if (hadCleanupError && dispatch.harness?.failureReason === "worktree_error") {
+        const { failureReason: _removed, ...rest } = dispatch.harness;
+        dispatch.harness = Object.keys(rest).length > 0 ? rest : undefined;
       }
+    };
+
+    const markCleanupUnconfirmed = () => {
+      if (
+        !dispatch.harness?.failureReason &&
+        dispatch.harness?.gatePassed !== false
+      ) {
+        dispatch.harness = {
+          ...dispatch.harness,
+          failureReason: "worktree_error",
+        };
+        this.cleanupErrorDispatches.add(dispatch.dispatchId);
+      }
+    };
+
+    // Simulated dispatches without a real node can be logically cleaned
+    if (!dispatch.nodeId || dispatch.runtimeMode === "simulated") {
+      dispatch.worktreeLease.status = leaseStatus;
+      dispatch.worktreeLease.cleanedAt = now;
+      clearCleanupFailureReason();
+      return true;
+    }
+
+    // Never issue a physical cleanup RPC if another live dispatch shares this path or branch
+    if (
+      isWorktreeSharedWithAnotherActiveDispatch(
+        this.dispatches.values(),
+        dispatch,
+      )
+    ) {
+      if (!this.negotiatedDispatchIds.has(dispatch.dispatchId)) {
+        dispatch.worktreeLease.status = leaseStatus;
+        dispatch.worktreeLease.cleanedAt = now;
+        clearCleanupFailureReason();
+        return true;
+      }
+      markCleanupUnconfirmed();
+      return false;
+    }
+
+    if (!this.nodeBridge || !this.nodeBridge.isConnected(dispatch.nodeId)) {
+      markCleanupUnconfirmed();
+      return false;
+    }
+
+    const run = this.runs.get(dispatch.runId);
+    const repoRoot = dispatch.repoRoot || run?.repository || "";
+    let remoteCleaned = false;
+    try {
+      const res = await this.nodeBridge.request(
+        dispatch.nodeId,
+        "worktree.cleanup",
+        {
+          repoRoot,
+          worktreePath: dispatch.worktreeLease.worktreePath,
+          branchName: dispatch.worktreeLease.branchName,
+          force,
+        },
+      );
+      remoteCleaned = Boolean(res.cleaned);
+    } catch (err) {
+      console.warn(
+        `[gateway:orchestrator] worktree.cleanup failed for ${dispatch.dispatchId} on ${dispatch.nodeId}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      remoteCleaned = false;
     }
 
     if (remoteCleaned) {
       dispatch.worktreeLease.status = leaseStatus;
       dispatch.worktreeLease.cleanedAt = now;
+      clearCleanupFailureReason();
+      return true;
     }
-    return remoteCleaned;
+
+    markCleanupUnconfirmed();
+    return false;
   }
 
   async spawnSubagent(
@@ -2586,14 +4399,7 @@ export class OrchestrationRuntimeEngine {
         !["current", "new-child", "new-top-level"].includes(
           input.worktreeMode,
         )) ||
-      (input.dialect !== undefined &&
-        ![
-          "codex",
-          "gemini",
-          "claude-code",
-          "deepseek-harness",
-          "openclaw",
-        ].includes(input.dialect)) ||
+      (input.dialect !== undefined && !isAgentDialectId(input.dialect)) ||
       (input.mountedAssetIds !== undefined &&
         (!input.mountedAssetIds ||
           typeof input.mountedAssetIds !== "object" ||
@@ -2629,6 +4435,39 @@ export class OrchestrationRuntimeEngine {
       )
     )
       throw new ProjectError(400, "Editable paths exceed parent scope");
+
+    // Enforce monotonic MCP/Skill subset narrowing against parent dispatch effective capability manifest
+    if (input.mountedAssetIds !== undefined) {
+      const parentManifest = parent.capabilityManifest ?? {
+        items: [],
+        mcpIds: [],
+        skillIds: [],
+        resolvedAt: 0,
+      };
+      const allowedMcps = new Set(parentManifest.mcpIds);
+      const allowedSkills = new Set(parentManifest.skillIds);
+      for (const rawId of input.mountedAssetIds.mcpIds ?? []) {
+        const id = rawId.trim();
+        if (!allowedMcps.has(id)) {
+          throw new TeamError(
+            403,
+            "CAPABILITY_ESCALATION_FORBIDDEN",
+            `Subagent requested MCP asset "${id}" outside parent effective capability manifest`,
+          );
+        }
+      }
+      for (const rawId of input.mountedAssetIds.skillIds ?? []) {
+        const id = rawId.trim();
+        if (!allowedSkills.has(id)) {
+          throw new TeamError(
+            403,
+            "CAPABILITY_ESCALATION_FORBIDDEN",
+            `Subagent requested Skill asset "${id}" outside parent effective capability manifest`,
+          );
+        }
+      }
+    }
+
     const project = await this.activeProject(run.tenantId, run.projectId);
     const bot = await this.resolveBot(run.tenantId, run.projectId, {
       assignedBotAddress: input.assignedBotAddress,
@@ -2666,6 +4505,9 @@ export class OrchestrationRuntimeEngine {
       createdAt: now,
       updatedAt: now,
     };
+    if (input.mountedAssetIds !== undefined) {
+      this.explicitSubagentAssetTasks.add(task.taskId);
+    }
     this.tasks.set(task.taskId, task);
     this.recomputeDagAndRunStatus(run.runId);
     await this.persistRun(run.runId);
@@ -3122,204 +4964,241 @@ export class OrchestrationRuntimeEngine {
     exitCode: number;
     summary: string;
     openBlockers?: string[];
+    onPersistedAck?: () => void;
   }): Promise<PersistedRunSnapshot> {
     const { run, task, failedDispatch } = params;
-    const now = Date.now();
-    const currentRework = task.reworkCount ?? 0;
-    const maxRework =
-      task.maxReworkAttempts ??
-      run.maxReworkAttempts ??
-      DEFAULT_MAX_REWORK_ATTEMPTS;
-    const nextRework = currentRework + 1;
+    let lockHeld = true;
+    this.processingTaskTermination.add(task.taskId);
+    try {
+      const now = Date.now();
+      const currentRework = task.reworkCount ?? 0;
+      const maxRework =
+        task.maxReworkAttempts ??
+        run.maxReworkAttempts ??
+        DEFAULT_MAX_REWORK_ATTEMPTS;
+      const nextRework = currentRework + 1;
 
-    failedDispatch.status = "exited";
-    failedDispatch.liveness = "confirmed_exited";
-    failedDispatch.lastOutputSnippet = `Auto-QA rework #${nextRework}/${maxRework} triggered (${params.gateCommand} exitCode=${params.exitCode})`;
-    failedDispatch.updatedAt = now;
+      failedDispatch.status = "exited";
+      failedDispatch.liveness = "confirmed_exited";
+      failedDispatch.lastOutputSnippet = `Auto-QA rework #${nextRework}/${maxRework} triggered (${params.gateCommand} exitCode=${params.exitCode})`;
+      failedDispatch.updatedAt = now;
 
-    task.reworkCount = nextRework;
-    run.reworkCount = (run.reworkCount ?? 0) + 1;
-    task.updatedAt = now;
-    run.updatedAt = now;
+      task.reworkCount = nextRework;
+      run.reworkCount = (run.reworkCount ?? 0) + 1;
+      task.updatedAt = now;
+      run.updatedAt = now;
 
-    const reworkContext = [
-      `[AUTO-QA REWORK ATTEMPT ${nextRework}/${maxRework}]`,
-      `Previous Dispatch: ${failedDispatch.dispatchId}`,
-      `Failed Gate Command: ${params.gateCommand}`,
-      `Exit Code: ${params.exitCode}`,
-      `Failure Summary: ${params.summary}`,
-      ...(params.openBlockers && params.openBlockers.length > 0
-        ? [`Blockers: ${params.openBlockers.join("; ")}`]
-        : []),
-    ].join("\n");
+      const reworkContext = [
+        `[AUTO-QA REWORK ATTEMPT ${nextRework}/${maxRework}]`,
+        `Previous Dispatch: ${failedDispatch.dispatchId}`,
+        `Failed Gate Command: ${params.gateCommand}`,
+        `Exit Code: ${params.exitCode}`,
+        `Failure Summary: ${params.summary}`,
+        ...(params.openBlockers && params.openBlockers.length > 0
+          ? [`Blockers: ${params.openBlockers.join("; ")}`]
+          : []),
+      ].join("\n");
 
-    this.lastTaskFailureSummaries.set(task.taskId, reworkContext);
+      this.lastTaskFailureSummaries.set(task.taskId, reworkContext);
 
-    await this.emitAudit({
-      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
-      category: "qa",
-      action: "qa.rework_triggered",
-      severity: "warn",
-      actorId: "auto-qa",
-      runId: run.runId,
-      taskId: task.taskId,
-      dispatchId: failedDispatch.dispatchId,
-      nodeId: failedDispatch.nodeId,
-      summary: `Auto-QA triggered rework #${nextRework}/${maxRework} for "${task.title}": ${params.summary}`,
-      metadata: {
-        reworkCount: nextRework,
-        maxReworkAttempts: maxRework,
-        gateCommand: params.gateCommand,
-        exitCode: params.exitCode,
-      },
-      createdAt: now,
-    });
-
-    this.recordMail({
-      runId: run.runId,
-      taskId: task.taskId,
-      dispatchId: failedDispatch.dispatchId,
-      from: `dispatch:${failedDispatch.dispatchId}`,
-      to: "coordinator",
-      type: "escalation",
-      stopReason: "gate_failed",
-      subject: `Auto-QA rework #${nextRework}/${maxRework} triggered: ${task.title}`,
-      body: reworkContext,
-      wakesRecipient: false,
-      createdAt: now,
-    });
-
-    realtimeEvents.broadcastTo(
-      "orchestration.rework_triggered" as RealtimeEventType,
-      {
+      await this.emitAudit({
+        tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+        category: "qa",
+        action: "qa.rework_triggered",
+        severity: "warn",
+        actorId: "auto-qa",
         runId: run.runId,
         taskId: task.taskId,
-        previousDispatchId: failedDispatch.dispatchId,
-        reworkCount: nextRework,
-        maxReworkAttempts: maxRework,
-        gateCommand: params.gateCommand,
-        exitCode: params.exitCode,
-        summary: params.summary,
-        reason:
-          task.reviewStatus === "changes_requested"
-            ? "changes_requested"
-            : "gate_failed",
-      },
-      run.tenantId,
-    );
+        dispatchId: failedDispatch.dispatchId,
+        nodeId: failedDispatch.nodeId,
+        summary: `Auto-QA triggered rework #${nextRework}/${maxRework} for "${task.title}": ${params.summary}`,
+        metadata: {
+          reworkCount: nextRework,
+          maxReworkAttempts: maxRework,
+          gateCommand: params.gateCommand,
+          exitCode: params.exitCode,
+        },
+        createdAt: now,
+      });
 
-    const project = run.projectId
-      ? await this.projectSpaceStore?.getProject(
-          run.tenantId ?? DEFAULT_TENANT_ID,
-          run.projectId,
-        )
-      : undefined;
-    // Re-evaluate both admission policies before placing project rework.
-    // Prefer the same node if still connected and available; otherwise pick best idle_ready node
-    let targetNodeId: string | undefined;
-    if (
-      !project &&
-      failedDispatch.nodeId &&
-      this.nodeBridge?.isConnected(failedDispatch.nodeId)
-    ) {
-      const sameNode = this.nodeBridge.getNode(failedDispatch.nodeId);
+      this.recordMail({
+        runId: run.runId,
+        taskId: task.taskId,
+        dispatchId: failedDispatch.dispatchId,
+        from: `dispatch:${failedDispatch.dispatchId}`,
+        to: "coordinator",
+        type: "escalation",
+        stopReason: "gate_failed",
+        subject: `Auto-QA rework #${nextRework}/${maxRework} triggered: ${task.title}`,
+        body: reworkContext,
+        wakesRecipient: false,
+        createdAt: now,
+      });
+
+      realtimeEvents.broadcastTo(
+        "orchestration.rework_triggered" as RealtimeEventType,
+        {
+          runId: run.runId,
+          taskId: task.taskId,
+          previousDispatchId: failedDispatch.dispatchId,
+          reworkCount: nextRework,
+          maxReworkAttempts: maxRework,
+          gateCommand: params.gateCommand,
+          exitCode: params.exitCode,
+          summary: params.summary,
+          reason:
+            task.reviewStatus === "changes_requested"
+              ? "changes_requested"
+              : "gate_failed",
+        },
+        run.tenantId,
+      );
+
+      const project = run.projectId
+        ? await this.projectSpaceStore?.getProject(
+            run.tenantId ?? DEFAULT_TENANT_ID,
+            run.projectId,
+          )
+        : undefined;
+      // Re-evaluate both admission policies before placing project rework.
+      // Prefer the same node if still connected and available; otherwise pick best idle_ready node
+      let targetNodeId: string | undefined;
       if (
-        sameNode &&
-        sameNode.status !== "offline" &&
-        sameNode.status !== "draining" &&
-        sameNode.activeSlots < sameNode.maxSlots &&
-        (sameNode.availability === "idle_ready" ||
-          sameNode.availability === undefined ||
-          (failedDispatch.priority ?? task.priority) === "urgent")
+        !project &&
+        failedDispatch.nodeId &&
+        this.nodeBridge?.isConnected(failedDispatch.nodeId)
       ) {
-        targetNodeId = sameNode.nodeId;
+        const sameNode = this.nodeBridge.getNode(failedDispatch.nodeId);
+        if (
+          sameNode &&
+          sameNode.status !== "offline" &&
+          sameNode.status !== "draining" &&
+          sameNode.activeSlots < sameNode.maxSlots &&
+          (sameNode.availability === "idle_ready" ||
+            sameNode.availability === undefined ||
+            (failedDispatch.priority ?? task.priority) === "urgent")
+        ) {
+          targetNodeId = sameNode.nodeId;
+        }
+      }
+
+      if (!targetNodeId && this.nodeBridge) {
+        const bot = await this.resolveBot(
+          run.tenantId,
+          run.projectId,
+          task,
+        ).catch((error) => {
+          if (error instanceof ProjectError) return undefined;
+          throw error;
+        });
+        const best =
+          task.assignedBotId && !bot
+            ? undefined
+            : pickBestNode(
+                task,
+                this.nodeBridge.listOnlineNodes({ tenantId: run.tenantId }),
+                {
+                  project,
+                  bot,
+                  grantFor: (id) => this.nodeBridge?.getGrant(id),
+                  repoRoot: failedDispatch.repoRoot || run.repository,
+                },
+              );
+        targetNodeId = best?.nodeId;
+      }
+
+      task.status = "ready";
+      task.activeDispatchId = undefined;
+
+      if (targetNodeId || failedDispatch.runtimeMode === "simulated") {
+        this.recomputeDagAndRunStatus(run.runId);
+        try {
+          await this.persistRun(run.runId);
+        } catch (err) {
+          this.pendingReworkPrompts.set(task.taskId, reworkContext);
+          task.autoSchedule = true;
+          this.recomputeDagAndRunStatus(run.runId);
+          throw err;
+        }
+        params.onPersistedAck?.();
+        // Hand off synchronously from termination/completing guards to startDispatchInternal's per-task lock
+        this.completing.delete(failedDispatch.dispatchId);
+        this.processingTaskTermination.delete(task.taskId);
+        lockHeld = false;
+        try {
+          await this.startDispatchInternal(
+            {
+              runId: run.runId,
+              taskId: task.taskId,
+              nodeId: targetNodeId,
+              repoRoot: failedDispatch.repoRoot,
+              gateCommand: params.gateCommand,
+              assistantId: failedDispatch.assistantId,
+              agentDialect: failedDispatch.agentDialect,
+              effort: failedDispatch.effort,
+              priority: failedDispatch.priority ?? task.priority,
+              mountedAssetIds: task.spawnedByDispatchId
+                ? task.mountedAssetIds
+                : (task.mountedAssetIds ?? run.mountedAssetIds),
+              disableExperienceInjection:
+                failedDispatch.disableExperienceInjection ??
+                task.disableExperienceInjection ??
+                run.disableExperienceInjection,
+              worktreeMode: failedDispatch.worktreeLease.mode,
+              hostPlacement: failedDispatch.worktreeLease.hostPlacement,
+              keepOpen: failedDispatch.keepOpen,
+              allowSimulated: failedDispatch.runtimeMode === "simulated",
+              promptContext: reworkContext,
+            },
+            { internalReworkAttempt: nextRework },
+          );
+        } catch {
+          if (!task.activeDispatchId && task.status === "ready") {
+            this.pendingReworkPrompts.set(task.taskId, reworkContext);
+            task.autoSchedule = true;
+            this.recomputeDagAndRunStatus(run.runId);
+            await this.persistRun(run.runId);
+          }
+        }
+      } else {
+        this.pendingReworkPrompts.set(task.taskId, reworkContext);
+        task.autoSchedule = true;
+        this.recomputeDagAndRunStatus(run.runId);
+        await this.persistRun(run.runId);
+        params.onPersistedAck?.();
+      }
+
+      const snapshot = this.getPersistedRunSnapshot(run.runId)!;
+      this.broadcastUpdate(
+        "orchestration.updated",
+        {
+          runId: run.runId,
+          reason: "rework_triggered",
+          taskId: task.taskId,
+          previousDispatchId: failedDispatch.dispatchId,
+          reworkCount: nextRework,
+          maxReworkAttempts: maxRework,
+          snapshot,
+        },
+        run.tenantId,
+      );
+      return snapshot;
+    } finally {
+      if (lockHeld) {
+        this.processingTaskTermination.delete(task.taskId);
       }
     }
-
-    if (!targetNodeId && this.nodeBridge) {
-      const bot = await this.resolveBot(
-        run.tenantId,
-        run.projectId,
-        task,
-      ).catch((error) => {
-        if (error instanceof ProjectError) return undefined;
-        throw error;
-      });
-      const best =
-        task.assignedBotId && !bot
-          ? undefined
-          : pickBestNode(
-              task,
-              this.nodeBridge.listOnlineNodes({ tenantId: run.tenantId }),
-              {
-                project,
-                bot,
-                grantFor: (id) => this.nodeBridge?.getGrant(id),
-                repoRoot: failedDispatch.repoRoot || run.repository,
-              },
-            );
-      targetNodeId = best?.nodeId;
-    }
-
-    task.status = "ready";
-    task.activeDispatchId = undefined;
-
-    if (targetNodeId || failedDispatch.runtimeMode === "simulated") {
-      await this.persistRun(run.runId);
-      await this.startDispatch({
-        runId: run.runId,
-        taskId: task.taskId,
-        nodeId: targetNodeId,
-        repoRoot: failedDispatch.repoRoot,
-        gateCommand: params.gateCommand,
-        assistantId: failedDispatch.assistantId,
-        agentDialect: failedDispatch.agentDialect,
-        effort: failedDispatch.effort,
-        priority: failedDispatch.priority ?? task.priority,
-        mountedAssetIds: task.mountedAssetIds ?? run.mountedAssetIds,
-        disableExperienceInjection:
-          failedDispatch.disableExperienceInjection ??
-          task.disableExperienceInjection ??
-          run.disableExperienceInjection,
-        worktreeMode: failedDispatch.worktreeLease.mode,
-        hostPlacement: failedDispatch.worktreeLease.hostPlacement,
-        keepOpen: failedDispatch.keepOpen,
-        allowSimulated: failedDispatch.runtimeMode === "simulated",
-        promptContext: reworkContext,
-        reworkAttempt: nextRework,
-      });
-    } else {
-      this.pendingReworkPrompts.set(task.taskId, reworkContext);
-      task.autoSchedule = true;
-      this.recomputeDagAndRunStatus(run.runId);
-      await this.persistRun(run.runId);
-    }
-
-    const snapshot = this.getPersistedRunSnapshot(run.runId)!;
-    this.broadcastUpdate(
-      "orchestration.updated",
-      {
-        runId: run.runId,
-        reason: "rework_triggered",
-        taskId: task.taskId,
-        previousDispatchId: failedDispatch.dispatchId,
-        reworkCount: nextRework,
-        maxReworkAttempts: maxRework,
-        snapshot,
-      },
-      run.tenantId,
-    );
-    return snapshot;
   }
 
   async completeDispatch(
     input: DispatchCompletion,
+    onPersistedAck?: () => void,
   ): Promise<PersistedRunSnapshot> {
     if (this.completing.has(input.dispatchId))
       throw new ProjectError(409, "Receipt already processing");
     this.completing.add(input.dispatchId);
     try {
-      return await this.processReceipt(input);
+      return await this.processReceipt(input, onPersistedAck);
     } finally {
       this.completing.delete(input.dispatchId);
     }
@@ -3331,6 +5210,7 @@ export class OrchestrationRuntimeEngine {
    */
   private async processReceipt(
     input: DispatchCompletion,
+    onPersistedAck?: () => void,
   ): Promise<PersistedRunSnapshot> {
     const dispatch = this.dispatches.get(input.dispatchId);
     if (!dispatch) throw new Error(`Dispatch not found: ${input.dispatchId}`);
@@ -3342,7 +5222,8 @@ export class OrchestrationRuntimeEngine {
       task.reviewStatus === "pending_review" ||
       task.reviewStatus === "approved" ||
       task.activeDispatchId !== dispatch.dispatchId ||
-      dispatch.status === "exited"
+      dispatch.status === "exited" ||
+      dispatch.status === "preempted"
     )
       return this.getPersistedRunSnapshot(run.runId)!;
     if (
@@ -3383,6 +5264,23 @@ export class OrchestrationRuntimeEngine {
     task.receipt = receipt;
     task.updatedAt = now;
 
+    const effectiveExitCode =
+      typeof input.exitCode === "number" && Number.isFinite(input.exitCode)
+        ? input.exitCode
+        : input.gatePassed
+          ? 0
+          : 1;
+    dispatch.harness = {
+      ...dispatch.harness,
+      gatePassed: input.gatePassed,
+      exitCode: effectiveExitCode,
+      ...(typeof input.commitSha === "string" && input.commitSha.trim()
+        ? { commitSha: input.commitSha.trim() }
+        : {}),
+      verifiedAt: now,
+      changedFileCount: receipt.changedFiles.length,
+    };
+
     // 1. Gate Failure -> Auto-QA Rework Loop or NeedsYou escalation
     if (!input.gatePassed) {
       if (
@@ -3390,7 +5288,7 @@ export class OrchestrationRuntimeEngine {
         dispatch.worktreeLease.mode !== "current" &&
         dispatch.worktreeLease.status === "active"
       ) {
-        await this.tryCleanupNodeWorktree(dispatch, "abandoned_cleaned", true);
+        await this.tryCleanupNodeWorktree(dispatch, "abandoned_cleaned", false);
       }
 
       if (currentRework < maxRework) {
@@ -3402,6 +5300,7 @@ export class OrchestrationRuntimeEngine {
           exitCode: input.exitCode ?? 1,
           summary: input.summary,
           openBlockers: receipt.openBlockers,
+          onPersistedAck,
         });
       }
 
@@ -3577,6 +5476,12 @@ export class OrchestrationRuntimeEngine {
       !task.receipt?.gatePassed
     )
       throw new ProjectError(409, "No pending review");
+    if (this.pendingTerminalCommits.has(d.dispatchId))
+      throw new TeamError(
+        409,
+        "TASK_LEASE_CONFLICT",
+        "Receipt persistence is still pending",
+      );
     const run = this.runs.get(task.runId)!;
     const receipt = task.receipt;
     if (
@@ -3634,6 +5539,22 @@ export class OrchestrationRuntimeEngine {
           m.to === (task.reviewerBotAddress ?? "human-operator"),
       );
     if (!request) throw new ProjectError(409, "Missing review request");
+    if (
+      input.reviewedCommitSha !== undefined &&
+      (typeof input.reviewedCommitSha !== "string" ||
+        input.reviewedCommitSha !== receipt.commitSha)
+    ) {
+      throw new TeamError(
+        409,
+        "REVIEW_COMMIT_MISMATCH",
+        `Reviewed commit SHA "${String(input.reviewedCommitSha)}" does not match pending receipt commit "${receipt.commitSha}"`,
+      );
+    }
+    d.harness = {
+      ...d.harness,
+      verdict: input.verdict,
+      reviewedCommitSha: input.reviewedCommitSha ?? receipt.commitSha,
+    };
     for (const item of this.needsYou.values()) {
       if (item.mailId === request.mailId && item.status === "open") {
         item.status = "resolved";
@@ -3805,7 +5726,7 @@ export class OrchestrationRuntimeEngine {
       }
       if (receipt.publishedBranch) {
         receipt.prState = "draft_only";
-        await this.persistRun(run.runId);
+        await this.persistRun(run.runId).catch(() => undefined);
         if (
           project?.autoCreatePr &&
           project.status === "active" &&
@@ -3819,7 +5740,7 @@ export class OrchestrationRuntimeEngine {
             receipt.prBody ?? receipt.summary,
           );
           Object.assign(receipt, result);
-          await this.persistRun(run.runId);
+          await this.persistRun(run.runId).catch(() => undefined);
           await this.emitAudit({
             tenantId: project.tenantId,
             category: "dispatch",
@@ -3990,10 +5911,6 @@ export class OrchestrationRuntimeEngine {
 
     if (!dispatch.keepOpen && dispatch.worktreeLease.mode !== "current") {
       await this.tryCleanupNodeWorktree(dispatch, settledLeaseStatus, false);
-      if (dispatch.worktreeLease.status === "active") {
-        dispatch.worktreeLease.status = settledLeaseStatus;
-        dispatch.worktreeLease.cleanedAt = now;
-      }
     }
 
     await this.emitAudit({
@@ -4302,6 +6219,22 @@ export class OrchestrationRuntimeEngine {
     if (!prev) throw new Error(`Dispatch not found: ${input.dispatchId}`);
 
     if (
+      prev.status === "working" ||
+      prev.status === "waiting_reply" ||
+      this.completing.has(prev.dispatchId) ||
+      this.pendingTerminalCommits.has(prev.dispatchId) ||
+      this.hasPendingTerminalCommitForTask(prev.taskId) ||
+      this.inFlightTaskDispatches.has(prev.taskId) ||
+      this.processingTaskTermination.has(prev.taskId)
+    ) {
+      throw new TeamError(
+        409,
+        "TASK_LEASE_CONFLICT",
+        `Dispatch "${prev.dispatchId}" is still active and cannot be retried concurrently`,
+      );
+    }
+
+    if (
       prev.liveness === "unverifiable" &&
       !input.forceAfterHumanLivenessConfirm
     ) {
@@ -4312,14 +6245,23 @@ export class OrchestrationRuntimeEngine {
 
     const now = Date.now();
     if (this.tasks.get(prev.taskId)?.reviewStatus === "pending_review")
-      throw new ProjectError(409, "Review pending");
-    await this.tryCleanupNodeWorktree(prev, "abandoned_cleaned", true);
-    prev.worktreeLease.status = "abandoned_cleaned";
-    prev.worktreeLease.cleanedAt = now;
+      throw new TeamError(409, "TASK_LEASE_CONFLICT", "Review pending");
+
+    if (prev.liveness === "unverifiable" && input.forceAfterHumanLivenessConfirm) {
+      prev.liveness = "confirmed_exited";
+      if (prev.status === "lost") {
+        prev.status = "exited";
+      }
+    }
+
+    await this.tryCleanupNodeWorktree(prev, "abandoned_cleaned", false);
     prev.updatedAt = now;
 
     for (const item of this.needsYou.values()) {
-      if (item.dispatchId === prev.dispatchId && item.status === "open") {
+      if (
+        (item.dispatchId === prev.dispatchId || item.taskId === prev.taskId) &&
+        item.status === "open"
+      ) {
         item.status = "resolved";
         item.resolution = "Cleaned previous lease and respawned fresh worker";
         item.resolvedAt = now;
@@ -4329,6 +6271,9 @@ export class OrchestrationRuntimeEngine {
     const task = this.tasks.get(prev.taskId);
     if (task) {
       task.status = "ready";
+      if (task.activeDispatchId === prev.dispatchId) {
+        task.activeDispatchId = undefined;
+      }
       task.updatedAt = now;
     }
 
@@ -4359,7 +6304,6 @@ export class OrchestrationRuntimeEngine {
   }
 
   private async persistRun(runId: string): Promise<void> {
-    if (!this.store) return;
     const snapshot = this.getPersistedRunSnapshot(runId);
     if (!snapshot) return;
     // Persist Run options atomically in the existing per-Run JSON column.
@@ -4383,18 +6327,28 @@ export class OrchestrationRuntimeEngine {
               : {}),
           }
         : undefined;
-    await this.store.saveRunSnapshot({
-      ...snapshot,
-      run: { ...snapshot.run, mountedAssetIds: ids },
-      tasks: snapshot.tasks.map((t) => ({
-        ...t,
-        spec: { ...t.spec, botAssignment: assignment(t) },
-      })),
-      dispatches: snapshot.dispatches.map((d) => ({
-        ...d,
-        worktreeLease: { ...d.worktreeLease, botAssignment: assignment(d) },
-      })),
-    });
+    try {
+      await this.history.persist({
+        ...snapshot,
+        run: { ...snapshot.run, mountedAssetIds: ids },
+        tasks: snapshot.tasks.map((t) => ({
+          ...t,
+          spec: { ...t.spec, botAssignment: assignment(t) },
+        })),
+        dispatches: snapshot.dispatches.map((d) => ({
+          ...d,
+          worktreeLease: { ...d.worktreeLease, botAssignment: assignment(d) },
+        })),
+      });
+    } catch (err) {
+      if (
+        (typeof err === "object" || typeof err === "function") &&
+        err !== null
+      ) {
+        this.persistFailures.add(err);
+      }
+      throw err;
+    }
   }
 
   private recordMail(
@@ -4650,6 +6604,8 @@ export class OrchestrationRuntimeEngine {
 
     this.dispatches.set(d1.dispatchId, d1);
     this.dispatches.set(d2.dispatchId, d2);
+    this.taskFenceTokens.set(t1.taskId, d1.worktreeLease.fenceToken ?? 1);
+    this.taskFenceTokens.set(t2.taskId, d2.worktreeLease.fenceToken ?? 1);
 
     this.mailbox.set(runId, [
       {

@@ -137,7 +137,18 @@ test("join preserves leading zeros, stores private credentials and doctor never 
 
 test("driver probing, explicit commands, local windows and telemetry", async () => {
   const agents = await detectInstalledAgents((binary) => binary === "agy");
-  assert.equal(agents.length, 6);
+  assert.deepEqual(
+    agents.map((a) => `${a.dialect}:${a.binary}`),
+    [
+      "claude-code:claude",
+      "codex:codex",
+      "gemini:gemini",
+      "antigravity:agy",
+      "openclaw:openclaw",
+      "aider:aider",
+      "deepseek-harness:dsh",
+    ],
+  );
   assert.deepEqual(
     agents.filter((a) => a.available).map((a) => a.dialect),
     ["antigravity"],
