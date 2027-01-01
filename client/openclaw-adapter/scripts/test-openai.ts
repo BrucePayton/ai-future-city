@@ -1,10 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
 import { OpenClawOpenAIProxy } from "../src/openai-proxy.js";
+import { checkReply, loadCheckEnv } from "./check-support.js";
 
-loadLocalEnv();
+loadCheckEnv();
 
 const baseUrl =
   process.env.OPENCLAW_BASE_URL?.trim() ||
@@ -24,56 +21,22 @@ if (!token) {
 
 const proxy = new OpenClawOpenAIProxy(baseUrl, token);
 
-console.log(`POST ${baseUrl}/v1/chat/completions`);
+console.log("Checking /v1/chat/completions");
 
 const text = await proxy.runTask(
   agentId,
-  "Reply with a single sentence confirming the OpenAI-compatible endpoint works.",
+  "Hello! How are you today? Please greet me in one short sentence.",
   { sessionId },
 );
 
-console.log("\n=== non-stream ===");
-console.log(text);
+checkReply("REST", text);
 
-console.log("\n=== stream ===");
+let streamed = "";
 for await (const delta of proxy.runTaskStream(
   agentId,
-  "Reply with a short streamed greeting.",
+  "Hello! What can you help me with today? Please reply in one short sentence.",
   `${sessionId}-stream`,
 )) {
-  process.stdout.write(delta);
+  streamed += delta;
 }
-process.stdout.write("\n");
-
-function loadLocalEnv(): void {
-  const baseDir = path.dirname(fileURLToPath(import.meta.url));
-  const envFiles = [
-    path.resolve(baseDir, "../../../.env.local"),
-    path.resolve(baseDir, "../../../.env"),
-  ];
-
-  for (const envFile of envFiles) {
-    if (!existsSync(envFile)) {
-      continue;
-    }
-
-    const content = readFileSync(envFile, "utf8");
-    for (const rawLine of content.split(/\r?\n/u)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) {
-        continue;
-      }
-
-      const separatorIndex = line.indexOf("=");
-      if (separatorIndex === -1) {
-        continue;
-      }
-
-      const key = line.slice(0, separatorIndex).trim();
-      const value = line.slice(separatorIndex + 1).trim().replace(/^['"]|['"]$/gu, "");
-      if (!(key in process.env)) {
-        process.env[key] = value;
-      }
-    }
-  }
-}
+checkReply("SSE", streamed);

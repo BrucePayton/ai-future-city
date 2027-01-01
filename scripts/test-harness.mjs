@@ -2,18 +2,18 @@
 // Set AIFC_TEST_PG=1 to use an isolated local PostgreSQL cluster instead of SQLite.
 // The gateway, bridge clients and Git are real. Model CLIs are fixtures.
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
-  cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { signJwtHs256 } from "../backend/gateway/dist/server/auth-middleware.js";
 import { gateway as fixtureGateway, connect as connectNode, respond } from "../backend/gateway/dist/__tests__/team-fixture.js";
@@ -26,50 +26,8 @@ import {
   MAX_NODE_SLOTS,
 } from "../packages/protocol/dist/index.js";
 
-const cli = fileURLToPath(new URL("../client/node-cli/dist/cli.js", import.meta.url));
+import { cli, eventually, harness, stop } from "./harness-fixture.mjs";
 const exec = promisify(execFile);
-
-function isolatedGateway(dir) {
-  // The gateway locates .env.local and .env relative to its module, independently
-  // of cwd and HOME. Keep that root private, sharing only installed dependencies.
-  const source = fileURLToPath(new URL("../backend/gateway/", import.meta.url));
-  const target = join(dir, "isolated", "backend", "gateway");
-  mkdirSync(target, { recursive: true });
-  cpSync(join(source, "dist"), join(target, "dist"), { recursive: true });
-  writeFileSync(join(target, "package.json"), '{"type":"module"}\n');
-  symlinkSync(join(source, "node_modules"), join(target, "node_modules"), "dir");
-  return join(target, "dist", "index.js");
-}
-
-async function port() {
-  const server = createServer().listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
-async function eventually(read, predicate, message, timeout = 15_000) {
-  const until = Date.now() + timeout;
-  do {
-    const result = await read();
-    if (predicate(result)) return result;
-    await delay(75);
-  } while (Date.now() < until);
-  assert.fail(message);
-}
-
-async function stop(child) {
-  if (!child || child.exitCode !== null || child.signalCode) return;
-  const done = once(child, "exit");
-  child.kill("SIGTERM");
-  const timeout = setTimeout(() => child.kill("SIGKILL"), 4000);
-  try {
-    await done;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
 
 test("negotiation rejects invalid capacities, leases and empty acknowledgements", () => {
   const active = { dispatchId: "d1", runId: "r1", taskId: "t1", state: "running", leaseToken: 1 };
@@ -178,27 +136,46 @@ test("a late failure in a long run still references its transition after a resta
     maxReworkAttempts: 0, runtimeMode: "simulated", tasks: [{ key: "check", title: "Check" }],
   });
   const job = await engine.startDispatch({ runId: run.runId, taskId: tasks[0].taskId });
+  const active = structuredClone(engine.getRunSnapshot(run.runId));
+  const store = new SqliteOrchestrationStore(":memory:");
+  t.after(() => store.close());
+  const history = new RunHistory(store);
+  await history.persist(active);
+  // Record the long stream while the worker is still running. Importing only
+  // its final snapshot cannot establish when those messages were produced.
+  const offset = active.mailbox.length;
+  const progress = Array.from({ length: 2100 }, (_, i) => ({
+    ...active.mailbox.find(message => message.type === "status"),
+    runId: run.runId, dispatchId: job.dispatchId, taskId: tasks[0].taskId,
+    type: "status", mailId: "old-status-" + i, createdAt: Date.now(),
+  }));
+  active.mailbox.push(...progress);
+  await history.persist(active);
   await engine.completeDispatch({
     dispatchId: job.dispatchId, gateCommand: "exit 17", gatePassed: false, exitCode: 17,
     changedFiles: [], commitSha: "a".repeat(40), summary: "qa-private-output",
   });
   const snapshot = structuredClone(engine.getRunSnapshot(run.runId));
-  const status = snapshot.mailbox.find(m => m.type === "status");
-  snapshot.mailbox.unshift(...Array.from({ length: 2100 }, (_, i) => ({
-    ...status, runId: run.runId, type: "status", mailId: "old-status-" + i, createdAt: run.createdAt,
-  })));
-  const store = new SqliteOrchestrationStore(":memory:");
-  t.after(() => store.close());
-  await new RunHistory(store).persist(snapshot);
+  snapshot.mailbox.splice(offset, 0, ...progress);
+  await history.persist(snapshot);
   const reopened = new RunHistory(store);
   reopened.hydrate(store.loadAllSync());
   const tail = await reopened.graph(run.runId, 2099, 20);
   const failure = tail.transitions.find(tr => tr.type === "dispatch" && tr.to === "exited");
-  assert.ok(failure);
+  assert.ok(failure?.seq > 2100);
   const report = await reopened.analysis(snapshot);
   assert.equal(report.summary.lastTransitionSeq, tail.nextSeq);
   assert.ok(report.rootCauses.some(c => c.evidence.some(e => e.transitionSeq === failure.seq)));
   assert.doesNotMatch(JSON.stringify(report), /qa-private-output/);
+
+  // With just a terminal snapshot, the dispatch must exist before its mail.
+  const imported = new RunHistory();
+  await imported.persist(snapshot);
+  const { transitions } = await imported.graph(run.runId, 0, 20);
+  const dispatch = transitions.find(tr => tr.type === "dispatch" && tr.dispatchId === job.dispatchId);
+  const message = transitions.find(tr => tr.type === "mail" && tr.dispatchId === job.dispatchId);
+  assert.ok(dispatch && message && dispatch.seq < message.seq);
+  assert.equal(message.causedBySeq, dispatch.seq);
 });
 
 test("healthy tasks do not trigger a whole-graph scan per task", async t => {
@@ -368,34 +345,7 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
   skip: process.platform === "win32" && "POSIX CLI fixtures",
   timeout: 90_000,
 }, async (t) => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "aifc-harness-qa-")));
-  const repo = join(dir, "demo");
-  const children = [];
-  let pgData;
-  let pgStarted = false;
-  let databaseUrl;
-  t.after(async () => {
-    for (const p of children.reverse()) await stop(p);
-    if (pgStarted) execFileSync("pg_ctl", ["-D", pgData, "-m", "fast", "-w", "stop"]);
-    if (pgData) rmSync(pgData, { recursive: true, force: true, maxRetries: 3 });
-    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
-  });
-  const gateway = isolatedGateway(dir);
-  if (process.env.AIFC_TEST_PG === "1") {
-    // A private Unix socket keeps this independent of local user databases and port 5432.
-    pgData = mkdtempSync("/tmp/aifc-pg-");
-    execFileSync("initdb", [
-      "-D", pgData, "-U", "qa", "-E", "UTF8", "--no-locale", "--auth-local=trust", "--auth-host=reject",
-    ]);
-    execFileSync("pg_ctl", [
-      "-D", pgData, "-l", join(pgData, "server.log"), "-o", "-c listen_addresses='' -k " + pgData,
-      "-w", "start",
-    ]);
-    pgStarted = true;
-    databaseUrl = "postgresql://qa@localhost/postgres?host=" + encodeURIComponent(pgData);
-  }
-  const selectedPort = await port();
-  const base = "http://127.0.0.1:" + selectedPort;
+  const { dir, repo, selectedPort, base, env, secret, token, api, git, boot, startGateway } = await harness(t);
   // The relay can drop just our bridge connections without restarting the gateway.
   const clients = new Set();
   let suspended = false;
@@ -415,11 +365,8 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
     clients.forEach(c => c.destroy());
     relay.close();
   });
-  const secret = randomUUID();
-  const token = signJwtHs256({}, secret).token;
   const otherTenant = signJwtHs256({ tenantId: randomUUID() }, secret).token;
   const contributor = signJwtHs256({ role: "node_contributor" }, secret).token;
-  const env = { HOME: dir, PATH: "/usr/bin:/bin", TMPDIR: dir, LANG: "C" };
   async function analyze(kind, runId, ...args) {
     const { stdout, stderr } = await exec(process.execPath, [
       cli, "analyze", kind, runId, "--server", base, ...args,
@@ -440,47 +387,7 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
       });
     }
   }
-  const boot = (file, args, extra) => {
-    const child = spawn(process.execPath, [file, ...args], {
-      env: { ...env, ...extra }, cwd: dir, stdio: ["ignore", "ignore", "pipe"],
-    });
-    children.push(child);
-    let tail = "";
-    child.stderr.setEncoding("utf8").on("data", (text) => { tail = (tail + text).slice(-2048); });
-    child.on("exit", code => {
-      if (code) t.diagnostic("Child exited with " + code + " " + tail);
-    });
-    return child;
-  };
-  const api = async (path, body, status = 200, jwt = token) => {
-    const response = await fetch(base + "/api/" + path, {
-      method: body ? "POST" : "GET",
-      headers: jwt ? { Authorization: "Bearer " + jwt } : {},
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(10_000),
-    });
-    const data = await response.json();
-    assert.equal(response.status, status, path + " " + (data.error?.code ?? data.error ?? ""));
-    return data;
-  };
-  const startGateway = async () => {
-    const child = boot(gateway, [], {
-      DATABASE_URL: databaseUrl, NODE_ENV: "production", PORT: String(selectedPort), AIFC_SEED_SHOWCASE: "false",
-      AIFC_AUTH_MODE: "enforce", AIFC_JWT_SECRET: secret, AIFC_PUBLIC_GATEWAY_URL: bridgeBase,
-    });
-    await eventually(
-      () => fetch(base + "/healthz", { signal: AbortSignal.timeout(800) }).catch(() => null),
-      result => result?.ok, "Gateway did not start",
-    );
-    return child;
-  };
-  mkdirSync(repo);
-  const git = (...args) => execFileSync("git", args, { env, cwd: repo, encoding: "utf8" });
-  git("init", "-q", "-b", "main");
-  writeFileSync(join(repo, "README.md"), "Test fixture\n");
-  git("add", "README.md");
-  git("-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "commit", "-qm", "base");
-  const firstGateway = await startGateway();
+  const firstGateway = await startGateway({ AIFC_PUBLIC_GATEWAY_URL: bridgeBase });
   const commands = {
     "claude-code": "claude", codex: "codex", gemini: "gemini", antigravity: "agy",
     openclaw: "openclaw", aider: "aider", "deepseek-harness": "dsh",
@@ -640,6 +547,13 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
     ...input, title: "Transport interruption", tasks: [task("survivor")],
   });
   const survivor = runs + "/" + interrupted.run.runId;
+  const initialPage = await api(survivor + "/state-graph");
+  // Read only changes made after the starting snapshot. The worker disconnects
+  // below while the command stays connected to the gateway.
+  const following = analyze("graph", interrupted.run.runId, "--follow", "--json",
+    "--after", String(initialPage.nextSeq), "--limit", "2");
+  // Observe failure immediately, including if an assertion below aborts the test.
+  following.catch(() => {});
   const attempts = await Promise.all(Array.from({ length: 5 }, async () => {
     const response = await fetch(base + "/api/" + survivor + "/dispatches", {
       method: "POST", headers: { Authorization: "Bearer " + token },
@@ -664,6 +578,10 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
     "The original process did not finish after the WS interruption");
   assert.deepEqual(resumed.dispatches.map(d => d.dispatchId), [sent.dispatch.dispatchId]);
   assert.equal(resumed.needsYou.length, 0, "A brief disconnect must not create a lost-worker escalation");
+  const followed = (await following).trim().split("\n").map(line => JSON.parse(line));
+  const afterResume = await api(survivor + "/state-graph?after=" + initialPage.nextSeq);
+  assert.deepEqual(followed, afterResume.transitions);
+  assert.ok(followed.some(tr => tr.causedBySeq && tr.type === "run" && tr.to === "completed"));
 
   // Finish the model step entirely offline. The original process must retransmit one receipt.
   const offline = await api(runs, {
@@ -706,6 +624,36 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
   assert.ok(cause.evidence.some(e => e.exitCode === 17));
   assert.ok(cause.evidence.some(e => e.transitionSeq > 0));
   assert.ok(problem.rootCauses.every(c => c.evidence.length > 0));
+
+  // The same exit code can come from the worker or its gate. Here the worker
+  // exits before the gate and the subsequent automatic retry succeeds.
+  const crashed = await api(runs, {
+    ...input, title: "Worker exit before verification", priority: "normal",
+    tasks: [{ ...task("crash", "true"), maxReworkAttempts: 1 }],
+  });
+  const recovery = runs + "/" + crashed.run.runId;
+  const first = await api(recovery + "/dispatches", {
+    taskId: crashed.tasks[0].taskId, nodeId: "station-a", command: "exit 17",
+  });
+  const repaired = await eventually(
+    () => api(recovery),
+    r => r.run.status === "completed" && r.dispatches.every(d => d.worktreeLease.status !== "active"),
+    "The failed worker should recover on its next attempt",
+  );
+  assert.equal(repaired.dispatches.length, 2);
+  assert.equal(repaired.mailbox.find(m => m.type === "escalation")?.stopReason, "exited");
+  const workerReport = await api(recovery + "/analysis");
+  const [exited, retried] = workerReport.tasks[0].dispatches;
+  assert.equal(exited.dispatchId, first.dispatch.dispatchId);
+  assert.deepEqual(exited.gate, { configured: true, executed: false });
+  assert.equal(retried.gate.passed, true);
+  assert.deepEqual(workerReport.rootCauses.map(c => [c.category, c.status]), [["worker_exited", "recovered"]]);
+  const workerGraph = await api(recovery + "/state-graph");
+  const evidence = workerGraph.transitions.flatMap(t => t.evidence)
+    .filter(e => e.dispatchId === first.dispatch.dispatchId);
+  assert.ok(evidence.some(e => e.kind === "exit_status" && e.exitCode === 17));
+  assert.ok(!evidence.some(e => e.kind === "gate_result"), "The gate never ran on this attempt");
+
   const { project } = await api("projects", {
     name: "Review", slug: "demo", repoUrl: pathToFileURL(repo).href, requireQaReview: true,
   });
@@ -787,7 +735,7 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
   assert.equal(git("worktree", "list", "--porcelain").match(/^worktree /gm)?.length, 1);
   assert.equal(git("status", "--porcelain"), "");
   await stop(firstGateway);
-  await startGateway();
+  await startGateway({ AIFC_PUBLIC_GATEWAY_URL: bridgeBase });
   const denseReplay = await api(runs + "/" + batch.run.runId + "/analysis");
   assert.deepEqual(new Set(denseReplay.tasks.map(t => t.executor.dialect)), new Set(AGENT_DIALECT_IDS));
   assert.equal(denseReplay.rootCauses.length, 0);
@@ -801,9 +749,17 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
   assert.deepEqual(replay.tasks, report.tasks);
   assert.deepEqual((await api(run + "/state-graph?limit=500")).transitions, transitions);
   assert.deepEqual((await api(failure + "/analysis")).rootCauses, problem.rootCauses);
+  assert.deepEqual((await api(recovery + "/analysis")).rootCauses, workerReport.rootCauses);
+  assert.deepEqual((await api(recovery + "/state-graph")).transitions, workerGraph.transitions);
   assert.deepEqual(JSON.parse(await analyze("run", failed.run.runId, "--json")).rootCauses, problem.rootCauses);
   const page = JSON.parse(await analyze("graph", created.run.runId, "--after", "1", "--limit", "2", "--json"));
   assert.deepEqual(page.transitions, transitions.slice(1, 3));
+  const stream = await analyze("graph", created.run.runId, "--follow", "--after", "1", "--limit", "2", "--json");
+  assert.deepEqual(stream.trim().split("\n").map(line => JSON.parse(line)), transitions.slice(1));
+  const human = await analyze("graph", created.run.runId, "--follow", "--limit", "3");
+  assert.match(human, /起因=#\d+/);
+  assert.match(human, /已完成/);
+  await assert.rejects(analyze("run", created.run.runId, "--follow"), /--follow/);
   await checkExport("recovered", created.run.runId);
   await checkExport("blocked", failed.run.runId);
 });
