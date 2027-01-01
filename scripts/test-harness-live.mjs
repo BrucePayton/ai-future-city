@@ -143,16 +143,27 @@ test("real OpenClaw and Orca hand off work and recover without mixing model sess
   assert.ok(graph.transitions.some(t => t.type === "task" && t.to === "ready" && t.causedBySeq));
   // Only these newly generated histories are examined. Do not log model output.
   const histories = join(home, "agents", "main", "sessions");
-  const sessions = readdirSync(histories).filter(f => f.endsWith(".jsonl")).map(f =>
-    readFileSync(join(histories, f), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line)));
-  const conversation = attempt => {
-    const rows = sessions.filter(items => items.some(m =>
-      m.message?.role === "user" && JSON.stringify(m.message.content).includes(attempt.dispatch.dispatchId)));
-    assert.equal(rows.length, 1, "Expected a model session for this dispatch");
-    assert.ok(rows[0].some(m => m.message?.role === "assistant" && m.message.stopReason !== "error"));
-    return rows[0];
+  const conversation = ({ dispatch }) => {
+    const matches = [];
+    for (const name of readdirSync(histories).filter(f => f.endsWith(".jsonl"))) {
+      const text = readFileSync(join(histories, name), "utf8");
+      // A running instance may still be appending the last line.
+      const rows = text.split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line));
+      const request = rows.findIndex(m => m.message?.role === "user" &&
+        JSON.stringify(m.message.content).includes(dispatch.dispatchId));
+      if (request < 0) continue;
+      const reply = rows.slice(request + 1).find(m => m.message?.role === "assistant");
+      if (!reply) continue;
+      assert.notEqual(reply.message.stopReason, "error", "Model request failed");
+      matches.push(name);
+    }
+    assert.ok(matches.length <= 1, "A dispatch unexpectedly ran in multiple sessions");
+    return matches[0];
   };
-  assert.ok(conversation(first) !== conversation(second), "Independent dispatches shared a model history");
+  const historyFor = job => eventually(() => conversation(job), Boolean, "No model reply for dispatch", 90_000);
+  const firstHistory = await historyFor(first);
+  const secondHistory = await historyFor(second);
+  assert.notEqual(firstHistory, secondHistory, "Independent dispatches shared a model history");
   t.diagnostic("Two model histories, two upstream receipts and one verified Orca handoff");
 
   const problem = await create("Gate failure", [
@@ -196,4 +207,29 @@ test("real OpenClaw and Orca hand off work and recover without mixing model sess
     assert.deepEqual((await api(runs + "/" + result.runId + "/analysis")).rootCauses, result.rootCauses);
   }
   t.diagnostic("Gateway restart: inbound bridge and both clients recovered; evidence unchanged");
+
+  // These are ordinary OpenClaw 'agent' requests. Only the actual model
+  // response proves delivery. The bridge does not supply a worker receipt.
+  const relay = async () => {
+    const { run, tasks } = await api(runs, {
+      title: "OpenClaw inbound", repository: "ai-future-city", baseBranch: "main",
+      tasks: [{ title: "Say hello in one line.", preferredDialect: "openclaw", worktreeMode: "current" }],
+    });
+    const path = runs + "/" + run.runId;
+    const params = { taskId: tasks[0].taskId, nodeId: "inbound" };
+    const mismatch = await api(path + "/dispatches", { ...params, worktreeMode: "new-child" }, 400);
+    assert.equal(mismatch.error.code, "NODE_CAPABILITY_MISMATCH");
+    const job = await api(path + "/dispatches", { ...params, worktreeMode: "current" });
+    assert.equal(job.dispatch.runtimeMode, "live");
+    assert.equal(job.dispatch.worktreeLease.hostLabel, "inbound");
+    const session = await historyFor(job);
+    const attempt = (await api(path + "/analysis")).tasks[0].dispatches[0];
+    assert.equal(attempt.gate.executed, false);
+    assert.equal(attempt.commitSha, undefined);
+    return session;
+  };
+  const left = await relay(), right = await relay();
+  assert.equal(new Set([left, right, firstHistory, secondHistory]).size, 4,
+    "Independent node and bridge dispatches must never reuse a model history");
+  t.diagnostic("Two inbound jobs kept separate histories without fabricating a gate result or commit");
 });

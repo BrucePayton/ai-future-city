@@ -260,12 +260,14 @@ test("OpenClaw chat RPC and current-mode work route to the selected mirror witho
     t.after(() => { engine.dispose(); nodes.closeAll(); });
     await engine.init();
     const routed = [];
+    const requests = [];
     let refuse = false;
     for (const id of ["first", "selected"]) {
       const socket = await join(id, nodes);
       socket.on("message", raw => {
         const req = JSON.parse(raw);
         routed.push([id, req.method, req.params.agentId]);
+        requests.push(req.params);
         if (refuse) {
           send(socket, { type: "res", id: req.id, ok: false, error: { code: "OFFLINE", message: "offline" } });
           return;
@@ -295,6 +297,10 @@ test("OpenClaw chat RPC and current-mode work route to the selected mirror witho
       ["selected", "chat.send", undefined], ["selected", "agent", "main"],
     ]);
     assert.equal(routed[2][1], "agent");
+    assert.equal(requests[0].sessionKey, "shared");
+    assert.notEqual(requests[1].sessionKey, requests[2].sessionKey);
+    assert.ok(requests[1].sessionKey.includes(selected.dispatchId));
+    assert.ok(requests[1].idempotencyKey.includes(selected.dispatchId));
     await assert.rejects(start("first", "new-child"), /worktree/i);
     await assert.rejects(nodes.request("first", "worktree.provision", {}, 150), /CAPABILITY_MISMATCH/);
     refuse = true;
@@ -449,6 +455,14 @@ test("unframed SSE data is bounded even if the server leaves the connection open
     response.write("data: " + "x".repeat(2 * 1024 * 1024));
   });
   await assert.rejects(streamText(proxy), /maximum size/);
+});
+
+test("an SSE terminator with no trailing line break is consumed exactly once", async t => {
+  const proxy = await httpPeer(t, response => {
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end('data: {"choices":[{"delta":{"content":"reply"}}]}\r\n\r\ndata: [DONE]');
+  });
+  assert.equal(await streamText(proxy), "reply");
 });
 
 test("incomplete, empty and failed OpenClaw responses never pass as model output", async t => {

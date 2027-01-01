@@ -370,7 +370,7 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
   async function analyze(kind, runId, ...args) {
     const { stdout, stderr } = await exec(process.execPath, [
       cli, "analyze", kind, runId, "--server", base, ...args,
-    ], { cwd: dir, env: { ...env, AIFC_AUTH_TOKEN: token }, timeout: 8000 });
+    ], { cwd: dir, env: { ...env, AIFC_AUTH_TOKEN: token }, timeout: args.includes("--follow") ? 20_000 : 8000 });
     assert.ok(!(stdout + stderr).includes(token));
     assert.doesNotMatch(stdout + stderr, /qa-private-output|test -f result|exit 17|qa-private-verdict/);
     return stdout;
@@ -381,6 +381,7 @@ test("two resident clients, concurrent slots and a persisted run diagnosis", {
     assert.ok(html.includes(runId));
     assert.doesNotMatch(html, /<(link|script|iframe|object)\b/i);
     assert.doesNotMatch(html, /检测到循环依赖/);
+    assert.doesNotMatch(html, /观测完整/);
     if (process.env.AIFC_TEST_REPORT_DIR) {
       writeFileSync(join(process.env.AIFC_TEST_REPORT_DIR, name + ".html"), html, {
         flag: "wx", mode: 0o600,

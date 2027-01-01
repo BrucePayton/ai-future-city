@@ -554,7 +554,7 @@ async function followStateGraph(
     if (page.hasMore) continue;
     if (page.runStatus === "completed" || page.runStatus === "failed") {
       if (!json) {
-        await writeLine(`运行已结束，可复盘: aifc-node analyze run ${cleanTerm(page.runId)} --html`);
+        await writeLine("运行已结束，可用 aifc-node analyze run <runId> --html 导出复盘。");
       }
       return;
     }

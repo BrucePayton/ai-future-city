@@ -146,11 +146,6 @@ export class OpenClawOpenAIProxy {
           if (delta) yield delta;
           if (sawDone) break;
         }
-        for (const line of buf ? buf.split(/\r\n|\n|\r/u) : []) {
-          const delta = onLine(line);
-          if (delta) yield delta;
-          if (sawDone) break;
-        }
         if (!sawDone && (dataLines.length > 0 || eventType)) {
           const delta = flush();
           if (delta) yield delta;

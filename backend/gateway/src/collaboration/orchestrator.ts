@@ -2873,13 +2873,15 @@ export class OrchestrationRuntimeEngine {
           dispatches: this.dispatches.values(),
         });
         try {
+          // Orchestration attempts must have distinct upstream sessions and idempotency keys.
+          const exchangeId = `aifc-${run.runId}-${dispatchId}`;
           await this.openClaw!.dispatchTask({
-            workspaceId: run.workspaceId,
+            workspaceId: exchangeId,
             assistantId: inboundTargetId
               ? input.assistantId
               : dispatch.assistantId,
             ...(inboundTargetId ? { inboundTargetId } : {}),
-            taskId: task.taskId,
+            taskId: exchangeId,
             prompt: `[Task ${task.taskId} | Dispatch ${dispatchId}]\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}${
               upstreamOpenClawSection ? `\n\n${upstreamOpenClawSection}` : ""
             }${extraPromptContext ? `\n\n${extraPromptContext}` : ""}${

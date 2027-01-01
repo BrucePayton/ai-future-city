@@ -1477,7 +1477,7 @@ export function renderRunReport(report: RunAnalysis): string {
   }
   const obsSummaryLine = obsParts.length
     ? `<div class="prog-warn">${obsParts.join(" · ")}</div>`
-    : `<div class="concl-sub">观测完整（缺失分片 0 / 截断分片 0） · 无待清理工作树</div>`;
+    : `<div class="concl-sub">未检测到日志缺口 · 未发现待清理工作树</div>`;
 
   const depEdgeCount = dagEdges.filter((e) => e.kind === "depends_on").length;
   const delEdgeCount = dagEdges.length - depEdgeCount;
