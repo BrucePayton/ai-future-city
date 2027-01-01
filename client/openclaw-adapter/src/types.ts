@@ -106,8 +106,12 @@ export type DispatchTaskParams = {
 export type ChatEventPayload = {
   sessionKey?: string;
   runId?: string;
+  seq?: number;
   state?: string;
   message?: unknown;
+  errorMessage?: string;
+  error?: unknown;
+  stopReason?: string;
 };
 
 export type ChatSendParams = {

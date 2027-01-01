@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { parseArgs } from "node:util";
 import {
   STATE_GRAPH_MAX_LIMIT,
@@ -20,6 +21,7 @@ import {
   type RunRootCauseCategory,
   type RunRootCauseConfidence,
   type RunStateGraph,
+  type RunTransition,
   type RunTransitionType,
 } from "@aifc/protocol";
 import type { Gateway } from "./bot-home.js";
@@ -28,7 +30,7 @@ import { renderRunReport } from "./run-report.js";
 
 export const analyzeUsage = [
   "  aifc-node analyze run <runId> [--json | --html] [--server <http-url>] [--token <jwt>] [--home <dir>]",
-  "  aifc-node analyze graph <runId> [--after <n>] [--limit <n>] [--json] [--server <http-url>] [--token <jwt>] [--home <dir>]",
+  "  aifc-node analyze graph <runId> [--follow] [--after <n>] [--limit <n>] [--json] [--server <http-url>] [--token <jwt>] [--home <dir>]",
 ].join("\n");
 
 const runStatusLabels: Record<OrchestrationRunStatus, string> = {
@@ -128,6 +130,7 @@ function parseAnalyzeArgs(args: string[]) {
       options: {
         json: { type: "boolean" },
         html: { type: "boolean" },
+        follow: { type: "boolean" },
         after: { type: "string" },
         limit: { type: "string" },
         server: { type: "string" },
@@ -413,6 +416,34 @@ export function formatRunAnalysis(data: RunAnalysis): string {
   return lines.join("\n");
 }
 
+function formatTransitionLine(tr: RunTransition): string {
+  const safeType = isRunTransitionType(tr.type) ? tr.type : cleanTerm(tr.type);
+  const entity = isRunTransitionType(tr.type) ? transitionTypeLabels[tr.type] : safeType;
+  const scope: string[] = [];
+  if (typeof tr.taskId === "string" && tr.taskId) scope.push(`任务=${cleanTerm(tr.taskId)}`);
+  if (typeof tr.dispatchId === "string" && tr.dispatchId)
+    scope.push(`派单=${cleanTerm(tr.dispatchId)}`);
+  if (typeof tr.nodeId === "string" && tr.nodeId) {
+    const host =
+      typeof tr.hostType === "string" && tr.hostType
+        ? isNodeHostType(tr.hostType)
+          ? tr.hostType
+          : cleanTerm(tr.hostType)
+        : "";
+    scope.push(`执行节点=${cleanTerm(tr.nodeId)}${host ? `(${host})` : ""}`);
+  }
+  const leaseToken = optNum(tr.leaseToken);
+  if (leaseToken !== undefined) scope.push(`租约=#${leaseToken}`);
+  const causedBySeq = optNum(tr.causedBySeq);
+  if (causedBySeq !== undefined) scope.push(`起因=#${causedBySeq}`);
+  const evList = Array.isArray(tr.evidence) ? tr.evidence : [];
+  const evidence = evList.length
+    ? ` | 证据标识=${evList.map(formatEvidence).join(", ")}`
+    : "";
+  const scopeText = scope.length ? ` | ${scope.join(" ")}` : "";
+  return `  - #${num(tr.seq)} [${entity}/${safeType}] ${tr.from != null ? cleanTerm(tr.from) : "∅"} -> ${cleanTerm(tr.to)} | 触发=${cleanTerm(tr.trigger)}${scopeText}${evidence}`;
+}
+
 export function formatRunStateGraph(graph: RunStateGraph): string {
   assertValidStateGraph(graph);
   const nodes = new Set<string>();
@@ -440,36 +471,95 @@ export function formatRunStateGraph(graph: RunStateGraph): string {
     lines.push("  暂无状态跃迁记录");
   } else {
     for (const tr of graph.transitions) {
-      const safeType = isRunTransitionType(tr.type) ? tr.type : cleanTerm(tr.type);
-      const entity = isRunTransitionType(tr.type) ? transitionTypeLabels[tr.type] : safeType;
-      const scope: string[] = [];
-      if (typeof tr.taskId === "string" && tr.taskId) scope.push(`任务=${cleanTerm(tr.taskId)}`);
-      if (typeof tr.dispatchId === "string" && tr.dispatchId)
-        scope.push(`派单=${cleanTerm(tr.dispatchId)}`);
-      if (typeof tr.nodeId === "string" && tr.nodeId) {
-        const host =
-          typeof tr.hostType === "string" && tr.hostType
-            ? isNodeHostType(tr.hostType)
-              ? tr.hostType
-              : cleanTerm(tr.hostType)
-            : "";
-        scope.push(`执行节点=${cleanTerm(tr.nodeId)}${host ? `(${host})` : ""}`);
-      }
-      const leaseToken = optNum(tr.leaseToken);
-      if (leaseToken !== undefined) scope.push(`租约=#${leaseToken}`);
-      const causedBySeq = optNum(tr.causedBySeq);
-      if (causedBySeq !== undefined) scope.push(`起因=#${causedBySeq}`);
-      const evList = Array.isArray(tr.evidence) ? tr.evidence : [];
-      const evidence = evList.length
-        ? ` | 证据标识=${evList.map(formatEvidence).join(", ")}`
-        : "";
-      const scopeText = scope.length ? ` | ${scope.join(" ")}` : "";
-      lines.push(
-        `  - #${num(tr.seq)} [${entity}/${safeType}] ${tr.from != null ? cleanTerm(tr.from) : "∅"} -> ${cleanTerm(tr.to)} | 触发=${cleanTerm(tr.trigger)}${scopeText}${evidence}`,
-      );
+      lines.push(formatTransitionLine(tr));
     }
   }
   return lines.join("\n");
+}
+
+function isKnownRunStatus(s: unknown): s is OrchestrationRunStatus {
+  return typeof s === "string" && Object.prototype.hasOwnProperty.call(runStatusLabels, s);
+}
+
+function assertValidFollowPage(graph: unknown, runId: string, cursor: number): RunStateGraph {
+  assertValidStateGraph(graph);
+  if (
+    graph.runId !== runId ||
+    !isKnownRunStatus(graph.runStatus) ||
+    typeof graph.hasMore !== "boolean" ||
+    graph.after !== cursor ||
+    !Number.isSafeInteger(graph.nextSeq)
+  ) {
+    throw Error("Invalid RunStateGraph payload");
+  }
+  if (graph.transitions.length === 0) {
+    if (graph.hasMore || graph.nextSeq !== cursor) throw Error("Invalid RunStateGraph payload");
+    return graph;
+  }
+  let prev = cursor;
+  for (const tr of graph.transitions) {
+    if (!tr || typeof tr !== "object" || !Number.isSafeInteger(tr.seq) || tr.seq <= prev) {
+      throw Error("Invalid RunStateGraph payload");
+    }
+    prev = tr.seq;
+  }
+  if (graph.nextSeq !== prev) throw Error("Invalid RunStateGraph payload");
+  return graph;
+}
+
+async function writeLine(line: string): Promise<void> {
+  if (!process.stdout.write(`${line}\n`)) {
+    await once(process.stdout, "drain");
+  }
+}
+
+async function followStateGraph(
+  api: Gateway,
+  runId: string,
+  encodedRunId: string,
+  initialAfter: number,
+  limit: number | undefined,
+  json: boolean,
+): Promise<void> {
+  let cursor = initialAfter;
+  let lastStatus: OrchestrationRunStatus | undefined;
+  let printedHeader = false;
+
+  for (;;) {
+    const query = new URLSearchParams({ after: String(cursor) });
+    if (limit !== undefined) query.set("limit", String(limit));
+    const page = assertValidFollowPage(
+      await api<RunStateGraph>(`/api/orchestration/runs/${encodedRunId}/state-graph?${query.toString()}`),
+      runId,
+      cursor,
+    );
+
+    if (!json) {
+      if (!printedHeader) {
+        await writeLine(`实时状态演进图: ${cleanTerm(page.runId)}`);
+        printedHeader = true;
+      }
+      if (page.runStatus !== lastStatus) {
+        const safeStatus = cleanTerm(page.runStatus);
+        await writeLine(`运行状态: ${runStatusLabels[page.runStatus]} (${safeStatus})`);
+        lastStatus = page.runStatus;
+      }
+    }
+
+    for (const tr of page.transitions) {
+      await writeLine(json ? JSON.stringify(tr) : formatTransitionLine(tr));
+    }
+    cursor = page.nextSeq;
+
+    if (page.hasMore) continue;
+    if (page.runStatus === "completed" || page.runStatus === "failed") {
+      if (!json) {
+        await writeLine(`运行已结束，可复盘: aifc-node analyze run ${cleanTerm(page.runId)} --html`);
+      }
+      return;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+  }
 }
 
 export async function runAnalyze(
@@ -492,6 +582,7 @@ export async function runAnalyze(
   let after: number | undefined;
   let limit: number | undefined;
   if (sub === "run") {
+    if (v.follow) throw Error("--follow is only supported for analyze graph");
     if (v.after !== undefined || v.limit !== undefined)
       throw Error("--after and --limit are only supported for analyze graph");
   } else {
@@ -551,6 +642,11 @@ export async function runAnalyze(
           ? JSON.stringify(analysis, null, 2)
           : formatRunAnalysis(analysis),
     );
+    return;
+  }
+
+  if (v.follow) {
+    await followStateGraph(api, runId, encodedRunId, after ?? 0, limit, Boolean(v.json));
     return;
   }
 

@@ -272,6 +272,43 @@ interface AttemptFailureClassification {
   remediation: string;
 }
 
+function isPreGateAbortAttempt(
+  d: PersistedWorkerDispatch,
+  dispMails: readonly OrchestrationMail[],
+  dispNy: readonly NeedsYouItem[],
+): boolean {
+  if (
+    d.status === "closed" ||
+    d.harness?.gatePassed === true ||
+    d.harness?.verifiedAt !== undefined ||
+    sanitizeCommitSha(d.harness?.commitSha) !== undefined
+  ) {
+    return false;
+  }
+  const reason = sanitizeFailureReason(d.harness?.failureReason);
+  if (
+    reason !== undefined &&
+    reason !== "gate_failed" &&
+    reason !== "review_rejected" &&
+    reason !== "merge_conflict"
+  ) {
+    return true;
+  }
+  if (d.harness?.gatePassed === false || reason === "gate_failed") {
+    return false;
+  }
+  const hasExitedEscalation = dispMails.some(
+    (m) =>
+      m.type === "escalation" &&
+      (m.stopReason === "exited" || m.stopReason === "lost"),
+  );
+  const hasExitedNy = dispNy.some(
+    (ny) =>
+      ny.reason === "worker_exited" || ny.reason === "liveness_unverifiable",
+  );
+  return hasExitedEscalation || hasExitedNy;
+}
+
 export function analyzeRunSnapshot(
   snapshot: PersistedRunSnapshot,
   transitions: readonly RunTransition[] = [],
@@ -440,25 +477,51 @@ export function analyzeRunSnapshot(
         (task.spec?.requiredEvidence &&
           task.spec.requiredEvidence.length > 0) ||
         task.receipt?.gateCommand?.trim() ||
-        taskDispatches.some((d) => d.harness?.gatePassed !== undefined),
+        taskDispatches.some(
+          (d) =>
+            d.harness?.gatePassed !== undefined &&
+            !isPreGateAbortAttempt(
+              d,
+              mailsByDispatch.get(d.dispatchId) ?? [],
+              needsYouByDispatch.get(d.dispatchId) ?? [],
+            ),
+        ),
     );
 
     // Identify which single dispatch (if any) produced `task.receipt`
     let receiptOwnerDispatchId: string | undefined;
     if (task.receipt) {
       const verifiedAt = task.receipt.verifiedAt;
-      for (let i = taskDispatches.length - 1; i >= 0; i--) {
-        const candidate = taskDispatches[i];
+      const receiptSha = sanitizeCommitSha(task.receipt.commitSha);
+      const eligible = taskDispatches.filter(
+        (candidate) =>
+          candidate.status !== "working" &&
+          candidate.status !== "preempted" &&
+          candidate.status !== "lost" &&
+          !isPreGateAbortAttempt(
+            candidate,
+            mailsByDispatch.get(candidate.dispatchId) ?? [],
+            needsYouByDispatch.get(candidate.dispatchId) ?? [],
+          ),
+      );
+      for (let i = eligible.length - 1; i >= 0; i--) {
+        const candidate = eligible[i]!;
         if (
-          candidate.status === "working" ||
-          candidate.status === "preempted" ||
-          candidate.status === "lost"
+          (verifiedAt > 0 && candidate.harness?.verifiedAt === verifiedAt) ||
+          (receiptSha !== undefined &&
+            sanitizeCommitSha(candidate.harness?.commitSha) === receiptSha)
         ) {
-          continue;
-        }
-        if (verifiedAt <= 0 || candidate.startedAt <= verifiedAt) {
           receiptOwnerDispatchId = candidate.dispatchId;
           break;
+        }
+      }
+      if (!receiptOwnerDispatchId) {
+        for (let i = eligible.length - 1; i >= 0; i--) {
+          const candidate = eligible[i]!;
+          if (verifiedAt <= 0 || candidate.startedAt <= verifiedAt) {
+            receiptOwnerDispatchId = candidate.dispatchId;
+            break;
+          }
         }
       }
     }
@@ -582,16 +645,16 @@ export function analyzeRunSnapshot(
         (m) => m.type === "escalation" && m.stopReason === "gate_failed",
       );
       const workerDoneMail = dispMails.find((m) => m.type === "worker_done");
-      const preGateAbort =
-        failureReason !== undefined &&
-        failureReason !== "gate_failed" &&
-        failureReason !== "review_rejected" &&
-        failureReason !== "merge_conflict" &&
-        d.harness?.verifiedAt === undefined &&
-        d.harness?.commitSha === undefined;
+      const dispNy = needsYouByDispatch.get(d.dispatchId) ?? [];
+      const preGateAbort = isPreGateAbortAttempt(d, dispMails, dispNy);
 
       let gate: RunGateStatus;
-      if (d.harness?.gatePassed !== undefined && !preGateAbort) {
+      if (preGateAbort) {
+        gate = {
+          configured: gateConfigured,
+          executed: false,
+        };
+      } else if (d.harness?.gatePassed !== undefined) {
         gate = {
           configured: true,
           executed: true,
@@ -650,7 +713,9 @@ export function analyzeRunSnapshot(
           configured: true,
           executed: true,
           passed: false,
-          exitCode: d.harness?.exitCode ?? 1,
+          ...(d.harness?.exitCode !== undefined
+            ? { exitCode: d.harness.exitCode }
+            : {}),
           verifiedAt: d.harness?.verifiedAt ?? gateFailedMail.createdAt,
         };
       } else {
@@ -662,8 +727,10 @@ export function analyzeRunSnapshot(
 
       const commitSha =
         sanitizeCommitSha(d.harness?.commitSha) ??
-        sanitizeCommitSha(transitionGateEv?.commitSha) ??
-        (receiptOwnerDispatchId === d.dispatchId
+        (!preGateAbort
+          ? sanitizeCommitSha(transitionGateEv?.commitSha)
+          : undefined) ??
+        (!preGateAbort && receiptOwnerDispatchId === d.dispatchId
           ? sanitizeCommitSha(task.receipt?.commitSha)
           : undefined);
 
@@ -713,7 +780,11 @@ export function analyzeRunSnapshot(
           ? sanitizeFailureReason(
               dispTrs
                 .flatMap((tr) => tr.evidence)
-                .find((ev) => ev.reasonCode !== undefined)?.reasonCode,
+                .find(
+                  (ev) =>
+                    ev.reasonCode !== undefined &&
+                    (!preGateAbort || ev.reasonCode !== "gate_failed"),
+                )?.reasonCode,
             ) ??
             (d.status === "preempted"
               ? "preempted"
@@ -1461,9 +1532,14 @@ function classifyFailedAttempt(params: {
 
   const trEvidences = dispTrs.flatMap((tr) => tr.evidence);
   const reason = sanitizeFailureReason(rawDispatch.harness?.failureReason);
+  const preGateAbort = isPreGateAbortAttempt(rawDispatch, dispMails, dispNy);
   const exitCode =
     rawDispatch.harness?.exitCode ??
-    trEvidences.find((ev) => ev.exitCode !== undefined)?.exitCode;
+    trEvidences.find(
+      (ev) =>
+        ev.exitCode !== undefined &&
+        (!preGateAbort || ev.kind !== "gate_result"),
+    )?.exitCode;
   const escalationStopReason = dispMails.find(
     (m) => m.type === "escalation" && m.stopReason !== undefined,
   )?.stopReason;
@@ -1474,10 +1550,11 @@ function classifyFailedAttempt(params: {
 
   // 1. Merge conflict (gate passed, auto-merge conflicted)
   if (
-    mergeConflictNy ||
-    mergeConflictTrEv ||
-    reason === "merge_conflict" ||
-    (receiptOwnerDispatchId === dispatchId && task.receipt?.merged === false)
+    !preGateAbort &&
+    (mergeConflictNy ||
+      mergeConflictTrEv ||
+      reason === "merge_conflict" ||
+      (receiptOwnerDispatchId === dispatchId && task.receipt?.merged === false))
   ) {
     const ev: RunEvidence[] = [
       {
@@ -1531,6 +1608,9 @@ function classifyFailedAttempt(params: {
     const reviewedSha =
       sanitizeCommitSha(rawDispatch.harness?.reviewedCommitSha) ??
       projected.commitSha;
+    const reviewNy = dispNy.find(
+      (ny) => ny.reason === "rework_exhausted" || ny.reason === "policy_gate",
+    );
     return {
       category: "review_rejected",
       confidence: "high",
@@ -1545,6 +1625,19 @@ function classifyFailedAttempt(params: {
           ...(reviewedSha ? { commitSha: reviewedSha } : {}),
           observedAt: projected.updatedAt,
         },
+        ...(reviewNy
+          ? [
+              {
+                kind: "needs_you" as const,
+                taskId,
+                dispatchId,
+                itemId: reviewNy.itemId,
+                mailId: reviewNy.mailId,
+                reasonCode: reviewNy.reason,
+                observedAt: reviewNy.createdAt,
+              },
+            ]
+          : []),
       ]),
       remediation: buildRemediation("review_rejected"),
     };
@@ -1606,7 +1699,7 @@ function classifyFailedAttempt(params: {
     projected.liveness === "unverifiable" ||
     reason === "node_offline" ||
     reason === "lost" ||
-    escalationStopReason === "lost" ||
+    (!reason && escalationStopReason === "lost") ||
     lostNy
   ) {
     const ev: RunEvidence[] = [
@@ -1704,7 +1797,7 @@ function classifyFailedAttempt(params: {
   if (
     reason === "sandbox_blocked" ||
     reason === "policy_blocked" ||
-    escalationStopReason === "policy_blocked"
+    (!reason && escalationStopReason === "policy_blocked")
   ) {
     return {
       category: "policy_blocked",
@@ -1790,15 +1883,59 @@ function classifyFailedAttempt(params: {
     };
   }
 
+  if (
+    reason === "process_exited" ||
+    reason === "internal_error" ||
+    reason === "worker_exited" ||
+    reason === "exited"
+  ) {
+    const exitedNy = dispNy.find(
+      (ny) => ny.reason === "worker_exited" || ny.reason === "rework_exhausted",
+    );
+    return {
+      category: "worker_exited",
+      confidence: "high",
+      evidence: dedupeEvidence([
+        {
+          kind: "exit_status",
+          ...(terminalSeq !== undefined ? { transitionSeq: terminalSeq } : {}),
+          taskId,
+          dispatchId,
+          ...(nodeId ? { nodeId } : {}),
+          ...(leaseToken !== undefined ? { leaseToken } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          reasonCode: reason,
+          observedAt: projected.updatedAt,
+        },
+        ...(exitedNy
+          ? [
+              {
+                kind: "needs_you" as const,
+                taskId,
+                dispatchId,
+                itemId: exitedNy.itemId,
+                mailId: exitedNy.mailId,
+                reasonCode: exitedNy.reason,
+                observedAt: exitedNy.createdAt,
+              },
+            ]
+          : []),
+        ...logSignalEvidence,
+      ]),
+      remediation: buildRemediation("worker_exited"),
+    };
+  }
+
   // 7. Verification gate failure
   const gateNy = dispNy.find(
     (ny) => ny.reason === "gate_failed" || ny.reason === "rework_exhausted",
   );
   if (
-    (projected.gate.executed && projected.gate.passed === false) ||
-    reason === "gate_failed" ||
-    escalationStopReason === "gate_failed" ||
-    gateNy
+    !preGateAbort &&
+    ((projected.gate.executed && projected.gate.passed === false) ||
+      reason === "gate_failed" ||
+      escalationStopReason === "gate_failed" ||
+      gateNy)
   ) {
     const ev: RunEvidence[] = [
       {

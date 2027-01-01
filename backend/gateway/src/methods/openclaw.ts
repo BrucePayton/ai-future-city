@@ -107,10 +107,14 @@ export function createOpenClawMethods(deps: {
         typeof payload.message === "string" ? payload.message : "Hello from AIFutureCity.";
       const taskPrice = typeof payload.taskPrice === "number" ? payload.taskPrice : undefined;
 
+      const explicitAssistantId =
+        typeof payload.assistantId === "string" && payload.assistantId.trim()
+          ? payload.assistantId.trim()
+          : undefined;
       const policyAssistantId = assistantIdFromSessionOrDefault(
         deps.openClaw,
         sessionKey,
-        typeof payload.assistantId === "string" ? payload.assistantId : undefined,
+        explicitAssistantId,
       );
       const name = deps.devices.get(policyAssistantId)?.name ?? policyAssistantId;
       const config = deps.assistantConfig.getOrDefault(policyAssistantId, name);
@@ -136,6 +140,7 @@ export function createOpenClawMethods(deps: {
         message: augmented,
         idempotencyKey:
           typeof payload.idempotencyKey === "string" ? payload.idempotencyKey : undefined,
+        ...(explicitAssistantId ? { assistantId: explicitAssistantId } : {}),
       };
 
       let reply: unknown;

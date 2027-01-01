@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join, isAbsolute } from "node:path";
 import { execFile } from "node:child_process";
@@ -9,7 +10,7 @@ const drivers = [
   ["codex", "codex", "exec", "--"],
   ["gemini", "gemini", "-p"],
   ["antigravity", "agy", "-p"],
-  ["openclaw", "openclaw", "agent", "--agent", "main", "--message"],
+  ["openclaw", "openclaw", "agent", "--message"],
   ["aider", "aider", "--message"],
   ["deepseek-harness", "dsh", "headless"],
 ] as const satisfies ReadonlyArray<readonly [AgentDialectId, string, ...string[]]>;
@@ -75,5 +76,7 @@ export function resolveDriverCommand(
   const driver = drivers.find(([id]) => id === dialect);
   if (!driver) throw Error("No driver for " + dialect);
   const [, command, ...args] = driver;
-  return { command, args: [...args, prompt], env, script: undefined };
+  const driverArgs =
+    dialect === "openclaw" ? ["agent", "--session-id", randomUUID(), "--message"] : args;
+  return { command, args: [...driverArgs, prompt], env, script: undefined };
 }

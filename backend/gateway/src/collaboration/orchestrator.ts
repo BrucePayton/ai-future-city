@@ -2076,6 +2076,9 @@ export class OrchestrationRuntimeEngine {
         const onlineNodes = this.nodeBridge.listOnlineNodes({
           tenantId: tenant,
         });
+        const realNodes = onlineNodes.filter(
+          (n) => !this.nodeBridge!.isLegacyInbound(n.nodeId),
+        );
         const hasExplicitRepo =
           Boolean(project) ||
           Boolean(input.repoRoot && input.repoRoot.trim()) ||
@@ -2084,23 +2087,25 @@ export class OrchestrationRuntimeEngine {
         const candidateRepo =
           (input.repoRoot && input.repoRoot.trim()) ||
           (hasExplicitRepo ? run.repository : undefined);
-        const best = pickBestNode(
-          {
-            ...task,
-            preferredDialect: agentDialect,
-            priority: effectivePriority,
-            worktreeMode: requestedMode,
-          },
-          onlineNodes,
-          {
-            tenantId: tenant,
-            repoRoot: candidateRepo,
-            project,
-            grantFor,
-            bot,
-            excludeNodeIds: input.excludeNodeIds,
-          },
-        );
+        const pickCandidate = (pool: typeof onlineNodes) =>
+          pickBestNode(
+            {
+              ...task,
+              preferredDialect: agentDialect,
+              priority: effectivePriority,
+              worktreeMode: requestedMode,
+            },
+            pool,
+            {
+              tenantId: tenant,
+              repoRoot: candidateRepo,
+              project,
+              grantFor,
+              bot,
+              excludeNodeIds: input.excludeNodeIds,
+            },
+          );
+        const best = pickCandidate(realNodes) ?? pickCandidate(onlineNodes);
         if (best) {
           targetNodeId = best.nodeId;
         } else if (!project && effectivePriority !== "idle") {
@@ -2145,7 +2150,11 @@ export class OrchestrationRuntimeEngine {
             return true;
           });
           if (fallbackCandidates.length > 0 && !bot?.paused) {
-            targetNodeId = fallbackCandidates[0]!.nodeId;
+            const preferredFallback =
+              fallbackCandidates.find(
+                (n) => !this.nodeBridge!.isLegacyInbound(n.nodeId),
+              ) ?? fallbackCandidates[0]!;
+            targetNodeId = preferredFallback.nodeId;
           }
         }
 
@@ -2203,6 +2212,10 @@ export class OrchestrationRuntimeEngine {
         targetNodeId && this.nodeBridge
           ? this.nodeBridge.getNode(targetNodeId)
           : undefined;
+      const inboundTargetId =
+        targetNodeId && this.nodeBridge?.isLegacyInbound(targetNodeId)
+          ? targetNodeId
+          : undefined;
       const isNegotiatedHarnessNode =
         targetNodeSummary?.capabilities.harnessVersion === 1;
       const mode = resolveEffectiveWorktreeMode(requestedMode, {
@@ -2221,9 +2234,24 @@ export class OrchestrationRuntimeEngine {
       if (queuedReworkContext) {
         this.pendingReworkPrompts.delete(task.taskId);
       }
+      const persistedReworkContext =
+        !input.promptContext &&
+        !queuedReworkContext &&
+        (task.reworkCount ?? 0) > 0
+          ? [...(this.mailbox.get(run.runId) ?? [])]
+              .reverse()
+              .find(
+                (m) =>
+                  m.taskId === task.taskId &&
+                  m.type === "escalation" &&
+                  typeof m.body === "string" &&
+                  m.body.startsWith("[AUTO-QA REWORK"),
+              )?.body
+          : undefined;
       const extraPromptContext =
         input.promptContext ??
         queuedReworkContext ??
+        persistedReworkContext ??
         (task.reviewStatus === "changes_requested"
           ? task.reviewFeedback
           : undefined);
@@ -2299,7 +2327,7 @@ export class OrchestrationRuntimeEngine {
       }
 
       // Path A: Real execution over `/ws/node-bridge`
-      if (targetNodeId && this.nodeBridge) {
+      if (targetNodeId && !inboundTargetId && this.nodeBridge) {
         const nodeSummary = this.nodeBridge.getNode(targetNodeId);
         if (!nodeSummary || !this.nodeBridge.isConnected(targetNodeId)) {
           throw new Error(
@@ -2757,10 +2785,28 @@ export class OrchestrationRuntimeEngine {
       }
 
       // Path B: Legacy OpenClaw or explicit simulated fallback (never silently fakes a commitSha)
+      if (inboundTargetId) {
+        if (
+          !this.nodeBridge?.isConnected(inboundTargetId) ||
+          !this.openClaw?.isEnabled()
+        ) {
+          throw new Error(
+            `NODE_OFFLINE: Legacy OpenClaw inbound node "${inboundTargetId}" is offline or OpenClaw service is disabled.`,
+          );
+        }
+        if (input.allowSimulated || agentDialect !== "openclaw") {
+          throw new TeamError(
+            400,
+            "NODE_CAPABILITY_MISMATCH",
+            `Legacy OpenClaw inbound node "${inboundTargetId}" requires live openclaw dialect execution.`,
+          );
+        }
+      }
       const canTryOpenClaw = Boolean(
-        !input.allowSimulated &&
-          this.openClaw?.isEnabled() &&
-          agentDialect === "openclaw",
+        inboundTargetId ||
+          (!input.allowSimulated &&
+            this.openClaw?.isEnabled() &&
+            agentDialect === "openclaw"),
       );
       let runtimeMode: OrchestrationRuntimeMode = canTryOpenClaw
         ? "live"
@@ -2779,9 +2825,11 @@ export class OrchestrationRuntimeEngine {
         worktreePath,
         baseRef: run.baseBranch,
         hostPlacement,
-        hostLabel: canTryOpenClaw
-          ? "openclaw-live-bridge"
-          : "simulated-no-live-node",
+        hostLabel: inboundTargetId
+          ? inboundTargetId
+          : canTryOpenClaw
+            ? "openclaw-live-bridge"
+            : "simulated-no-live-node",
         status: "active",
         createdAt: now,
       };
@@ -2791,7 +2839,7 @@ export class OrchestrationRuntimeEngine {
         dispatchId,
         runId: run.runId,
         taskId: task.taskId,
-        assistantId: input.assistantId || "local-openclaw-001",
+        assistantId: input.assistantId || inboundTargetId || "local-openclaw-001",
         runtimeMode,
         agentDialect,
         effort: input.effort ?? "high",
@@ -2827,7 +2875,10 @@ export class OrchestrationRuntimeEngine {
         try {
           await this.openClaw!.dispatchTask({
             workspaceId: run.workspaceId,
-            assistantId: dispatch.assistantId,
+            assistantId: inboundTargetId
+              ? input.assistantId
+              : dispatch.assistantId,
+            ...(inboundTargetId ? { inboundTargetId } : {}),
             taskId: task.taskId,
             prompt: `[Task ${task.taskId} | Dispatch ${dispatchId}]\nTarget: ${task.spec.target}\nDeliverable: ${task.spec.deliverable}${
               upstreamOpenClawSection ? `\n\n${upstreamOpenClawSection}` : ""
@@ -2836,6 +2887,9 @@ export class OrchestrationRuntimeEngine {
             }`,
           });
         } catch (err) {
+          if (inboundTargetId) {
+            throw err;
+          }
           runtimeMode = "simulated";
           dispatch.runtimeMode = "simulated";
           dispatch.harness = undefined;
@@ -3409,15 +3463,21 @@ export class OrchestrationRuntimeEngine {
             DEFAULT_MAX_REWORK_ATTEMPTS;
 
           if (!isPolicyOrNonRetryable && currentRework < maxRework) {
+            const configuredGateCommand =
+              task!.spec.gateCommand?.trim() || undefined;
             await this.triggerAutoRework({
               run: run!,
               task: task!,
               failedDispatch: owner,
-              gateCommand:
-                task!.spec.gateCommand ||
-                task!.spec.requiredEvidence[0] ||
-                "pnpm typecheck && pnpm build",
-              exitCode: data.exitCode ?? 1,
+              cause: "worker_exited",
+              ...(configuredGateCommand
+                ? { gateCommand: configuredGateCommand }
+                : {}),
+              ...(typeof data.exitCode === "number" &&
+              Number.isFinite(data.exitCode)
+                ? { exitCode: data.exitCode }
+                : {}),
+              failureReason: whitelistedReason ?? "worker_exited",
               summary: `[${data.reason}] ${data.detail}`,
               onPersistedAck: sendAcceptedAck,
             });
@@ -3438,6 +3498,28 @@ export class OrchestrationRuntimeEngine {
             dispatchId: data.dispatchId,
             stopReason,
             detail,
+          });
+          await this.emitAudit({
+            tenantId: runTenant,
+            category: "dispatch",
+            action: "dispatch.failed",
+            severity: "error",
+            actorId: owner.nodeId || nodeId,
+            runId: owner.runId,
+            taskId: owner.taskId,
+            dispatchId: owner.dispatchId,
+            nodeId: owner.nodeId || nodeId,
+            summary: `Dispatch "${owner.dispatchId}" failed before verification gate (${data.reason}) after ${currentRework}/${maxRework} rework attempts: ${data.detail}`,
+            metadata: {
+              reason: whitelistedReason ?? data.reason,
+              gateExecuted: false,
+              ...(typeof data.exitCode === "number" &&
+              Number.isFinite(data.exitCode)
+                ? { exitCode: data.exitCode }
+                : {}),
+              reworkCount: currentRework,
+              maxReworkAttempts: maxRework,
+            },
           });
           sendAcceptedAck();
         } catch (err) {
@@ -4972,8 +5054,11 @@ export class OrchestrationRuntimeEngine {
     run: PersistedOrchestrationRun;
     task: OrchestrationTask;
     failedDispatch: PersistedWorkerDispatch;
-    gateCommand: string;
-    exitCode: number;
+    cause?: "gate_failed" | "worker_exited" | "changes_requested";
+    gateCommand?: string;
+    exitCode?: number;
+    failureReason?: string;
+    reviewedCommitSha?: string;
     summary: string;
     openBlockers?: string[];
     onPersistedAck?: () => void;
@@ -4990,9 +5075,50 @@ export class OrchestrationRuntimeEngine {
         DEFAULT_MAX_REWORK_ATTEMPTS;
       const nextRework = currentRework + 1;
 
+      const cause =
+        params.cause ??
+        (task.reviewStatus === "changes_requested" ||
+        failedDispatch.harness?.verdict === "changes_requested"
+          ? "changes_requested"
+          : "gate_failed");
+      const gateExecuted = cause !== "worker_exited";
+      const effectiveFailureReason =
+        sanitizeDispatchFailureReason(
+          params.failureReason ?? failedDispatch.harness?.failureReason,
+        ) ?? "worker_exited";
+      const reworkReason =
+        cause === "changes_requested"
+          ? "changes_requested"
+          : cause === "worker_exited"
+            ? effectiveFailureReason
+            : "gate_failed";
+      const validExitCode =
+        typeof params.exitCode === "number" && Number.isFinite(params.exitCode)
+          ? params.exitCode
+          : undefined;
+      const trimmedGateCommand =
+        typeof params.gateCommand === "string" && params.gateCommand.trim()
+          ? params.gateCommand.trim()
+          : undefined;
+
       failedDispatch.status = "exited";
       failedDispatch.liveness = "confirmed_exited";
-      failedDispatch.lastOutputSnippet = `Auto-QA rework #${nextRework}/${maxRework} triggered (${params.gateCommand} exitCode=${params.exitCode})`;
+      failedDispatch.lastOutputSnippet =
+        cause === "worker_exited"
+          ? `Auto-QA rework #${nextRework}/${maxRework} triggered (worker exited before gate: ${effectiveFailureReason}${
+              validExitCode !== undefined ? ` exitCode=${validExitCode}` : ""
+            })`
+          : cause === "changes_requested"
+            ? `Auto-QA rework #${nextRework}/${maxRework} triggered (review changes_requested${
+                params.reviewedCommitSha
+                  ? ` commit=${params.reviewedCommitSha}`
+                  : ""
+              })`
+            : `Auto-QA rework #${nextRework}/${maxRework} triggered (${
+                trimmedGateCommand ?? "gate"
+              }${
+                validExitCode !== undefined ? ` exitCode=${validExitCode}` : ""
+              })`;
       failedDispatch.updatedAt = now;
 
       task.reworkCount = nextRework;
@@ -5000,16 +5126,51 @@ export class OrchestrationRuntimeEngine {
       task.updatedAt = now;
       run.updatedAt = now;
 
-      const reworkContext = [
-        `[AUTO-QA REWORK ATTEMPT ${nextRework}/${maxRework}]`,
-        `Previous Dispatch: ${failedDispatch.dispatchId}`,
-        `Failed Gate Command: ${params.gateCommand}`,
-        `Exit Code: ${params.exitCode}`,
-        `Failure Summary: ${params.summary}`,
-        ...(params.openBlockers && params.openBlockers.length > 0
-          ? [`Blockers: ${params.openBlockers.join("; ")}`]
-          : []),
-      ].join("\n");
+      const reworkContext =
+        cause === "worker_exited"
+          ? [
+              `[AUTO-QA REWORK ATTEMPT ${nextRework}/${maxRework}]`,
+              `Previous Dispatch: ${failedDispatch.dispatchId}`,
+              `Failure Reason: ${effectiveFailureReason}`,
+              `Verification Gate: Not executed (worker exited before gate)`,
+              ...(validExitCode !== undefined
+                ? [`Process Exit Code: ${validExitCode}`]
+                : []),
+              `Failure Summary: ${params.summary}`,
+              ...(params.openBlockers && params.openBlockers.length > 0
+                ? [`Blockers: ${params.openBlockers.join("; ")}`]
+                : []),
+            ].join("\n")
+          : cause === "changes_requested"
+            ? [
+                `[AUTO-QA REWORK ATTEMPT ${nextRework}/${maxRework}]`,
+                `Previous Dispatch: ${failedDispatch.dispatchId}`,
+                `Review Verdict: changes_requested`,
+                ...(params.reviewedCommitSha
+                  ? [`Reviewed Commit: ${params.reviewedCommitSha}`]
+                  : []),
+                ...(trimmedGateCommand
+                  ? [`Verified Gate Command: ${trimmedGateCommand} (passed)`]
+                  : []),
+                `Failure Summary: ${params.summary}`,
+                ...(params.openBlockers && params.openBlockers.length > 0
+                  ? [`Blockers: ${params.openBlockers.join("; ")}`]
+                  : []),
+              ].join("\n")
+            : [
+                `[AUTO-QA REWORK ATTEMPT ${nextRework}/${maxRework}]`,
+                `Previous Dispatch: ${failedDispatch.dispatchId}`,
+                ...(trimmedGateCommand
+                  ? [`Failed Gate Command: ${trimmedGateCommand}`]
+                  : []),
+                ...(validExitCode !== undefined
+                  ? [`Exit Code: ${validExitCode}`]
+                  : []),
+                `Failure Summary: ${params.summary}`,
+                ...(params.openBlockers && params.openBlockers.length > 0
+                  ? [`Blockers: ${params.openBlockers.join("; ")}`]
+                  : []),
+              ].join("\n");
 
       this.lastTaskFailureSummaries.set(task.taskId, reworkContext);
 
@@ -5027,11 +5188,22 @@ export class OrchestrationRuntimeEngine {
         metadata: {
           reworkCount: nextRework,
           maxReworkAttempts: maxRework,
-          gateCommand: params.gateCommand,
-          exitCode: params.exitCode,
+          reason: reworkReason,
+          gateExecuted,
+          ...(gateExecuted && trimmedGateCommand
+            ? { gateCommand: trimmedGateCommand }
+            : {}),
+          ...(validExitCode !== undefined ? { exitCode: validExitCode } : {}),
         },
         createdAt: now,
       });
+
+      const escalationStopReason: EscalationStopReason | undefined =
+        cause === "gate_failed"
+          ? "gate_failed"
+          : cause === "worker_exited"
+            ? "exited"
+            : undefined;
 
       this.recordMail({
         runId: run.runId,
@@ -5040,7 +5212,7 @@ export class OrchestrationRuntimeEngine {
         from: `dispatch:${failedDispatch.dispatchId}`,
         to: "coordinator",
         type: "escalation",
-        stopReason: "gate_failed",
+        ...(escalationStopReason ? { stopReason: escalationStopReason } : {}),
         subject: `Auto-QA rework #${nextRework}/${maxRework} triggered: ${task.title}`,
         body: reworkContext,
         wakesRecipient: false,
@@ -5055,13 +5227,13 @@ export class OrchestrationRuntimeEngine {
           previousDispatchId: failedDispatch.dispatchId,
           reworkCount: nextRework,
           maxReworkAttempts: maxRework,
-          gateCommand: params.gateCommand,
-          exitCode: params.exitCode,
+          gateExecuted,
+          ...(gateExecuted && trimmedGateCommand
+            ? { gateCommand: trimmedGateCommand }
+            : {}),
+          ...(validExitCode !== undefined ? { exitCode: validExitCode } : {}),
           summary: params.summary,
-          reason:
-            task.reviewStatus === "changes_requested"
-              ? "changes_requested"
-              : "gate_failed",
+          reason: reworkReason,
         },
         run.tenantId,
       );
@@ -5144,7 +5316,9 @@ export class OrchestrationRuntimeEngine {
               taskId: task.taskId,
               nodeId: targetNodeId,
               repoRoot: failedDispatch.repoRoot,
-              gateCommand: params.gateCommand,
+              ...(trimmedGateCommand
+                ? { gateCommand: trimmedGateCommand }
+                : {}),
               assistantId: failedDispatch.assistantId,
               agentDialect: failedDispatch.agentDialect,
               effort: failedDispatch.effort,
@@ -5285,6 +5459,7 @@ export class OrchestrationRuntimeEngine {
     dispatch.harness = {
       ...dispatch.harness,
       gatePassed: input.gatePassed,
+      ...(!input.gatePassed ? { failureReason: "gate_failed" } : {}),
       exitCode: effectiveExitCode,
       ...(typeof input.commitSha === "string" && input.commitSha.trim()
         ? { commitSha: input.commitSha.trim() }
@@ -5308,8 +5483,9 @@ export class OrchestrationRuntimeEngine {
           run,
           task,
           failedDispatch: dispatch,
+          cause: "gate_failed",
           gateCommand: input.gateCommand,
-          exitCode: input.exitCode ?? 1,
+          exitCode: effectiveExitCode,
           summary: input.summary,
           openBlockers: receipt.openBlockers,
           onPersistedAck,
@@ -5566,6 +5742,9 @@ export class OrchestrationRuntimeEngine {
       ...d.harness,
       verdict: input.verdict,
       reviewedCommitSha: input.reviewedCommitSha ?? receipt.commitSha,
+      ...(input.verdict === "changes_requested"
+        ? { failureReason: "review_rejected" }
+        : {}),
     };
     for (const item of this.needsYou.values()) {
       if (item.mailId === request.mailId && item.status === "open") {
@@ -5622,8 +5801,9 @@ export class OrchestrationRuntimeEngine {
       run,
       task,
       failedDispatch: d,
+      cause: "changes_requested",
       gateCommand: receipt.gateCommand,
-      exitCode: 1,
+      reviewedCommitSha: input.reviewedCommitSha ?? receipt.commitSha,
       summary:
         "QA changes requested for " + receipt.commitSha + ": " + input.summary,
       openBlockers: input.blockingIssues,
@@ -5963,7 +6143,9 @@ export class OrchestrationRuntimeEngine {
             (m) =>
               m.taskId === task.taskId &&
               m.type === "escalation" &&
-              m.stopReason === "gate_failed",
+              (m.stopReason === "gate_failed" ||
+                m.stopReason === "exited" ||
+                m.stopReason === undefined),
           );
         previousFailureSummary = priorEscalation?.body;
       }

@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import WebSocket from "ws";
 
+import {
+  ChatExchangeScope,
+  coerceChatEventPayload,
+  executeChatExchange,
+  sanitizeOpenClawErrorMessage,
+} from "./chat-exchange.js";
 import type {
-  ChatEventPayload,
   ChatSendAccepted,
   ChatSendParams,
   DispatchTaskParams,
@@ -16,12 +21,14 @@ import type {
 } from "./types.js";
 
 type PendingRequest = {
+  ws: WebSocket;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
   timer: NodeJS.Timeout;
 };
 
 type HandshakeState = {
+  ws: WebSocket;
   started: boolean;
   timer: NodeJS.Timeout;
   resolve: (hello: GatewayHelloOk) => void;
@@ -30,6 +37,16 @@ type HandshakeState = {
 
 type EventListener = (event: GatewayEventFrame) => void;
 
+const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const noopSocketError = () => {};
+
+function rawDataToString(raw: WebSocket.RawData | string): string {
+  if (typeof raw === "string") return raw;
+  if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+  if (Array.isArray(raw)) return Buffer.concat(raw).toString("utf8");
+  return Buffer.from(raw).toString("utf8");
+}
+
 export class OpenClawAdapter {
   private ws: WebSocket | null = null;
   private hello: GatewayHelloOk | null = null;
@@ -37,6 +54,8 @@ export class OpenClawAdapter {
   private eventListeners = new Set<EventListener>();
   private handshake: HandshakeState | null = null;
   private connectPromise: Promise<GatewayHelloOk> | null = null;
+  private chatScope = new ChatExchangeScope();
+  private readonly socketDetachers = new WeakMap<WebSocket, () => void>();
 
   constructor(private readonly config: OpenClawClientConfig) {}
 
@@ -57,66 +76,120 @@ export class OpenClawAdapter {
       return this.connectPromise;
     }
 
-    this.connectPromise = new Promise<GatewayHelloOk>((resolve, reject) => {
-      const ws = new WebSocket(this.config.url);
+    if (this.ws) {
+      this.teardownSocket(
+        this.ws,
+        new Error("OpenClaw stale connection replaced"),
+        { closeSocket: true },
+      );
+    }
+
+    const scope = new ChatExchangeScope();
+    this.chatScope = scope;
+
+    const promise = new Promise<GatewayHelloOk>((resolve, reject) => {
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(this.config.url);
+      } catch (err) {
+        this.connectPromise = null;
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(sanitizeOpenClawErrorMessage(err, "Failed to open OpenClaw WebSocket")),
+        );
+        return;
+      }
+
       this.ws = ws;
       this.hello = null;
 
       this.handshake = {
+        ws,
         started: false,
         timer: setTimeout(() => {
-          this.failHandshake(new Error("Timed out waiting for OpenClaw connect.challenge"));
+          this.teardownSocket(
+            ws,
+            new Error("Timed out waiting for OpenClaw connect.challenge"),
+            { closeSocket: true },
+          );
         }, this.config.requestTimeoutMs ?? 15_000),
         resolve,
         reject,
       };
 
-      ws.on("message", (raw) => {
-        const text = typeof raw === "string" ? raw : raw.toString();
-        this.handleRawMessage(text);
-      });
+      const onMessage = (raw: WebSocket.RawData) => {
+        if (this.ws !== ws) return;
+        this.handleRawMessage(ws, rawDataToString(raw));
+      };
 
-      ws.on("close", (code, reason) => {
-        const closeReason = reason.toString();
+      const onClose = (code: number, reason: Buffer) => {
+        if (this.ws !== ws) return;
+        const safeReason = sanitizeOpenClawErrorMessage(reason.toString(), "");
+        const suffix = safeReason ? `${code} ${safeReason}` : `${code}`;
         const error = new Error(
           this.hello
-            ? `OpenClaw WebSocket closed: ${code} ${closeReason}`.trim()
-            : `OpenClaw handshake failed before connect completed: ${code} ${closeReason}`.trim(),
+            ? `OpenClaw WebSocket closed: ${suffix}`
+            : `OpenClaw handshake failed before connect completed: ${suffix}`,
         );
+        this.teardownSocket(ws, error, { closeSocket: false }, scope);
+      };
 
-        if (this.handshake) {
-          this.failHandshake(error);
-        }
+      const onError = (err: Error) => {
+        if (this.ws !== ws) return;
+        const safeMessage = sanitizeOpenClawErrorMessage(
+          err,
+          "OpenClaw WebSocket error",
+        );
+        this.teardownSocket(
+          ws,
+          new Error(safeMessage),
+          { closeSocket: true },
+          scope,
+        );
+      };
 
-        this.rejectPending(error);
-        this.ws = null;
-        this.hello = null;
+      ws.on("message", onMessage);
+      ws.on("close", onClose);
+      ws.on("error", onError);
+      this.socketDetachers.set(ws, () => {
+        ws.removeListener("message", onMessage);
+        ws.removeListener("close", onClose);
+        ws.removeListener("error", onError);
       });
-
-      ws.on("error", (error) => {
-        if (this.handshake) {
-          this.failHandshake(error);
-        }
-      });
-    }).finally(() => {
-      this.connectPromise = null;
     });
 
-    return this.connectPromise;
+    if (this.ws && this.handshake) {
+      this.connectPromise = promise;
+    }
+    return promise;
   }
 
   disconnect(code?: number, reason?: string): void {
-    if (this.handshake) {
-      this.failHandshake(new Error("OpenClaw connection closed by client"));
-    }
+    const activeWs = this.ws;
+    const activeScope = this.chatScope;
 
-    if (this.ws) {
-      this.ws.close(code, reason);
-      this.ws = null;
+    if (activeWs) {
+      const err = this.handshake
+        ? new Error("OpenClaw connection closed by client")
+        : new Error("OpenClaw connection closed");
+      this.teardownSocket(
+        activeWs,
+        err,
+        { closeSocket: true, code, reason },
+        activeScope,
+      );
+      return;
     }
 
     this.hello = null;
-    this.rejectPending(new Error("OpenClaw connection closed"));
+    this.connectPromise = null;
+    if (this.handshake) {
+      this.failHandshake(new Error("OpenClaw connection closed by client"));
+    }
+    const closedError = new Error("OpenClaw connection closed");
+    this.rejectAllPending(closedError);
+    activeScope.abortAll(closedError);
   }
 
   onEvent(listener: EventListener): () => void {
@@ -127,31 +200,16 @@ export class OpenClawAdapter {
   }
 
   async request<T>(method: string, params: unknown = {}): Promise<T> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
       throw new Error("OpenClaw gateway is not connected");
     }
-
-    const id = randomUUID();
-    const timeoutMs = this.config.requestTimeoutMs ?? 15_000;
-
-    const promise = new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`OpenClaw request timed out: ${method}`));
-      }, timeoutMs);
-
-      this.pending.set(id, {
-        resolve: (value) => resolve(value as T),
-        reject,
-        timer,
-      });
-    });
-
-    this.ws.send(JSON.stringify({ type: "req", id, method, params }));
-    return promise;
+    return this.requestOnSocket<T>(ws, method, params);
   }
 
-  async dispatchTask(params: DispatchTaskParams): Promise<{ runId?: string; status?: string }> {
+  async dispatchTask(
+    params: DispatchTaskParams,
+  ): Promise<{ runId?: string; status?: string }> {
     return this.request("agent", {
       message: params.message,
       agentId: params.agentId ?? "default",
@@ -162,78 +220,43 @@ export class OpenClawAdapter {
   }
 
   async sendChat(params: ChatSendParams): Promise<unknown> {
-    let activeRunId: string | undefined;
+    const boundWs = this.ws;
+    const boundScope = this.chatScope;
 
-    return new Promise<unknown>(async (resolve, reject) => {
-      const unsubscribe = this.onEvent((event) => {
-        if (event.event !== "chat") {
-          return;
-        }
-
-        const rawPayload = event.payload ?? (event as { data?: unknown }).data;
-        const payload = rawPayload as ChatEventPayload | undefined;
-        if (!payload || typeof payload !== "object") {
-          return;
-        }
-
-        const sessionMatch = payload.sessionKey === params.sessionKey;
-        const runMatch = Boolean(activeRunId && payload.runId && payload.runId === activeRunId);
-        if (!sessionMatch && !runMatch) {
-          return;
-        }
-        if (activeRunId && payload.runId && payload.runId !== activeRunId) {
-          return;
-        }
-
-        if (payload.state === "delta") {
-          const text = extractText(payload.message);
-          if (text) {
-            params.onDelta?.(text, payload);
+    return executeChatExchange({
+      params,
+      scope: boundScope,
+      subscribe: (onChatPayload) =>
+        this.onEvent((event) => {
+          if (boundWs && this.ws !== boundWs) {
+            return;
           }
-          return;
+          if (event.event !== "chat") {
+            return;
+          }
+          const rawPayload =
+            event.payload !== undefined
+              ? event.payload
+              : (event as { data?: unknown }).data;
+          const payload = coerceChatEventPayload(rawPayload);
+          if (payload) {
+            onChatPayload(payload);
+          }
+        }),
+      onDisconnect: (onClosed) => {
+        if (boundWs && (this.ws !== boundWs || boundWs.readyState > WebSocket.OPEN)) {
+          onClosed(new Error("OpenClaw connection closed"));
+          return () => {};
         }
-
-        if (payload.state === "final") {
-          cleanup();
-          params.onFinal?.(payload.message, payload);
-          resolve(payload.message);
-          return;
-        }
-
-        if (payload.state === "aborted") {
-          cleanup();
-          reject(new Error(`OpenClaw chat run aborted${payload.runId ? `: ${payload.runId}` : ""}`));
-        }
-      });
-
-      const timeout =
-        typeof params.completionTimeoutMs === "number"
-          ? setTimeout(() => {
-              cleanup();
-              reject(new Error("Timed out waiting for OpenClaw chat final event"));
-            }, params.completionTimeoutMs)
-          : null;
-
-      const cleanup = () => {
-        if (timeout) {
-          clearTimeout(timeout);
-        }
-        unsubscribe();
-      };
-
-      try {
-        const accepted = await this.request<ChatSendAccepted>("chat.send", {
+        return boundScope.registerAbort(onClosed);
+      },
+      send: () =>
+        this.request<ChatSendAccepted>("chat.send", {
           sessionKey: params.sessionKey,
           message: params.message,
           idempotencyKey: params.idempotencyKey,
           deliver: params.deliver ?? false,
-        });
-
-        activeRunId = accepted.runId;
-      } catch (error) {
-        cleanup();
-        reject(error);
-      }
+        }),
     });
   }
 
@@ -267,27 +290,95 @@ export class OpenClawAdapter {
     };
   }
 
-  private handleRawMessage(raw: string): void {
-    let parsed: GatewayFrame;
+  private requestOnSocket<T>(
+    ws: WebSocket,
+    method: string,
+    params: unknown,
+  ): Promise<T> {
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("OpenClaw gateway is not connected"));
+    }
 
+    const id = randomUUID();
+    const timeoutMs = this.config.requestTimeoutMs ?? 15_000;
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const current = this.pending.get(id);
+        if (current && current.ws === ws) {
+          this.pending.delete(id);
+        }
+        reject(new Error(`OpenClaw request timed out: ${method}`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        ws,
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer,
+      });
+
+      try {
+        const frameText = JSON.stringify({ type: "req", id, method, params });
+        ws.send(frameText, (err) => {
+          if (!err) return;
+          const entry = this.pending.get(id);
+          if (!entry || entry.ws !== ws) return;
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+          entry.reject(
+            new Error(
+              sanitizeOpenClawErrorMessage(err, `OpenClaw send failed: ${method}`),
+            ),
+          );
+        });
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(
+                sanitizeOpenClawErrorMessage(err, `OpenClaw send failed: ${method}`),
+              ),
+        );
+      }
+    });
+  }
+
+  private handleRawMessage(ws: WebSocket, raw: string): void {
+    if (this.ws !== ws) return;
+
+    let parsed: GatewayFrame;
     try {
       parsed = JSON.parse(raw) as GatewayFrame;
     } catch {
       return;
     }
 
+    if (!parsed || typeof parsed !== "object") {
+      return;
+    }
+
     if (parsed.type === "event") {
-      this.handleEventFrame(parsed);
+      this.handleEventFrame(ws, parsed);
       return;
     }
 
     if (parsed.type === "res") {
-      this.handleResponseFrame(parsed);
+      this.handleResponseFrame(ws, parsed);
     }
   }
 
-  private handleEventFrame(frame: GatewayEventFrame): void {
-    if (frame.event === "connect.challenge" && this.handshake && !this.handshake.started) {
+  private handleEventFrame(ws: WebSocket, frame: GatewayEventFrame): void {
+    if (this.ws !== ws) return;
+
+    if (
+      frame.event === "connect.challenge" &&
+      this.handshake &&
+      this.handshake.ws === ws &&
+      !this.handshake.started
+    ) {
       const payload =
         frame.payload && typeof frame.payload === "object"
           ? (frame.payload as { nonce?: unknown })
@@ -295,26 +386,40 @@ export class OpenClawAdapter {
       const nonce = typeof payload?.nonce === "string" ? payload.nonce : "";
       this.handshake.started = true;
 
-      void this.sendConnect(nonce)
+      void this.sendConnect(ws, nonce)
         .then((hello) => {
+          if (this.ws !== ws) return;
           this.hello = hello;
-          this.resolveHandshake(hello);
+          this.resolveHandshake(ws, hello);
         })
         .catch((error) => {
-          this.failHandshake(error);
+          if (this.ws !== ws) return;
+          this.teardownSocket(
+            ws,
+            error instanceof Error
+              ? error
+              : new Error(
+                  sanitizeOpenClawErrorMessage(error, "OpenClaw connect failed"),
+                ),
+            { closeSocket: true },
+          );
         });
 
       return;
     }
 
-    for (const listener of this.eventListeners) {
+    for (const listener of [...this.eventListeners]) {
       listener(frame);
     }
   }
 
-  private handleResponseFrame(frame: GatewayResponseFrame): void {
+  private handleResponseFrame(ws: WebSocket, frame: GatewayResponseFrame): void {
+    if (this.ws !== ws || typeof frame.id !== "string") {
+      return;
+    }
+
     const pending = this.pending.get(frame.id);
-    if (!pending) {
+    if (!pending || pending.ws !== ws) {
       return;
     }
 
@@ -326,15 +431,24 @@ export class OpenClawAdapter {
       return;
     }
 
-    pending.reject(
-      new Error(
-        `${frame.error?.code ?? "OPENCLAW_REQUEST_FAILED"}: ${frame.error?.message ?? "Unknown error"}`,
-      ),
+    const rawCode =
+      typeof frame.error?.code === "string" ? frame.error.code.trim() : "";
+    const code = SAFE_ERROR_CODE_RE.test(rawCode)
+      ? rawCode
+      : "OPENCLAW_REQUEST_FAILED";
+    const message = sanitizeOpenClawErrorMessage(
+      frame.error?.message,
+      "Unknown error",
     );
+
+    pending.reject(new Error(`${code}: ${message}`));
   }
 
-  private async sendConnect(nonce: string): Promise<GatewayHelloOk> {
-    return this.request<GatewayHelloOk>("connect", {
+  private async sendConnect(
+    ws: WebSocket,
+    _nonce: string,
+  ): Promise<GatewayHelloOk> {
+    return this.requestOnSocket<GatewayHelloOk>(ws, "connect", {
       minProtocol: 3,
       maxProtocol: 3,
       client: {
@@ -356,74 +470,87 @@ export class OpenClawAdapter {
     });
   }
 
-  private resolveHandshake(hello: GatewayHelloOk): void {
-    if (!this.handshake) {
+  private resolveHandshake(ws: WebSocket, hello: GatewayHelloOk): void {
+    if (!this.handshake || this.handshake.ws !== ws) {
       return;
     }
 
     clearTimeout(this.handshake.timer);
     const current = this.handshake;
     this.handshake = null;
+    this.connectPromise = null;
     current.resolve(hello);
   }
 
-  private failHandshake(error: unknown): void {
+  private failHandshake(error: unknown, ws?: WebSocket): void {
     if (!this.handshake) {
+      return;
+    }
+    if (ws && this.handshake.ws !== ws) {
       return;
     }
 
     clearTimeout(this.handshake.timer);
     const current = this.handshake;
     this.handshake = null;
+    this.connectPromise = null;
     current.reject(error);
   }
 
-  private rejectPending(error: Error): void {
-    for (const [id, pending] of this.pending) {
-      clearTimeout(pending.timer);
-      pending.reject(error);
-      this.pending.delete(id);
+  private teardownSocket(
+    ws: WebSocket,
+    error: Error,
+    closeOpts: { closeSocket: boolean; code?: number; reason?: string },
+    scope?: ChatExchangeScope,
+  ): void {
+    const isCurrent = this.ws === ws;
+    const targetScope = scope ?? (isCurrent ? this.chatScope : undefined);
+
+    if (isCurrent) {
+      this.ws = null;
+      this.hello = null;
+      this.connectPromise = null;
+    }
+
+    const detach = this.socketDetachers.get(ws);
+    if (detach) {
+      this.socketDetachers.delete(ws);
+      detach();
+    }
+    ws.on("error", noopSocketError);
+
+    if (closeOpts.closeSocket) {
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(closeOpts.code, closeOpts.reason);
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.terminate();
+        }
+      } catch {
+        // ignore close errors on tearing down socket
+      }
+    }
+
+    this.failHandshake(error, ws);
+    this.rejectPendingForSocket(ws, error);
+    targetScope?.abortAll(error);
+  }
+
+  private rejectPendingForSocket(ws: WebSocket, error: Error): void {
+    for (const [id, pending] of [...this.pending.entries()]) {
+      if (pending.ws === ws) {
+        clearTimeout(pending.timer);
+        this.pending.delete(id);
+        pending.reject(error);
+      }
     }
   }
-}
 
-function extractText(message: unknown): string {
-  if (typeof message === "string") {
-    return message;
+  private rejectAllPending(error: Error): void {
+    for (const [id, pending] of [...this.pending.entries()]) {
+      clearTimeout(pending.timer);
+      this.pending.delete(id);
+      pending.reject(error);
+    }
   }
-
-  if (!message || typeof message !== "object") {
-    return "";
-  }
-
-  const candidate = message as {
-    content?: unknown;
-    text?: unknown;
-  };
-
-  if (typeof candidate.text === "string") {
-    return candidate.text;
-  }
-
-  const content = candidate.content;
-  if (typeof content === "string") {
-    return content;
-  }
-
-  if (Array.isArray(content)) {
-    return content
-      .map((entry) => {
-        if (!entry || typeof entry !== "object") {
-          return "";
-        }
-
-        const typedEntry = entry as { type?: unknown; text?: unknown };
-        return typedEntry.type === "text" && typeof typedEntry.text === "string"
-          ? typedEntry.text
-          : "";
-      })
-      .join("");
-  }
-
-  return "";
 }

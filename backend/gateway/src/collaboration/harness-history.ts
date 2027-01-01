@@ -552,6 +552,20 @@ function snapshotToBaseline(snapshot: PersistedRunSnapshot): RunDiffBaseline {
   };
 }
 
+function isPreGateAbortDispatch(d: BaselineDispatchState): boolean {
+  const failureReason = sanitizeFailureReason(d.failureReason);
+  return (
+    d.status !== "closed" &&
+    d.gatePassed !== true &&
+    failureReason !== undefined &&
+    failureReason !== "gate_failed" &&
+    failureReason !== "review_rejected" &&
+    failureReason !== "merge_conflict" &&
+    d.verifiedAt === undefined &&
+    d.commitSha === undefined
+  );
+}
+
 function buildDispatchTransitionEvidence(
   currD: BaselineDispatchState,
   prevTask: BaselineTaskState | undefined,
@@ -587,64 +601,71 @@ function buildDispatchTransitionEvidence(
     currD.status !== "lost";
 
   const failureReason = sanitizeFailureReason(currD.failureReason);
-  const preGateAbort =
-    failureReason !== undefined &&
-    failureReason !== "gate_failed" &&
-    failureReason !== "review_rejected" &&
-    failureReason !== "merge_conflict" &&
-    currD.verifiedAt === undefined &&
-    currD.commitSha === undefined;
+  const preGateAbort = isPreGateAbortDispatch(currD);
 
-  if (currD.gatePassed !== undefined && !preGateAbort) {
-    evidence.push({
-      kind: "gate_result",
-      ...baseFields,
-      gatePassed: currD.gatePassed,
-      ...(currD.exitCode !== undefined
-        ? { exitCode: currD.exitCode }
-        : currD.gatePassed
-          ? { exitCode: 0 }
-          : {}),
-      ...(currD.commitSha ? { commitSha: currD.commitSha } : {}),
-      ...(currD.gatePassed === false ? { reasonCode: "gate_failed" } : {}),
-      observedAt: currD.verifiedAt ?? currD.updatedAt,
-    });
-  } else if (receiptJustUpdated && currTask?.receipt) {
-    evidence.push({
-      kind: "gate_result",
-      ...baseFields,
-      gatePassed: currTask.receipt.gatePassed,
-      ...(currD.exitCode !== undefined
-        ? { exitCode: currD.exitCode }
-        : currTask.receipt.gatePassed
-          ? { exitCode: 0 }
-          : {}),
-      ...(currTask.receipt.commitSha
-        ? { commitSha: currTask.receipt.commitSha }
-        : {}),
-      ...(currTask.receipt.gatePassed === false
-        ? { reasonCode: "gate_failed" }
-        : {}),
-      observedAt: currTask.receipt.verifiedAt || currD.updatedAt,
-    });
-  } else if (currD.verdict !== "changes_requested") {
-    const gateFailedMail = newMails.find(
-      (m) =>
-        m.dispatchId === currD.dispatchId &&
-        m.type === "escalation" &&
-        m.stopReason === "gate_failed",
-    );
-    if (gateFailedMail) {
+  if (!preGateAbort) {
+    if (currD.gatePassed !== undefined) {
       evidence.push({
         kind: "gate_result",
         ...baseFields,
-        mailId: gateFailedMail.mailId,
-        gatePassed: false,
-        ...(currD.exitCode !== undefined ? { exitCode: currD.exitCode } : {}),
-        reasonCode: "gate_failed",
-        observedAt: currD.updatedAt,
+        gatePassed: currD.gatePassed,
+        ...(currD.exitCode !== undefined
+          ? { exitCode: currD.exitCode }
+          : currD.gatePassed
+            ? { exitCode: 0 }
+            : {}),
+        ...(currD.commitSha ? { commitSha: currD.commitSha } : {}),
+        ...(currD.gatePassed === false ? { reasonCode: "gate_failed" } : {}),
+        observedAt: currD.verifiedAt ?? currD.updatedAt,
       });
+    } else if (receiptJustUpdated && currTask?.receipt) {
+      evidence.push({
+        kind: "gate_result",
+        ...baseFields,
+        gatePassed: currTask.receipt.gatePassed,
+        ...(currD.exitCode !== undefined
+          ? { exitCode: currD.exitCode }
+          : currTask.receipt.gatePassed
+            ? { exitCode: 0 }
+            : {}),
+        ...(currTask.receipt.commitSha
+          ? { commitSha: currTask.receipt.commitSha }
+          : {}),
+        ...(currTask.receipt.gatePassed === false
+          ? { reasonCode: "gate_failed" }
+          : {}),
+        observedAt: currTask.receipt.verifiedAt || currD.updatedAt,
+      });
+    } else if (currD.verdict !== "changes_requested") {
+      const gateFailedMail = newMails.find(
+        (m) =>
+          m.dispatchId === currD.dispatchId &&
+          m.type === "escalation" &&
+          m.stopReason === "gate_failed",
+      );
+      if (gateFailedMail) {
+        evidence.push({
+          kind: "gate_result",
+          ...baseFields,
+          mailId: gateFailedMail.mailId,
+          gatePassed: false,
+          ...(currD.exitCode !== undefined ? { exitCode: currD.exitCode } : {}),
+          reasonCode: "gate_failed",
+          observedAt: currD.updatedAt,
+        });
+      }
     }
+  }
+
+  if (currD.verdict === "changes_requested") {
+    const reviewedSha = currD.reviewedCommitSha ?? currD.commitSha;
+    evidence.push({
+      kind: "review_verdict",
+      ...baseFields,
+      verdict: "changes_requested",
+      ...(reviewedSha ? { commitSha: reviewedSha } : {}),
+      observedAt: currD.updatedAt,
+    });
   }
 
   if (currD.status === "preempted" || currD.preemptReason) {
@@ -706,22 +727,39 @@ function buildDispatchTransitionEvidence(
     });
   }
 
+  const exitedMail = newMails.find(
+    (m) =>
+      m.dispatchId === currD.dispatchId &&
+      m.type === "escalation" &&
+      m.stopReason === "exited",
+  );
+  const isReviewRejectedAfterPassingGate =
+    currD.verdict === "changes_requested" &&
+    currD.gatePassed === true &&
+    currD.exitCode === 0;
+
   if (
-    currD.exitCode !== undefined ||
-    (failureReason !== undefined &&
-      (failureReason === "process_exited" ||
-        failureReason === "worktree_error" ||
-        failureReason === "timeout" ||
-        failureReason === "cancelled" ||
-        failureReason === "internal_error" ||
-        failureReason === "worker_exited" ||
-        failureReason === "exited"))
+    !isReviewRejectedAfterPassingGate &&
+    (currD.exitCode !== undefined ||
+      exitedMail !== undefined ||
+      (failureReason !== undefined &&
+        (failureReason === "process_exited" ||
+          failureReason === "worktree_error" ||
+          failureReason === "timeout" ||
+          failureReason === "cancelled" ||
+          failureReason === "internal_error" ||
+          failureReason === "worker_exited" ||
+          failureReason === "exited")))
   ) {
     evidence.push({
       kind: "exit_status",
       ...baseFields,
       ...(currD.exitCode !== undefined ? { exitCode: currD.exitCode } : {}),
-      ...(failureReason ? { reasonCode: failureReason } : {}),
+      ...(failureReason
+        ? { reasonCode: failureReason }
+        : exitedMail
+          ? { reasonCode: "exited" }
+          : {}),
       observedAt: currD.updatedAt,
     });
   }
@@ -799,8 +837,15 @@ function computeDeltaTransitions(
     draft: Omit<RunTransition, "seq">,
   ): RunTransition | undefined => {
     const seq = nextSeq;
+    const safeCausedBy =
+      draft.causedBySeq !== undefined &&
+      draft.causedBySeq >= 1 &&
+      draft.causedBySeq < seq
+        ? draft.causedBySeq
+        : undefined;
     const sanitized = sanitizeRunTransition({
       ...draft,
+      causedBySeq: safeCausedBy,
       seq,
     });
     if (!sanitized) return undefined;
@@ -895,7 +940,8 @@ function computeDeltaTransitions(
       else if (d.status === "exited") {
         const reason = sanitizeFailureReason(d.failureReason);
         trigger =
-          d.gatePassed === false || reason === "gate_failed"
+          (!isPreGateAbortDispatch(d) && d.gatePassed === false) ||
+          reason === "gate_failed"
             ? "gate.failed"
             : "dispatch.failed";
       }
@@ -983,8 +1029,14 @@ function computeDeltaTransitions(
     }
   }
 
-  // Step 4: New structured mail entries (never stores subject/body)
-  for (const m of newMails) {
+  const isNewlyCreatedDispatch = (dispatchId?: string): boolean =>
+    Boolean(
+      dispatchId &&
+        curr.dispatches.has(dispatchId) &&
+        (!prev || !prev.dispatches.has(dispatchId)),
+    );
+
+  const emitMailTransition = (m: BaselineMailState): void => {
     const replyTargetSeq = m.replyToMailId
       ? causality.mailSeqById.get(m.replyToMailId)
       : undefined;
@@ -992,8 +1044,15 @@ function computeDeltaTransitions(
       ? (stepDispatchSeq.get(m.dispatchId) ??
         causality.lastDispatchSeq.get(m.dispatchId))
       : undefined;
-    const causedBySeq = replyTargetSeq ?? dispSeq;
+    const taskSeq = m.taskId
+      ? (stepTaskCausalSeq.get(m.taskId) ?? causality.lastTaskSeq.get(m.taskId))
+      : undefined;
+    const causedBySeq =
+      replyTargetSeq ?? dispSeq ?? taskSeq ?? causality.lastRunSeq;
 
+    const mailDisp = m.dispatchId
+      ? curr.dispatches.get(m.dispatchId)
+      : undefined;
     const mailBase = {
       mailId: m.mailId,
       ...(m.taskId ? { taskId: m.taskId } : {}),
@@ -1008,23 +1067,53 @@ function computeDeltaTransitions(
         reasonCode: "lost",
       });
     } else if (m.stopReason === "gate_failed") {
-      mailEvidence.push({
-        kind: "gate_result",
-        ...mailBase,
-        gatePassed: false,
-        reasonCode: "gate_failed",
-      });
+      if (mailDisp && isPreGateAbortDispatch(mailDisp)) {
+        mailEvidence.push({
+          kind: "exit_status",
+          ...mailBase,
+          ...(mailDisp.exitCode !== undefined
+            ? { exitCode: mailDisp.exitCode }
+            : {}),
+          reasonCode: sanitizeFailureReason(mailDisp.failureReason) ?? "exited",
+        });
+      } else {
+        mailEvidence.push({
+          kind: "gate_result",
+          ...mailBase,
+          gatePassed: false,
+          reasonCode: "gate_failed",
+        });
+      }
     } else if (m.stopReason === "policy_blocked") {
-      mailEvidence.push({
-        kind: "policy_violation",
-        ...mailBase,
-        reasonCode: "policy_blocked",
-      });
+      if (
+        mailDisp?.verdict === "changes_requested" ||
+        sanitizeFailureReason(mailDisp?.failureReason) === "review_rejected"
+      ) {
+        const reviewedSha = mailDisp?.reviewedCommitSha ?? mailDisp?.commitSha;
+        mailEvidence.push({
+          kind: "review_verdict",
+          ...mailBase,
+          verdict: "changes_requested",
+          ...(reviewedSha ? { commitSha: reviewedSha } : {}),
+        });
+      } else {
+        mailEvidence.push({
+          kind: "policy_violation",
+          ...mailBase,
+          reasonCode: "policy_blocked",
+        });
+      }
     } else if (m.stopReason === "exited") {
       mailEvidence.push({
         kind: "exit_status",
         ...mailBase,
-        reasonCode: "exited",
+        ...(mailDisp?.exitCode !== undefined
+          ? { exitCode: mailDisp.exitCode }
+          : {}),
+        reasonCode:
+          (mailDisp
+            ? sanitizeFailureReason(mailDisp.failureReason)
+            : undefined) ?? "exited",
       });
     }
 
@@ -1074,6 +1163,49 @@ function computeDeltaTransitions(
         stepTaskCausalSeq.set(m.taskId, tr.seq);
       }
     }
+  };
+
+  const emitNewDecisionTransition = (
+    itemId: string,
+    ny: BaselineNeedsYouState,
+  ): void => {
+    const causedBySeq =
+      causality.mailSeqById.get(ny.mailId) ??
+      stepDispatchSeq.get(ny.dispatchId) ??
+      causality.lastDispatchSeq.get(ny.dispatchId) ??
+      causality.lastTaskSeq.get(ny.taskId);
+    const tr = pushTransition({
+      type: "decision",
+      taskId: ny.taskId,
+      dispatchId: ny.dispatchId,
+      from: null,
+      to: ny.status,
+      trigger:
+        ny.status === "resolved" ? "decision.resolved" : "decision.opened",
+      timestamp: ny.createdAt,
+      ...(causedBySeq !== undefined ? { causedBySeq } : {}),
+      evidence: [
+        {
+          kind: "needs_you",
+          taskId: ny.taskId,
+          dispatchId: ny.dispatchId,
+          itemId: ny.itemId,
+          mailId: ny.mailId,
+          reasonCode: ny.reason,
+          observedAt: ny.createdAt,
+        },
+      ],
+    });
+    if (tr) {
+      causality.decisionSeqById.set(itemId, tr.seq);
+      stepTaskCausalSeq.set(ny.taskId, tr.seq);
+    }
+  };
+
+  // Step 4: New structured mail entries for existing dispatches / task / run (never stores subject/body)
+  for (const m of newMails) {
+    if (isNewlyCreatedDispatch(m.dispatchId)) continue;
+    emitMailTransition(m);
   }
 
   // Step 5: QA Review status transitions
@@ -1083,8 +1215,10 @@ function computeDeltaTransitions(
     if (!prevT && t.reviewStatus === "not_required") continue;
     if (prevT && prevRev === t.reviewStatus) continue;
 
-    const dispatchId = t.activeDispatchId ?? prevT?.activeDispatchId;
-    const d = dispatchId ? curr.dispatches.get(dispatchId) : undefined;
+    const candidateDispatchId =
+      t.reviewStatus === "approved" || t.reviewStatus === "changes_requested"
+        ? (prevT?.activeDispatchId ?? t.activeDispatchId)
+        : (t.activeDispatchId ?? prevT?.activeDispatchId);
     const expectedMailType =
       t.reviewStatus === "pending_review"
         ? "review_request"
@@ -1099,9 +1233,12 @@ function computeDeltaTransitions(
             (m) =>
               m.type === expectedMailType &&
               (m.taskId === taskId ||
-                (dispatchId !== undefined && m.dispatchId === dispatchId)),
+                (candidateDispatchId !== undefined &&
+                  m.dispatchId === candidateDispatchId)),
           )
       : undefined;
+    const dispatchId = relMail?.dispatchId ?? candidateDispatchId;
+    const d = dispatchId ? curr.dispatches.get(dispatchId) : undefined;
     const relMailSeq = relMail
       ? causality.mailSeqById.get(relMail.mailId)
       : undefined;
@@ -1172,40 +1309,12 @@ function computeDeltaTransitions(
     }
   }
 
-  // Step 6: NeedsYou decision openings & resolutions
+  // Step 6: NeedsYou decision openings & resolutions for existing dispatches
   for (const [itemId, ny] of curr.needsYou) {
     const prevNy = prev?.needsYou.get(itemId);
     if (!prevNy) {
-      const causedBySeq =
-        causality.mailSeqById.get(ny.mailId) ??
-        stepDispatchSeq.get(ny.dispatchId) ??
-        causality.lastDispatchSeq.get(ny.dispatchId);
-      const tr = pushTransition({
-        type: "decision",
-        taskId: ny.taskId,
-        dispatchId: ny.dispatchId,
-        from: null,
-        to: ny.status,
-        trigger:
-          ny.status === "resolved" ? "decision.resolved" : "decision.opened",
-        timestamp: ny.createdAt,
-        ...(causedBySeq !== undefined ? { causedBySeq } : {}),
-        evidence: [
-          {
-            kind: "needs_you",
-            taskId: ny.taskId,
-            dispatchId: ny.dispatchId,
-            itemId: ny.itemId,
-            mailId: ny.mailId,
-            reasonCode: ny.reason,
-            observedAt: ny.createdAt,
-          },
-        ],
-      });
-      if (tr) {
-        causality.decisionSeqById.set(itemId, tr.seq);
-        stepTaskCausalSeq.set(ny.taskId, tr.seq);
-      }
+      if (isNewlyCreatedDispatch(ny.dispatchId)) continue;
+      emitNewDecisionTransition(itemId, ny);
     } else if (prevNy.status !== ny.status) {
       const replyMail = newMails.find(
         (m) =>
@@ -1276,6 +1385,7 @@ function computeDeltaTransitions(
       trigger = "dispatch.retried";
       causedBySeq =
         stepTaskCausalSeq.get(d.taskId) ??
+        causality.lastTaskSeq.get(d.taskId) ??
         causality.lastDispatchSeq.get(lastPriorDisp.dispatchId) ??
         causality.lastTaskFailureSeq.get(d.taskId);
     } else if (d.parentDispatchId) {
@@ -1284,11 +1394,15 @@ function computeDeltaTransitions(
         causality.lastDispatchSeq.get(d.parentDispatchId) ??
         causality.lastTaskSeq.get(d.taskId);
     } else {
+      const reason = sanitizeFailureReason(d.failureReason);
       trigger =
         d.status === "closed"
           ? "dispatch.completed"
           : d.status === "exited"
-            ? "dispatch.failed"
+            ? (!isPreGateAbortDispatch(d) && d.gatePassed === false) ||
+              reason === "gate_failed"
+              ? "gate.failed"
+              : "dispatch.failed"
             : d.status === "preempted"
               ? "dispatch.preempted"
               : d.status === "lost"
@@ -1375,6 +1489,17 @@ function computeDeltaTransitions(
             : [],
       });
     }
+  }
+
+  // Step 7b: Mails & NeedsYou decisions belonging to newly created dispatches
+  for (const m of newMails) {
+    if (!isNewlyCreatedDispatch(m.dispatchId)) continue;
+    emitMailTransition(m);
+  }
+  for (const [itemId, ny] of curr.needsYou) {
+    if (prev?.needsYou.has(itemId)) continue;
+    if (!isNewlyCreatedDispatch(ny.dispatchId)) continue;
+    emitNewDecisionTransition(itemId, ny);
   }
 
   // Step 8: Existing task status transitions
@@ -1472,12 +1597,14 @@ function computeDeltaTransitions(
           : curr.runStatus === "needs_you"
             ? "run.needs_you"
             : "run.resumed";
+    const fallbackRunCause =
+      [...stepTaskCausalSeq.values()].pop() ?? causality.lastRunSeq;
     const causedBySeq =
       curr.runStatus === "completed"
-        ? stepLastSettledTaskSeq
+        ? (stepLastSettledTaskSeq ?? fallbackRunCause)
         : curr.runStatus === "failed" || curr.runStatus === "needs_you"
-          ? stepFirstBlockingTaskSeq
-          : [...stepTaskCausalSeq.values()].pop() ?? causality.lastRunSeq;
+          ? (stepFirstBlockingTaskSeq ?? fallbackRunCause)
+          : fallbackRunCause;
 
     const tr = pushTransition({
       type: "run",

@@ -347,6 +347,10 @@ export class NodeBridgeRegistry {
     );
   }
 
+  isLegacyInbound(nodeId: string): boolean {
+    return Boolean(this.connections.get(nodeId)?.legacyInbound);
+  }
+
   getNode(nodeId: string): NodeSummary | undefined {
     const conn = this.connections.get(nodeId);
     if (conn && conn.reconciled && conn.socket.readyState === 1) {
@@ -1175,6 +1179,11 @@ export class NodeBridgeRegistry {
     if (socket.readyState !== 1 || this.revoked.has(nodeId)) {
       throw new Error(
         `NODE_OFFLINE: Execution node "${nodeId}" is not connected.`,
+      );
+    }
+    if (conn.legacyInbound) {
+      throw new Error(
+        `NODE_CAPABILITY_MISMATCH: Legacy inbound node "${nodeId}" does not support worker RPC "${method}".`,
       );
     }
 
