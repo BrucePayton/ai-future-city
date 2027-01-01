@@ -1328,6 +1328,10 @@ Stage 1 锁定共享类型和接口语义。以下为后续实现与联调的验
 
 ### 执行节点与回执
 
+`/ws/openclaw-inbound` 注册的桥在节点池中显示为 `hostType: "openclaw"` 和 `supportsWorktree: false`。界面应区分消息调用和需要 Git 工作树的执行任务。显式选择桥时，仅可派发授权范围内的 `openclaw` 方言、`current` 模式任务。该桥只能受理 OpenClaw RPC，请勿将受理回执显示为已通过门禁或已提交代码。明确请求隔离模式将返回 `NODE_CAPABILITY_MISMATCH`。
+
+有入站桥时，`openclaw.chat.send` 的显式 `assistantId` 定位到已注册的桥。新连接以同一 ID 接管时会关闭旧连接，关闭码为 `4009`。在途请求以失败结束，下一次调用才使用新连接。客户端不能将同一会话、同一运行在其他连接上的消息当作本次回复。`openclaw.status` 的 `hello` 和 `platformHello` 仅包含可公开的握手元数据。
+
 | 位置 | 字段及行为 |
 | --- | --- |
 | `node.register.capabilities` | 节点用 `harnessVersion: 1` 请求扩展，`maxConcurrentSlots` 是 1 到 `MAX_NODE_SLOTS`（8）的整数。仅当 `node.register_ok` 同时回显 `harnessVersion: 1` 时生效。 |
@@ -1349,6 +1353,8 @@ Stage 1 锁定共享类型和接口语义。以下为后续实现与联调的验
 - 派单与评审业务错误遵循 `{ ok: false, error: { code, message } }`，调用方应按状态码和 `code` 处理。
 
 ### 运行中和结束后的只读查询
+
+区分执行和验收阶段时，先检查每次尝试的 `gate.executed`。进程在门禁启动前异常退出时，即使退出码与某次门禁失败相同，也不应报告成 `gate_failed`。新版分析会重新判断有充分证据的旧运行，已归档的状态记录及其序号保持原样。
 
 两个端点都需要当前租户的已认证身份和 `metrics:read`。未认证返回 401，权限不足返回 403。跨租户与不存在的运行均返回 404。无需订阅实时日志即可使用。
 
